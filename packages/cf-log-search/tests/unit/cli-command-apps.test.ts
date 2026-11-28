@@ -10,7 +10,7 @@ interface SearchBody {
 const searchMock = vi.fn(async (_index: string, _body: SearchBody) => ({
   totalHits: 0,
   hits: [],
-  aggregations: { by_app: { buckets: [{ key: "acme-svc-config", doc_count: 1_292_806 }] } },
+  aggregations: { by_app: { buckets: [{ key: "acme-svc-config", doc_count: 4_200 }] } },
 }));
 
 vi.mock("../../src/cli/client-bootstrap.js", () => ({
@@ -29,7 +29,7 @@ describe("apps command", () => {
 
     const printed = logSpy.mock.calls.map((call) => String(call[0])).join("");
     expect(printed).toContain("acme-svc-config");
-    expect(printed).toContain("1292806");
+    expect(printed).toContain("4200");
     logSpy.mockRestore();
   });
 

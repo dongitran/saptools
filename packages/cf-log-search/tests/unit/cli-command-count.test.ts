@@ -1,15 +1,23 @@
 import { Command } from "commander";
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { registerCountCommand } from "../../src/cli/commands/count.js";
 
+const { countMock } = vi.hoisted(() => ({
+  countMock: vi.fn(async (_index: string, _body: Record<string, unknown>): Promise<number> => 42),
+}));
+
 vi.mock("../../src/cli/client-bootstrap.js", () => ({
   withOpenSearchClient: vi.fn(async (_opts: unknown, work: (client: unknown) => Promise<void>) => {
-    await work({ count: vi.fn(async () => 42) });
+    await work({ count: countMock });
   }),
 }));
 
 describe("count command", () => {
+  beforeEach(() => {
+    countMock.mockClear();
+  });
+
   it("prints the count OpenSearch returned", async () => {
     const program = new Command();
     registerCountCommand(program);
@@ -27,6 +35,8 @@ describe("count command", () => {
       "app",
       "--level",
       "error",
+      "--logger",
+      "remote",
       "--source-type",
       "RTR",
       "--query",
@@ -44,16 +54,43 @@ describe("count command", () => {
     ]);
 
     expect(logSpy).toHaveBeenCalledWith("42\n");
+    expect(countMock.mock.calls[0]?.[0]).toBe("logs-cfsyslog-*");
     logSpy.mockRestore();
   });
 
-  it("rejects a non-integer --status before any network call", async () => {
+  it("counts with the same exclusions search applies", async () => {
+    const program = new Command();
+    registerCountCommand(program);
+    const logSpy = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+
+    await program.parseAsync(["node", "cf-log-search", "count", "--level", "error", "--exclude-logger", "metrics-exporter", "--exclude-query", "favicon"]);
+
+    const body = countMock.mock.calls[0]?.[1] as { query: { bool: { filter: unknown[]; must_not: unknown[] } } };
+    expect(body.query.bool.filter).toContainEqual({ term: { "level.keyword": "error" } });
+    expect(body.query.bool.must_not).toEqual([{ terms: { "logger.keyword": ["metrics-exporter"] } }, { match: { msg: { query: "favicon", operator: "and" } } }]);
+    logSpy.mockRestore();
+  });
+
+  it("rejects a single-value filter given twice, as search does", async () => {
     const program = new Command();
     registerCountCommand(program);
     const errorSpy = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
     program.exitOverride();
 
-    await expect(program.parseAsync(["node", "cf-log-search", "count", "--status", "not-a-number"])).rejects.toThrow();
+    await expect(program.parseAsync(["node", "cf-log-search", "count", "--level", "warn", "--level", "warning"])).rejects.toThrow(/--level was given more than once/);
+    expect(countMock).not.toHaveBeenCalled();
+
+    errorSpy.mockRestore();
+  });
+
+  it.each(["not-a-number", "1e2"])("rejects --status %j before any network call", async (status) => {
+    const program = new Command();
+    registerCountCommand(program);
+    const errorSpy = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    program.exitOverride();
+
+    await expect(program.parseAsync(["node", "cf-log-search", "count", "--status", status])).rejects.toThrow(/--status/);
+    expect(countMock).not.toHaveBeenCalled();
 
     errorSpy.mockRestore();
   });

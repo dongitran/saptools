@@ -6,7 +6,7 @@ import { registerLatencyCommand } from "../../src/cli/commands/latency.js";
 interface SearchBody {
   readonly aggs?: {
     readonly by_bucket?: {
-      readonly terms?: { readonly field?: string; readonly size?: number };
+      readonly terms?: { readonly field?: string; readonly size?: number; readonly script?: { readonly lang?: string; readonly source?: string } };
     };
   };
   readonly query?: { readonly bool?: { readonly filter?: readonly unknown[] } };
@@ -60,16 +60,88 @@ describe("latency command", () => {
     await expect(program.parseAsync(["node", "cf-log-search", "latency", "--by", "nonsense"])).rejects.toThrow(/--by must be "app" or "route"/);
   });
 
-  it("--by route switches aggregation field to 'request.keyword'", async () => {
+  it("buckets by app_name.keyword by default", async () => {
+    const program = new Command();
+    registerLatencyCommand(program);
+    const logSpy = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+
+    await program.parseAsync(["node", "cf-log-search", "latency", "--format", "json"]);
+
+    expect(searchMock.mock.calls[0]?.[1].aggs?.by_bucket?.terms?.field).toBe("app_name.keyword");
+    logSpy.mockRestore();
+  });
+
+  it("--by route buckets by request path with the query string stripped", async () => {
     const program = new Command();
     registerLatencyCommand(program);
     const logSpy = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
 
     await program.parseAsync(["node", "cf-log-search", "latency", "--by", "route", "--format", "json"]);
 
-    const call = searchMock.mock.calls[0];
-    expect(call).toBeDefined();
-    expect(call?.[1].aggs?.by_bucket?.terms?.field).toBe("request.keyword");
+    const terms = searchMock.mock.calls[0]?.[1].aggs?.by_bucket?.terms;
+    expect(terms?.field).toBeUndefined();
+    expect(terms?.script?.lang).toBe("painless");
+    expect(terms?.script?.source).toContain("request.keyword");
+    logSpy.mockRestore();
+  });
+
+  it("--by route --with-query-string buckets by the raw request.keyword field", async () => {
+    const program = new Command();
+    registerLatencyCommand(program);
+    const logSpy = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+
+    await program.parseAsync(["node", "cf-log-search", "latency", "--by", "route", "--with-query-string", "--format", "json"]);
+
+    const terms = searchMock.mock.calls[0]?.[1].aggs?.by_bucket?.terms;
+    expect(terms?.field).toBe("request.keyword");
+    expect(terms?.script).toBeUndefined();
+    logSpy.mockRestore();
+  });
+
+  it("--by route points a timeout of the route script at a narrower window or --with-query-string", async () => {
+    searchMock.mockRejectedValueOnce(new Error("OpenSearch request to logs-cfsyslog-*/_search timed out after 60000ms."));
+    const program = new Command();
+    registerLatencyCommand(program);
+
+    await expect(program.parseAsync(["node", "cf-log-search", "latency", "--by", "route", "--format", "json"])).rejects.toThrow(/timed out.*--since.*--with-query-string/);
+  });
+
+  it("--by app adds no script hint, since no script runs", async () => {
+    const failure = new Error("OpenSearch request to logs-cfsyslog-*/_search timed out after 60000ms.");
+    searchMock.mockRejectedValueOnce(failure);
+    const program = new Command();
+    registerLatencyCommand(program);
+
+    await expect(program.parseAsync(["node", "cf-log-search", "latency", "--format", "json"])).rejects.toBe(failure);
+  });
+
+  it("rejects --with-query-string without --by route before any network call", async () => {
+    const program = new Command();
+    registerLatencyCommand(program);
+    program.exitOverride();
+
+    await expect(program.parseAsync(["node", "cf-log-search", "latency", "--with-query-string"])).rejects.toThrow(/--with-query-string/);
+    expect(searchMock).not.toHaveBeenCalled();
+  });
+
+  it("rounds percentiles to 0.1 ms instead of printing raw t-digest floats", async () => {
+    searchMock.mockImplementationOnce(async (): Promise<{ totalHits: number; hits: never[]; aggregations: Record<string, unknown> | undefined }> => ({
+      totalHits: 0,
+      hits: [],
+      aggregations: {
+        by_bucket: {
+          buckets: [{ key: "acme-svc-config", doc_count: 1_000, latency_percentiles: { values: { "50.0": 812.3456789012345, "95.0": 1999.951234567, "99.0": 13.049999 } } }],
+        },
+      },
+    }));
+    const program = new Command();
+    registerLatencyCommand(program);
+    const logSpy = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+
+    await program.parseAsync(["node", "cf-log-search", "latency", "--format", "json"]);
+
+    const printed = JSON.parse(logSpy.mock.calls.map((call) => String(call[0])).join(""));
+    expect(printed).toEqual([{ BUCKET: "acme-svc-config", P50_MS: 812.3, P95_MS: 2000, P99_MS: 13, DOC_COUNT: 1_000 }]);
     logSpy.mockRestore();
   });
 

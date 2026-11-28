@@ -7,6 +7,37 @@ export interface RtrAnalyticsFilters {
 }
 
 /**
+ * Painless that buckets an RTR row by its request path, the query string
+ * cut off. `request` is the raw request target (path and query), so a terms
+ * aggregation on `request.keyword` ranks every distinct OData
+ * `$filter`/`$select`/`$top` combination as its own route — verified live:
+ * a very large number of distinct values, and one of the busiest endpoints
+ * missing from the default ranking because no single variant of it was frequent
+ * enough. `request.keyword` carries no `ignore_above` in any backing-index
+ * generation checked, so long OData targets still get a bucket. The script
+ * costs more on the cluster than a plain field terms aggregation but stayed
+ * well inside the request timeout over long windows.
+ * `containsKey` guards an index generation without a `request.keyword`
+ * mapping, where `doc[...]` would throw.
+ *
+ * No test can run Painless: after editing this, run `top-routes --since 1h`
+ * against a live Cloud Logging instance before updating the unit test that
+ * pins the exact text.
+ */
+const ROUTE_PATH_SCRIPT =
+  "if (!doc.containsKey('request.keyword') || doc['request.keyword'].size() == 0) { return null; } " +
+  "String target = doc['request.keyword'].value; int query = target.indexOf('?'); " +
+  "return query < 0 ? target : target.substring(0, query);";
+
+/** The terms-aggregation source for a route bucket: the request path by default, or the raw request (path + query string) when `withQueryString` is set. */
+export function routeTermsSource(withQueryString: boolean): Record<string, unknown> {
+  if (withQueryString) {
+    return { field: "request.keyword" };
+  }
+  return { script: { lang: "painless", source: ROUTE_PATH_SCRIPT } };
+}
+
+/**
  * The filter clauses every RTR-analytics command (`errors`, `latency`,
  * `top-routes`) shares: always scoped to `source_type: RTR` (these commands
  * are meaningless on APP-log rows, which have no `response_status`/

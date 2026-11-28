@@ -1,5 +1,26 @@
 import type { LogRow, RawLogSource } from "./types.js";
 
+/** Every `_source` field {@link mapHitToLogRow} reads; `search` asks OpenSearch for only these. */
+export const LOG_ROW_SOURCE_FIELDS: readonly string[] = [
+  "@timestamp",
+  "source_type",
+  "app_name",
+  "app_id",
+  "space_name",
+  "organization_name",
+  "level",
+  "logger",
+  "msg",
+  "correlation_id",
+  "vcap_request_id",
+  "trace_id",
+  "span_id",
+  "method",
+  "request",
+  "response_status",
+  "response_time_ms",
+];
+
 function readString(source: RawLogSource, key: string): string {
   const value = source[key];
   return typeof value === "string" ? value : "";
@@ -26,14 +47,14 @@ function isRtr(source: RawLogSource): boolean {
  * access log) document, the top-level `trace_id` field mirrors
  * `w3c_trace-id` — the real W3C traceparent trace id, matching
  * `otel-v1-apm-span-*` spans' own `traceId` field exactly, in every RTR
- * sample checked (a 5-doc live re-sample on 2026-09-13 agreed 5/5).
+ * sample checked, a later live re-sample included.
  *
  * On every other `source_type`, the same field name is **unreliable, not
- * consistently wrong in one way** — a live 100-document sample of APP-log
- * rows on 2026-09-13 found 58 where `trace_id` was a de-hyphenated
+ * consistently wrong in one way** — a live sample of APP-log rows found
+ * some where `trace_id` was a de-hyphenated
  * `correlation_id` (confirmed byte-for-byte, e.g. `correlation_id`
  * "cafecafe-babe-4bad-8bad-deadbeefcafe" -> `trace_id`
- * "cafecafebabe4bad8baddeadbeefcafe"), but 42 where it was a genuinely
+ * "cafecafebabe4bad8baddeadbeefcafe"), but others where it was a genuinely
  * different, real, independently-propagated OTel trace id instead —
  * confirmed by finding an APP-log row whose `trace_id` exactly matched a
  * sibling RTR row's own (real) `trace_id` for a request sharing the same

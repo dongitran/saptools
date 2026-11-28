@@ -9,9 +9,11 @@ import type { TraceOpts } from "../commandTypes.js";
 import { emitRows, parseFormat, printNotice } from "../output.js";
 import { withCredentialOptions, withFormatOption, withSaveOption, withTargetOptions } from "../shared-options.js";
 
-/** `vcap_request_id` is a per-hop id — in practice this rarely matches more than one or two documents; bounded generously in case an app's logging framework does echo it onto several lines. */
+/** `vcap_request_id` is a per-hop id — in practice this rarely matches many documents; bounded generously in case an app's logging framework does echo it onto several lines. */
 const TRACE_LOG_LIMIT = 50;
 const SPAN_LIMIT = 200;
+/** Router rows looked up when the row cap hid the one to join on; more than one only matters if the newest lacks a trace id. */
+const RTR_LOOKUP_LIMIT = 5;
 
 function readString(source: Record<string, unknown>, key: string): string {
   const value = source[key];
@@ -44,18 +46,30 @@ function mapHitToSpanSummary(source: Record<string, unknown>): SpanSummary {
  * kind-fragile (only SPAN_KIND_SERVER spans carry the attribute at all),
  * while a direct `traceId` term match is a plain top-level keyword field on
  * both sides and was confirmed to work reliably once ingestion lag (also
- * verified live, ~a few minutes) has passed.
+ * verified live) has passed.
  */
 async function fetchCorrelatedSpans(
   client: OpenSearchClient,
   traceId: string,
-): Promise<readonly SpanSummary[]> {
+): Promise<{ readonly spans: readonly SpanSummary[]; readonly totalHits: number }> {
   const response = await client.search(OTEL_SPANS_INDEX_PATTERN, {
     size: SPAN_LIMIT,
     query: { term: { traceId } },
     sort: [{ startTime: "asc" }],
+    track_total_hits: true,
   });
-  return response.hits.map((hit) => mapHitToSpanSummary(hit._source));
+  return { spans: response.hits.map((hit) => mapHitToSpanSummary(hit._source)), totalHits: response.totalHits };
+}
+
+/** Real traces can hold many times more spans than the cap; the first page of them alone must not read as the whole trace. */
+async function correlatedSpanRows(client: OpenSearchClient, traceId: string): Promise<readonly Record<string, unknown>[]> {
+  const { spans, totalHits } = await fetchCorrelatedSpans(client, traceId);
+  if (spans.length === 0) {
+    printNotice(`no span found for trace id ${traceId} yet — spans can lag log ingestion for a while (verified live); retry shortly, or this request may not have been sampled/traced.`);
+  } else if (totalHits > spans.length) {
+    printNotice(`showing the first ${String(spans.length)} of ${String(totalHits)} spans of trace id ${traceId} (by start time) — use cf-otel to analyze the whole trace.`);
+  }
+  return spans.map(spanToOutputRow);
 }
 
 function logRowToOutputRow(row: LogRow): Record<string, unknown> {
@@ -88,6 +102,30 @@ function spanToOutputRow(span: SpanSummary): Record<string, unknown> {
   };
 }
 
+/**
+ * The trace id to join spans on: an RTR row's among the rows shown or, when
+ * the oldest-first row cap cut some rows off, one looked up directly — the
+ * router logs a request when it ends, so its row is usually the newest
+ * sharing the id and the first to fall past the cap.
+ */
+async function findJoinTraceId(client: OpenSearchClient, vcapRequestId: string, logRows: readonly LogRow[], totalHits: number): Promise<string | undefined> {
+  const shown = logRows.find((row) => row.traceId.length > 0);
+  if (shown !== undefined || totalHits <= logRows.length) {
+    return shown?.traceId;
+  }
+  const response = await client.search(DEFAULT_INDEX_PATTERN, {
+    size: RTR_LOOKUP_LIMIT,
+    query: {
+      bool: {
+        filter: [{ term: { "vcap_request_id.keyword": vcapRequestId } }, { term: { "source_type.keyword": "RTR" } }, { exists: { field: "trace_id" } }],
+      },
+    },
+    sort: [{ "@timestamp": "desc" }],
+  });
+  const joinable = response.hits.map((hit) => mapHitToLogRow({ id: hit._id, source: hit._source })).find((row) => row.traceId.length > 0);
+  return joinable?.traceId;
+}
+
 async function runTrace(vcapRequestId: string, opts: TraceOpts): Promise<void> {
   const format = parseFormat(opts.format);
   await withOpenSearchClient(opts, async (client) => {
@@ -95,27 +133,26 @@ async function runTrace(vcapRequestId: string, opts: TraceOpts): Promise<void> {
       size: TRACE_LOG_LIMIT,
       query: { term: { "vcap_request_id.keyword": vcapRequestId } },
       sort: [{ "@timestamp": "asc" }],
+      track_total_hits: true,
     });
     const logRows = logResponse.hits.map((hit) => mapHitToLogRow({ id: hit._id, source: hit._source }));
 
     if (logRows.length === 0) {
       printNotice(`no logs-cfsyslog-* document has vcap_request_id "${vcapRequestId}" — check the id, or that it falls within this instance's current retention window.`);
+    } else if (logResponse.totalHits > logRows.length) {
+      printNotice(`showing the first ${String(logRows.length)} of ${String(logResponse.totalHits)} log rows sharing vcap_request_id "${vcapRequestId}" (oldest first) — search --vcap-request-id with a wide enough --since and a higher --limit shows more of them.`);
     }
 
     const outputRows: Record<string, unknown>[] = logRows.map(logRowToOutputRow);
 
     if (opts.withSpan) {
-      const rtrRow = logRows.find((row) => row.traceId.length > 0);
-      if (rtrRow === undefined) {
+      const traceId = await findJoinTraceId(client, vcapRequestId, logRows, logResponse.totalHits);
+      if (traceId === undefined) {
         if (logRows.length > 0) {
-          printNotice("no RTR row with a real trace id was found among the matched log rows — --with-span has nothing to join on (only RTR rows carry a usable trace id; see the SKILL.md's trace_id note).");
+          printNotice("no RTR row with a real trace id was found for this request id — --with-span has nothing to join on (only RTR rows carry a usable trace id; see the SKILL.md's trace_id note).");
         }
       } else {
-        const spans = await fetchCorrelatedSpans(client, rtrRow.traceId);
-        if (spans.length === 0) {
-          printNotice(`no span found for trace id ${rtrRow.traceId} yet — spans can lag log ingestion by a few minutes (verified live); retry shortly, or this request may not have been sampled/traced.`);
-        }
-        outputRows.push(...spans.map(spanToOutputRow));
+        outputRows.push(...(await correlatedSpanRows(client, traceId)));
       }
     }
 

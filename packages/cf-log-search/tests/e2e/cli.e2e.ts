@@ -34,7 +34,7 @@ test("search returns matching rows, both RTR and APP-log shapes correctly mapped
   // real built CLI and a real HTTP round trip, an APP-log row's traceId must
   // never be populated from its trace_id field.
   expect(appRow?.traceId).toBe("");
-  expect(appRow?.message).toContain("SystemConfigService");
+  expect(appRow?.message).toContain("CatalogService");
 });
 
 test("--app filters to just that app's rows", async () => {

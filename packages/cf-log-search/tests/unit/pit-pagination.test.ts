@@ -1,7 +1,7 @@
 import type { OpenSearchClient } from "@saptools/core";
 import { describe, expect, it, vi } from "vitest";
 
-import { pitSearchAll } from "../../src/pit-pagination.js";
+import { fetchNewestHits, pitSearchAll } from "../../src/pit-pagination.js";
 
 interface FakeState {
   readonly pitOpens: number;
@@ -119,5 +119,107 @@ describe("pitSearchAll", () => {
     const result = await pitSearchAll(client, "logs-cfsyslog-*", { match_all: {} }, 10, 100);
     expect(result.hits).toEqual([]);
     expect(result.truncated).toBe(false);
+  });
+
+  it("asks the last page for only the hits still needed, not a full page", async () => {
+    // A --limit just over one page used to pull a whole second page through the proxy to keep a single hit of it.
+    const { client, state } = fakeClient([{ ids: ["a", "b"], total: 10 }, { ids: ["c"], total: 10 }]);
+
+    await pitSearchAll(client, "logs-cfsyslog-*", { match_all: {} }, 2, 3);
+
+    expect(state.searchCalls.map((body) => body["size"])).toEqual([2, 1]);
+  });
+
+  it("stops as soon as every matching hit is in, without asking for an empty next page", async () => {
+    const { client, state } = fakeClient([{ ids: ["a", "b"], total: 2 }, { ids: [], total: 2 }]);
+
+    const result = await pitSearchAll(client, "logs-cfsyslog-*", { match_all: {} }, 2, 5);
+
+    expect(state.searchCalls).toHaveLength(1);
+    expect(result).toMatchObject({ totalHits: 2, truncated: false });
+  });
+
+  it("is not truncated when maxTotal is reached exactly at the last matching hit", async () => {
+    // An exact --limit fit used to print "showing N of N matching rows".
+    const { client } = fakeClient([{ ids: ["a", "b"], total: 4 }, { ids: ["c", "d"], total: 4 }]);
+
+    const result = await pitSearchAll(client, "logs-cfsyslog-*", { match_all: {} }, 2, 4);
+
+    expect(result.hits.map((hit) => hit.id)).toEqual(["a", "b", "c", "d"]);
+    expect(result.truncated).toBe(false);
+  });
+});
+
+describe("fetchNewestHits", () => {
+  function plainSearchClient(response: unknown): { client: OpenSearchClient; calls: { path: string; method: string; body: Record<string, unknown> | undefined }[] } {
+    const calls: { path: string; method: string; body: Record<string, unknown> | undefined }[] = [];
+    const client: OpenSearchClient = {
+      search: vi.fn(),
+      count: vi.fn(),
+      getMapping: vi.fn(),
+      raw: vi.fn(async (path: string, method: string, body?: Record<string, unknown>) => {
+        calls.push({ path, method, body });
+        return response;
+      }),
+    };
+    return { client, calls };
+  }
+
+  it("answers with one plain newest-first search when maxTotal fits a single page", async () => {
+    const { client, calls } = plainSearchClient({ hits: { total: { value: 2 }, hits: [{ _id: "a", _source: { n: 1 } }, { _id: "b", _source: { n: 2 } }] } });
+
+    const result = await fetchNewestHits(client, "logs-cfsyslog-*", { match_all: {} }, { pageSize: 500, maxTotal: 100 });
+
+    expect(calls).toEqual([
+      {
+        path: "logs-cfsyslog-*/_search",
+        method: "GET",
+        body: { size: 100, query: { match_all: {} }, sort: [{ "@timestamp": "desc" }, { _doc: "asc" }], track_total_hits: true },
+      },
+    ]);
+    expect(result).toEqual({ hits: [{ id: "a", source: { n: 1 } }, { id: "b", source: { n: 2 } }], totalHits: 2, truncated: false });
+  });
+
+  it("still answers with one plain search when maxTotal is exactly one page", async () => {
+    const { client, calls } = plainSearchClient({ hits: { total: { value: 0 }, hits: [] } });
+
+    await fetchNewestHits(client, "logs-cfsyslog-*", { match_all: {} }, { pageSize: 500, maxTotal: 500 });
+
+    expect(calls.map((call) => `${call.method} ${call.path}`)).toEqual(["GET logs-cfsyslog-*/_search"]);
+    expect(calls[0]?.body?.["size"]).toBe(500);
+  });
+
+  it("reports a single-page answer as truncated when more documents match than were returned", async () => {
+    const { client } = plainSearchClient({ hits: { total: { value: 5_000 }, hits: [{ _id: "a", _source: {} }] } });
+
+    const result = await fetchNewestHits(client, "logs-cfsyslog-*", { match_all: {} }, { pageSize: 500, maxTotal: 1 });
+
+    expect(result.totalHits).toBe(5_000);
+    expect(result.truncated).toBe(true);
+  });
+
+  it("restricts _source to sourceIncludes on the single-page search", async () => {
+    const { client, calls } = plainSearchClient({ hits: { total: { value: 0 }, hits: [] } });
+
+    await fetchNewestHits(client, "logs-cfsyslog-*", { match_all: {} }, { pageSize: 500, maxTotal: 10, sourceIncludes: ["@timestamp", "msg"] });
+
+    expect(calls[0]?.body?.["_source"]).toEqual({ includes: ["@timestamp", "msg"] });
+  });
+
+  it("throws a clear error on a malformed single-page response", async () => {
+    const { client } = plainSearchClient("not json");
+
+    await expect(fetchNewestHits(client, "logs-cfsyslog-*", { match_all: {} }, { pageSize: 500, maxTotal: 10 })).rejects.toThrow(/unexpected response shape/);
+  });
+
+  it("pages through a Point-in-Time with sourceIncludes on every page when maxTotal exceeds one page", async () => {
+    const { client, state } = fakeClient([{ ids: ["a", "b"], total: 3 }, { ids: ["c"], total: 3 }]);
+
+    const result = await fetchNewestHits(client, "logs-cfsyslog-*", { match_all: {} }, { pageSize: 2, maxTotal: 100, sourceIncludes: ["msg"] });
+
+    expect(result.hits.map((hit) => hit.id)).toEqual(["a", "b", "c"]);
+    expect(state.pitOpens).toBe(1);
+    expect(state.pitCloses).toBe(1);
+    expect(state.searchCalls.map((body) => body["_source"])).toEqual([{ includes: ["msg"] }, { includes: ["msg"] }]);
   });
 });

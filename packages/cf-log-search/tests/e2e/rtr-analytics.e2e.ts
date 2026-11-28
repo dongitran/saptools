@@ -49,7 +49,7 @@ test.describe("RTR analytics", () => {
 
     expect(result.exitCode).toBe(0);
     const rows: { BUCKET: string }[] = JSON.parse(result.stdout);
-    expect(rows.some((row) => row.BUCKET === "/SystemConfigService/getBrokerConfig()")).toBe(true);
+    expect(rows.some((row) => row.BUCKET === "/CatalogService/getSettings()")).toBe(true);
     await fakeOpenSearch.close();
   });
 
@@ -61,6 +61,32 @@ test.describe("RTR analytics", () => {
 
     expect(result.exitCode).toBe(0);
     expect(JSON.parse(result.stdout).length).toBeGreaterThan(0);
+    await fakeOpenSearch.close();
+  });
+
+  test("top-routes counts one endpoint once, whatever its query strings", async () => {
+    const fakeOpenSearch = await startFakeOpenSearch();
+    const env = { ...BASE_ENV, CF_LOG_SEARCH_FAKE_DASHBOARDS_URL: fakeOpenSearch.url, CF_LOG_SEARCH_FAKE_DASHBOARDS_USERNAME: FAKE_USERNAME, CF_LOG_SEARCH_FAKE_DASHBOARDS_PASSWORD: FAKE_PASSWORD };
+
+    const byPath = await runCli(["top-routes", ...targetArgs(), "--app", "acme-svc-object", "--format", "json"], env);
+    const byRequest = await runCli(["top-routes", ...targetArgs(), "--app", "acme-svc-object", "--with-query-string", "--format", "json"], env);
+
+    expect(JSON.parse(byPath.stdout)).toEqual([{ ROUTE: "/ObjectService/Items", DOC_COUNT: 2 }]);
+    expect(JSON.parse(byRequest.stdout)).toEqual([
+      { ROUTE: "/ObjectService/Items?$filter=id%20eq%201", DOC_COUNT: 1 },
+      { ROUTE: "/ObjectService/Items?$filter=id%20eq%202", DOC_COUNT: 1 },
+    ]);
+    await fakeOpenSearch.close();
+  });
+
+  test("latency --by route buckets one endpoint once, whatever its query strings", async () => {
+    const fakeOpenSearch = await startFakeOpenSearch();
+    const env = { ...BASE_ENV, CF_LOG_SEARCH_FAKE_DASHBOARDS_URL: fakeOpenSearch.url, CF_LOG_SEARCH_FAKE_DASHBOARDS_USERNAME: FAKE_USERNAME, CF_LOG_SEARCH_FAKE_DASHBOARDS_PASSWORD: FAKE_PASSWORD };
+
+    const result = await runCli(["latency", "--by", "route", "--app", "acme-svc-object", ...targetArgs(), "--format", "json"], env);
+
+    expect(result.exitCode).toBe(0);
+    expect(JSON.parse(result.stdout)).toEqual([{ BUCKET: "/ObjectService/Items", P50_MS: 16.9, P95_MS: 16.9, P99_MS: 16.9, DOC_COUNT: 2 }]);
     await fakeOpenSearch.close();
   });
 });

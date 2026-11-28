@@ -1,6 +1,28 @@
 import { describe, expect, it } from "vitest";
 
-import { buildRtrFilterClauses } from "../../src/rtr-analytics.js";
+import { buildRtrFilterClauses, routeTermsSource } from "../../src/rtr-analytics.js";
+
+describe("routeTermsSource", () => {
+  // Painless cannot run in a unit test, and the e2e fake only emulates it, so an edit that breaks
+  // the script (off-by-one substring, inverted ternary, dropped guard, a syntax error) would pass
+  // every other test and fail on every real cluster. This literal is the guard: change it only
+  // after running `top-routes --since 1h` against a live Cloud Logging instance.
+  it("groups by the request path through the live-verified Painless script by default", () => {
+    expect(routeTermsSource(false)).toEqual({
+      script: {
+        lang: "painless",
+        source:
+          "if (!doc.containsKey('request.keyword') || doc['request.keyword'].size() == 0) { return null; } " +
+          "String target = doc['request.keyword'].value; int query = target.indexOf('?'); " +
+          "return query < 0 ? target : target.substring(0, query);",
+      },
+    });
+  });
+
+  it("groups by the raw request.keyword field when the query string is kept", () => {
+    expect(routeTermsSource(true)).toEqual({ field: "request.keyword" });
+  });
+});
 
 const NOW = new Date("2026-09-12T06:00:00.000Z");
 

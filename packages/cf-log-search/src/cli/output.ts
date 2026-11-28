@@ -61,6 +61,25 @@ export function collectRepeatable(value: string, previous: readonly string[]): r
   return [...previous, value];
 }
 
+/**
+ * Commander keeps only the last of a repeated single-value option, which
+ * silently drops a filter or a time bound, so a repeat is rejected instead.
+ * Commander passes an option's default as `previous` on its first use, so a
+ * wrapped option must not have one.
+ */
+export function once<T>(flag: string, parse: (value: string) => T, hint = ""): (value: string, previous: T | undefined) => T {
+  return (value, previous) => {
+    if (previous !== undefined) {
+      throw new CfLogSearchError("CONFIG", `${flag} was given more than once — it takes a single value${hint}`);
+    }
+    return parse(value);
+  };
+}
+
+export function asGiven(value: string): string {
+  return value;
+}
+
 export function checkUpperLimit(limit: number, flagName = "--limit"): void {
   if (limit > MAX_RESULT_WINDOW) {
     throw new CfLogSearchError(

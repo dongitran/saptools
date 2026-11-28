@@ -76,8 +76,39 @@ describe("buildSearchQuery", () => {
     expect(query.bool.filter).toContainEqual({ term: { response_status: 500 } });
   });
 
-  it("adds a match clause on msg (analyzed text) for --query, under must, not filter", () => {
+  it("requires every word of --query to appear in msg, under must, not filter", () => {
+    // A bare `match` ORs the words, and rows are sorted by time rather than score, so any row
+    // holding any single word ("to", "the") matched — verified live: a multi-word error message
+    // matched far more rows than the ones that actually contain it.
     const query = buildSearchQuery({ query: "connection refused" }, () => NOW) as { bool: { must: unknown[] } };
-    expect(query.bool.must).toContainEqual({ match: { msg: "connection refused" } });
+    expect(query.bool.must).toEqual([{ match: { msg: { query: "connection refused", operator: "and" } } }]);
+  });
+
+  it("ignores a whitespace-only --query instead of matching nothing", () => {
+    const query = buildSearchQuery({ query: "   " }, () => NOW) as { bool: Record<string, unknown> };
+    expect(query.bool["must"]).toBeUndefined();
+  });
+
+  it("filters on logger.keyword exactly for --logger", () => {
+    const query = buildSearchQuery({ logger: "metrics-exporter" }, () => NOW) as { bool: { filter: unknown[] } };
+    expect(query.bool.filter).toContainEqual({ term: { "logger.keyword": "metrics-exporter" } });
+  });
+
+  it("drops every excluded logger with one must_not terms clause", () => {
+    const query = buildSearchQuery({ excludeLoggers: ["metrics-exporter", "audit"] }, () => NOW) as { bool: { must_not: unknown[] } };
+    expect(query.bool.must_not).toEqual([{ terms: { "logger.keyword": ["metrics-exporter", "audit"] } }]);
+  });
+
+  it("drops rows containing every word of an excluded query, one must_not clause per text", () => {
+    const query = buildSearchQuery({ excludeQueries: ["export failed", "favicon"] }, () => NOW) as { bool: { must_not: unknown[] } };
+    expect(query.bool.must_not).toEqual([
+      { match: { msg: { query: "export failed", operator: "and" } } },
+      { match: { msg: { query: "favicon", operator: "and" } } },
+    ]);
+  });
+
+  it("adds no must_not clause for empty exclusion lists or blank excluded texts", () => {
+    const query = buildSearchQuery({ excludeLoggers: [], excludeQueries: ["  "] }, () => NOW) as { bool: Record<string, unknown> };
+    expect(query.bool["must_not"]).toBeUndefined();
   });
 });

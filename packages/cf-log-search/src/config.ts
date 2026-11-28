@@ -5,7 +5,7 @@ export const PACKAGE_NAME = "@saptools/cf-log-search";
 export const CLI_VERSION = readPackageMetadata(import.meta.url, PACKAGE_NAME).version;
 export const ENV_PREFIX = "CF_LOG_SEARCH";
 
-/** Verified live 2026-09-12: 41.1M docs, ~52 days retention at the time of writing — retention is volume/ILM-governed, not a fixed guarantee. See the design doc. */
+/** Retention is volume/ILM-governed, not a fixed guarantee (verified live) — see the design doc. */
 export const DEFAULT_INDEX_PATTERN = "logs-cfsyslog-*";
 
 /** `cf-otel`'s span index, in the same OpenSearch cluster and reachable with the same dashboards credential — verified live 2026-09-12, no new credential-discovery mechanism needed. */
@@ -16,10 +16,10 @@ export const MAX_RESULT_WINDOW = 10_000;
 
 export const DEFAULT_SINCE = "1h";
 export const DEFAULT_SEARCH_LIMIT = 100;
-/** Hard cap independent of any time bound — 41M docs and climbing (~2.8M/24h measured), the same class of risk as cf-otel's already-fixed unbounded-`top` issue. */
+/** Hard cap independent of any time bound — the index holds a very large and growing number of documents, the same class of risk as cf-otel's already-fixed unbounded-`top` issue. */
 export const MAX_ROWS_FETCHED = 5_000;
 export const DEFAULT_PIT_KEEP_ALIVE = "1m";
-/** Per-page size for `pitSearchAll` calls — not user-configurable, just an internal fetch-batching tuning knob. */
+/** Per-page size for `search`'s fetches (`fetchNewestHits`): a `--limit` up to this is one plain request, a larger one pages through a Point-in-Time. Not user-configurable, just an internal fetch-batching tuning knob. */
 export const SEARCH_PAGE_SIZE = 500;
 
 export const DEFAULT_HTTP_TIMEOUT_MS = 60_000;

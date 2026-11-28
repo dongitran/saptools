@@ -49,7 +49,7 @@ describe("fields command", () => {
     logSpy.mockRestore();
   });
 
-  it("--raw rejects an --index value containing a wildcard, to prevent the 92,000-line response", async () => {
+  it("--raw rejects an --index value containing a wildcard, to prevent the enormous merged mapping response", async () => {
     const program = new Command();
     registerFieldsCommand(program);
     program.exitOverride();

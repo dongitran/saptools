@@ -12,54 +12,59 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function rtrDoc(
-  id: string,
-  appName: string,
-  timestamp: string,
-  status: number,
-  vcapRequestId: string,
-  traceId: string,
-  responseTimeMs = 16.9,
-): Doc {
+interface RtrDocOptions {
+  readonly responseTimeMs?: number;
+  readonly request?: string;
+}
+
+function rtrDoc(id: string, appName: string, timestamp: string, status: number, vcapRequestId: string, traceId: string, options: RtrDocOptions = {}): Doc {
   return {
     _id: id,
     _source: {
       "@timestamp": timestamp,
       source_type: "RTR",
       app_name: appName,
+      app_id: "a0a0a0a0-0000-4000-8000-000000000001",
       space_name: "app",
       organization_name: "acme-demo-org",
       method: "GET",
-      request: "/SystemConfigService/getBrokerConfig()",
+      request: "/CatalogService/getSettings()",
+      ...(options.request === undefined ? {} : { request: options.request }),
       response_status: status,
-      response_time_ms: responseTimeMs,
+      response_time_ms: options.responseTimeMs ?? 16.9,
       vcap_request_id: vcapRequestId,
       correlation_id: "22222222-2222-4222-8222-222222222222",
       trace_id: traceId,
       span_id: "beefbeefbeefbeef",
+      // Real RTR documents carry dozens of fields the row mapper never reads; these stand in for
+      // them, so the `_source` restriction `search` sends is exercised against extra fields.
+      x_forwarded_for: "203.0.113.7",
+      user_agent: "example-client/1.0",
     },
   };
 }
 
-function appLogDoc(id: string, appName: string, timestamp: string, level: string, msg: string, correlationId: string): Doc {
+function appLogDoc(id: string, appName: string, timestamp: string, level: string, msg: string, correlationId: string, logger = "remote"): Doc {
   return {
     _id: id,
     _source: {
       "@timestamp": timestamp,
       source_type: "APP/PROC/WEB",
       app_name: appName,
+      app_id: "a0a0a0a0-0000-4000-8000-000000000002",
       space_name: "app",
       organization_name: "acme-demo-org",
       level,
-      logger: "remote",
+      logger,
       msg,
       correlation_id: correlationId,
       // Regression fixture for the verified trace_id gotcha: on an APP-log
       // document this field is unreliable — sometimes a de-hyphenated
-      // correlation_id as modeled here, sometimes (a live sample found ~42%
-      // of the time) a genuinely different real trace id instead — and the
+      // correlation_id as modeled here, sometimes (a live sample found it
+      // fairly often) a genuinely different real trace id instead — and the
       // row-mapper (unit-tested already) must ignore it either way.
       trace_id: correlationId.replace(/-/g, ""),
+      instance_id: "0",
     },
   };
 }
@@ -78,6 +83,13 @@ function isoOffsetFromNow(msAgo: number): string {
   return new Date(Date.now() - msAgo).toISOString();
 }
 
+/**
+ * The documents obj-* and tel-1, added after the original ones, are all
+ * older than every original one, so "newest RTR row" and "newest APP-log row" are
+ * still rtr-1 and app-1, and no original per-app count changes: obj-* model
+ * one OData endpoint hit with different `$filter` values, tel-1 a
+ * chatty `metrics-exporter` logger at level error.
+ */
 function buildDataset(): readonly Doc[] {
   const rtr1Ago = 5 * 60_000;
   const rtr2Ago = rtr1Ago + 1_957;
@@ -85,13 +97,17 @@ function buildDataset(): readonly Doc[] {
   const rtr4Ago = rtr1Ago + 600;
   const app1Ago = rtr1Ago + 187_913;
   const app2Ago = app1Ago + 1_044;
+  const olderAgo = 10 * 60_000;
   return [
     rtrDoc("rtr-1", "acme-svc-config", isoOffsetFromNow(rtr1Ago), 200, "11111111-1111-4111-8111-111111111111", "deaddeaddeaddeaddeaddeaddeaddead"),
     rtrDoc("rtr-2", "acme-svc-config", isoOffsetFromNow(rtr2Ago), 500, "44444444-4444-4444-8444-444444444444", "facefacefacefacefacefacefaceface"),
-    rtrDoc("rtr-3", "acme-svc-config", isoOffsetFromNow(rtr3Ago), 500, "55555555-5555-4555-8555-555555555555", "0123456789abcdef0123456789abcdef", 10),
-    rtrDoc("rtr-4", "acme-svc-config", isoOffsetFromNow(rtr4Ago), 500, "77777777-7777-4777-8777-777777777777", "abcdefabcdefabcdefabcdefabcdefab", 200),
-    appLogDoc("app-1", "acme-svc-user", isoOffsetFromNow(app1Ago), "debug", "GET SystemConfigService/getBrokerConfig()", "cafecafe-babe-4bad-8bad-deadbeefcafe"),
+    rtrDoc("rtr-3", "acme-svc-config", isoOffsetFromNow(rtr3Ago), 500, "55555555-5555-4555-8555-555555555555", "0123456789abcdef0123456789abcdef", { responseTimeMs: 10 }),
+    rtrDoc("rtr-4", "acme-svc-config", isoOffsetFromNow(rtr4Ago), 500, "77777777-7777-4777-8777-777777777777", "abcdefabcdefabcdefabcdefabcdefab", { responseTimeMs: 200 }),
+    appLogDoc("app-1", "acme-svc-user", isoOffsetFromNow(app1Ago), "debug", "GET CatalogService/getSettings()", "cafecafe-babe-4bad-8bad-deadbeefcafe"),
     appLogDoc("app-2", "acme-svc-user", isoOffsetFromNow(app2Ago), "error", "connection refused talking to db", "66666666-6666-4666-8666-666666666666"),
+    rtrDoc("obj-1", "acme-svc-object", isoOffsetFromNow(olderAgo), 200, "88888888-8888-4888-8888-888888888888", "11112222333344445555666677778888", { request: "/ObjectService/Items?$filter=id%20eq%201" }),
+    rtrDoc("obj-2", "acme-svc-object", isoOffsetFromNow(olderAgo + 100), 200, "99999999-9999-4999-8999-999999999999", "88887777666655554444333322221111", { request: "/ObjectService/Items?$filter=id%20eq%202" }),
+    appLogDoc("tel-1", "acme-svc-user", isoOffsetFromNow(olderAgo + 200), "error", "metrics export failed: deadline exceeded", "12121212-1212-4212-8212-121212121212", "metrics-exporter"),
   ];
 }
 
@@ -125,7 +141,7 @@ function spanDoc(id: string, traceId: string, spanId: string, name: string, kind
  * router logged the request.
  */
 const SPAN_DATASET: readonly SpanDoc[] = [
-  spanDoc("span-1", "deaddeaddeaddeaddeaddeaddeaddead", "beefbeefbeefbeef", "GET /SystemConfigService/getBrokerConfig()", "SPAN_KIND_SERVER", 5 * 60_000 - 100, "acme-svc-config"),
+  spanDoc("span-1", "deaddeaddeaddeaddeaddeaddeaddead", "beefbeefbeefbeef", "GET /CatalogService/getSettings()", "SPAN_KIND_SERVER", 5 * 60_000 - 100, "acme-svc-config"),
   spanDoc("span-2", "deaddeaddeaddeaddeaddeaddeaddead", "cafecafecafecafe", "db - SELECT", "SPAN_KIND_CLIENT", 5 * 60_000 - 80, "acme-svc-config"),
 ];
 
@@ -135,6 +151,26 @@ function getField(source: Record<string, unknown>, field: string): unknown {
 
 function firstEntry(value: unknown): readonly [string, unknown] | undefined {
   return isRecord(value) ? Object.entries(value)[0] : undefined;
+}
+
+/** A rough stand-in for OpenSearch's standard analyzer: lowercase alphanumeric runs. */
+function tokens(text: string): readonly string[] {
+  return text.toLowerCase().split(/[^a-z0-9]+/).filter((token) => token.length > 0);
+}
+
+/**
+ * `match`'s real semantics: the query's words are ORed unless `operator: "and"` asks for all of
+ * them, and a query that analyzes to no words matches nothing (`zero_terms_query: none`).
+ */
+function matchesText(fieldValue: unknown, spec: unknown): boolean {
+  const query = isRecord(spec) ? spec["query"] : spec;
+  const requireAll = isRecord(spec) && spec["operator"] === "and";
+  const haystack = new Set(tokens(typeof fieldValue === "string" ? fieldValue : ""));
+  const wanted = tokens(String(query));
+  if (wanted.length === 0) {
+    return false;
+  }
+  return requireAll ? wanted.every((token) => haystack.has(token)) : wanted.some((token) => haystack.has(token));
 }
 
 function matchesClause(source: Record<string, unknown>, clause: Record<string, unknown>): boolean {
@@ -147,12 +183,16 @@ function matchesClause(source: Record<string, unknown>, clause: Record<string, u
     const field = rawField.replace(/\.keyword$/, "");
     return getField(source, field) === value;
   }
+  const terms = firstEntry(clause["terms"]);
+  if (terms !== undefined) {
+    const [rawField, values] = terms;
+    const value = getField(source, rawField.replace(/\.keyword$/, ""));
+    return Array.isArray(values) && values.includes(value);
+  }
   const match = firstEntry(clause["match"]);
   if (match !== undefined) {
-    const [field, value] = match;
-    const rawFieldValue = getField(source, field);
-    const haystack = (typeof rawFieldValue === "string" ? rawFieldValue : "").toLowerCase();
-    return haystack.includes(String(value).toLowerCase());
+    const [field, spec] = match;
+    return matchesText(getField(source, field), spec);
   }
   const range = firstEntry(clause["range"]);
   if (range !== undefined) {
@@ -186,9 +226,31 @@ function matchesQuery(source: Record<string, unknown>, query: unknown): boolean 
   if (isRecord(query["bool"])) {
     const must = Array.isArray(query["bool"]["must"]) ? (query["bool"]["must"] as Record<string, unknown>[]) : [];
     const filter = Array.isArray(query["bool"]["filter"]) ? (query["bool"]["filter"] as Record<string, unknown>[]) : [];
-    return [...must, ...filter].every((clause) => matchesClause(source, clause));
+    const mustNot = Array.isArray(query["bool"]["must_not"]) ? (query["bool"]["must_not"] as Record<string, unknown>[]) : [];
+    return [...must, ...filter].every((clause) => matchesClause(source, clause)) && !mustNot.some((clause) => matchesClause(source, clause));
   }
   return matchesClause(source, query);
+}
+
+/** Applies `_source: { includes: [...] }` the way OpenSearch does, so the CLI only ever sees the fields it asked for. */
+function projectSource(source: Record<string, unknown>, body: Record<string, unknown>): Record<string, unknown> {
+  const sourceSpec = body["_source"];
+  const includes = isRecord(sourceSpec) && Array.isArray(sourceSpec["includes"]) ? sourceSpec["includes"] : undefined;
+  if (includes === undefined) {
+    return source;
+  }
+  return Object.fromEntries(Object.entries(source).filter(([key]) => includes.includes(key)));
+}
+
+/** Honors a leading `@timestamp` sort in either direction; any other or absent sort keeps dataset order. */
+function sortedForBody(docs: readonly Doc[], body: Record<string, unknown>): readonly Doc[] {
+  const sort = body["sort"];
+  const first = Array.isArray(sort) ? firstEntry(sort[0]) : undefined;
+  if (first?.[0] !== "@timestamp") {
+    return docs;
+  }
+  const newestFirst = sortedNewestFirst(docs);
+  return first[1] === "asc" ? [...newestFirst].reverse() : newestFirst;
 }
 
 function sortKey(doc: Doc): { readonly timestampMs: number } {
@@ -207,6 +269,7 @@ interface PitState {
 const openPits = new Map<string, PitState>();
 let pitCounter = 0;
 
+/** The snapshot is frozen newest-first: the CLI's only Point-in-Time caller always sorts `[@timestamp desc, _doc asc]`, so the fake does not re-sort per page. */
 function handleOpenPit(_path: string): unknown {
   pitCounter += 1;
   const pitId = `fake-pit-${String(pitCounter)}`;
@@ -246,7 +309,7 @@ function handlePitSearch(body: Record<string, unknown>): unknown {
     pit_id: pitId,
     hits: {
       total: { value: matches.length },
-      hits: page.map((doc, index) => ({ _id: doc._id, _source: doc._source, sort: [sortKey(doc).timestampMs, startIndex + index] })),
+      hits: page.map((doc, index) => ({ _id: doc._id, _source: projectSource(doc._source, body), sort: [sortKey(doc).timestampMs, startIndex + index] })),
     },
   };
 }
@@ -256,10 +319,33 @@ interface AggBucketGroup {
   readonly docs: readonly Doc[];
 }
 
-function groupByTermsField(docs: readonly Doc[], field: string): readonly AggBucketGroup[] {
+type TermsKey = (source: Record<string, unknown>) => unknown;
+
+/**
+ * The fake cannot run Painless, so it emulates the one script the CLI sends — the route-path
+ * script, which reads `request.keyword` and cuts it at the first `?`. Any other script gets
+ * no key extractor at all, so a regression that sends a different script yields no buckets.
+ */
+function termsKeyFor(terms: Record<string, unknown>): TermsKey | undefined {
+  if (typeof terms["field"] === "string") {
+    const field = terms["field"].replace(/\.keyword$/, "");
+    return (source) => getField(source, field);
+  }
+  const script = terms["script"];
+  const sourceText = isRecord(script) && typeof script["source"] === "string" ? script["source"] : "";
+  if (!sourceText.includes("doc['request.keyword']") || !sourceText.includes("indexOf('?')")) {
+    return undefined;
+  }
+  return (source) => {
+    const request = getField(source, "request");
+    return typeof request === "string" ? request.split("?")[0] : undefined;
+  };
+}
+
+function groupByTermsKey(docs: readonly Doc[], keyOf: TermsKey): readonly AggBucketGroup[] {
   const groups = new Map<string | number, Doc[]>();
   for (const doc of docs) {
-    const key = getField(doc._source, field);
+    const key = keyOf(doc._source);
     if (typeof key !== "string" && typeof key !== "number") {
       continue;
     }
@@ -303,9 +389,9 @@ function buildAggregations(docs: readonly Doc[], aggs: Record<string, unknown>):
     if (!isRecord(spec)) {
       continue;
     }
-    if (isRecord(spec["terms"]) && typeof spec["terms"]["field"] === "string") {
-      const field = spec["terms"]["field"].replace(/\.keyword$/, "");
-      const groups = groupByTermsField(docs, field);
+    const keyOf = isRecord(spec["terms"]) ? termsKeyFor(spec["terms"]) : undefined;
+    if (keyOf !== undefined) {
+      const groups = groupByTermsKey(docs, keyOf);
       const nestedAggs = isRecord(spec["aggs"]) ? spec["aggs"] : undefined;
       aggregations[name] = {
         buckets: groups.map((group) => ({
@@ -334,10 +420,13 @@ function handlePlainSearch(body: Record<string, unknown>): unknown {
   if (isRecord(aggs)) {
     return { hits: { total: { value: matches.length }, hits: [] }, aggregations: buildAggregations(matches, aggs) };
   }
-  // Every existing caller of this fallback (errors/latency/top-routes/apps/sources) passes `aggs`
-  // and only reads `.aggregations` above, never `.hits` — until `trace`'s plain (non-PIT)
-  // `vcap_request_id` lookup, which needs the matched documents themselves back.
-  return { hits: { total: { value: matches.length }, hits: matches.map((doc) => ({ _id: doc._id, _source: doc._source })) } };
+  // Row-returning plain searches: `trace`'s `vcap_request_id` lookup and `search` when its whole
+  // result fits one page. Honors a leading `@timestamp` sort, `size` (with OpenSearch's default when absent)
+  // and `_source.includes` the way the real cluster does, so the e2e row assertions see the same
+  // order and the same fields a live search would.
+  const size = typeof body["size"] === "number" ? body["size"] : 10;
+  const page = sortedForBody(matches, body).slice(0, size);
+  return { hits: { total: { value: matches.length }, hits: page.map((doc) => ({ _id: doc._id, _source: projectSource(doc._source, body) })) } };
 }
 
 function handleSpanSearch(body: Record<string, unknown>): unknown {
@@ -367,6 +456,8 @@ function handleMapping(): unknown {
 export interface FakeOpenSearch {
   readonly url: string;
   readonly close: () => Promise<void>;
+  /** How many Point-in-Time searches have been opened so far, so a test can tell which path `search` took. */
+  readonly pitOpenCount: () => number;
 }
 
 /** Start the fake OpenSearch Dashboards console-proxy server, with Point-in-Time support cf-metrics's/cf-otel's fixtures do not need. */
@@ -421,6 +512,7 @@ export async function startFakeOpenSearch(): Promise<FakeOpenSearch> {
       const port = typeof address === "object" && address !== null ? address.port : 0;
       resolve({
         url: `http://127.0.0.1:${String(port)}`,
+        pitOpenCount: () => pitCounter,
         close: async () => {
           await new Promise<void>((done) => {
             server.close(() => {
