@@ -21,12 +21,15 @@ interface CdpRequest {
   readonly method: string;
 }
 
+type EnableBehaviour = "stream-forever" | "fail-and-stop-answering";
+
 /**
- * An inspector that answers everything at once except `Debugger.enable`: for
- * that one it keeps streaming `Debugger.scriptParsed`, like a large app over
- * a slow tunnel, and never answers.
+ * An inspector that answers everything at once except `Debugger.enable`. With
+ * "stream-forever" it keeps streaming `Debugger.scriptParsed`, like a large
+ * app over a slow tunnel, and never answers. With "fail-and-stop-answering" it
+ * rejects the request and then answers nothing more.
  */
-async function startSlowEnableInspector(): Promise<FakeInspector> {
+async function startSlowEnableInspector(behaviour: EnableBehaviour = "stream-forever"): Promise<FakeInspector> {
   const server: Server = createServer((req, res) => {
     if (req.url !== "/json/list") {
       res.writeHead(404).end();
@@ -55,8 +58,17 @@ async function startSlowEnableInspector(): Promise<FakeInspector> {
     socket.on("close", () => {
       resolveClosed();
     });
+    let answering = true;
     socket.on("message", (data: Buffer) => {
       const request = JSON.parse(data.toString("utf8")) as CdpRequest;
+      if (!answering) {
+        return;
+      }
+      if (request.method === "Debugger.enable" && behaviour === "fail-and-stop-answering") {
+        answering = false;
+        socket.send(JSON.stringify({ id: request.id, error: { code: -32000, message: "enable failed" } }));
+        return;
+      }
       if (request.method !== "Debugger.enable") {
         socket.send(JSON.stringify({ id: request.id, result: {} }));
         return;
@@ -131,6 +143,18 @@ describe("connecting with an abort signal", () => {
     }, 150);
     await expect(connecting).rejects.toMatchObject({ code: "ABORTED" });
     await inspector.socketClosed;
+  });
+
+  it("reports a failed setup at once instead of waiting on an inspector that stopped answering", async () => {
+    for (const connect of [connectInspector, connectInspectorGroup]) {
+      inspector = await startSlowEnableInspector("fail-and-stop-answering");
+      const started = performance.now();
+      await expect(connect({ port: inspector.port })).rejects.toMatchObject({ code: "CDP_REQUEST_FAILED" });
+      expect(performance.now() - started).toBeLessThan(2_000);
+      await inspector.socketClosed;
+      await inspector.close();
+      inspector = undefined;
+    }
   });
 
   it("does not open a connection once the signal has already aborted", async () => {

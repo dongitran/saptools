@@ -258,11 +258,12 @@ export async function connectInspector(options: InspectorConnectOptions): Promis
       );
     });
   } catch (err: unknown) {
-    // The CdpClient is alive (its WS is open) but the inspector handshake
-    // failed before we could hand the session to the caller. Dispose so the
-    // underlying WS does not leak.
-    await workerDiscovery.dispose();
+    // The inspector handshake failed before the session reached the caller.
+    // Close the WebSocket first: the discovery then skips NodeWorker.disable,
+    // which an inspector that stopped answering would leave pending until
+    // the request timeout.
     client.dispose();
+    await workerDiscovery.dispose();
     throw err;
   }
 }
@@ -340,8 +341,9 @@ export async function connectInspectorGroup(
       return group;
     });
   } catch (error: unknown) {
-    await discovery.dispose();
+    // Closed first, as in connectInspector, so no request waits on it.
     parent.dispose();
+    await discovery.dispose();
     throw error;
   }
 }
