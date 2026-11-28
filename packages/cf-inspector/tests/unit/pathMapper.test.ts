@@ -23,21 +23,21 @@ describe("parseBreakpointSpec", () => {
   });
 
   it("rejects missing colon", () => {
-    expect(() => parseBreakpointSpec("file.ts")).toThrowError(CfInspectorError);
+    expect(() => parseBreakpointSpec("file.ts")).toThrow(CfInspectorError);
   });
 
   it("rejects non-positive line numbers", () => {
-    expect(() => parseBreakpointSpec("file.ts:0")).toThrowError(CfInspectorError);
-    expect(() => parseBreakpointSpec("file.ts:-3")).toThrowError(CfInspectorError);
+    expect(() => parseBreakpointSpec("file.ts:0")).toThrow(CfInspectorError);
+    expect(() => parseBreakpointSpec("file.ts:-3")).toThrow(CfInspectorError);
   });
 
   it("rejects non-integer lines", () => {
-    expect(() => parseBreakpointSpec("file.ts:1.5")).toThrowError(CfInspectorError);
-    expect(() => parseBreakpointSpec("file.ts:abc")).toThrowError(CfInspectorError);
+    expect(() => parseBreakpointSpec("file.ts:1.5")).toThrow(CfInspectorError);
+    expect(() => parseBreakpointSpec("file.ts:abc")).toThrow(CfInspectorError);
   });
 
   it("rejects empty file path", () => {
-    expect(() => parseBreakpointSpec(":42")).toThrowError(CfInspectorError);
+    expect(() => parseBreakpointSpec(":42")).toThrow(CfInspectorError);
   });
 });
 
@@ -97,7 +97,7 @@ describe("parseRemoteRoot", () => {
 
   it("rejects a regex: pattern longer than the length cap", () => {
     const long = "a".repeat(201);
-    expect(() => parseRemoteRoot(`regex:${long}`)).toThrowError(CfInspectorError);
+    expect(() => parseRemoteRoot(`regex:${long}`)).toThrow(CfInspectorError);
   });
 
   it("accepts a regex: pattern right at the length cap", () => {
@@ -106,9 +106,9 @@ describe("parseRemoteRoot", () => {
   });
 
   it("rejects a nested-quantifier regex pattern (classic catastrophic backtracking shape)", () => {
-    expect(() => parseRemoteRoot("regex:(a+)+$")).toThrowError(CfInspectorError);
-    expect(() => parseRemoteRoot("regex:(a*)+$")).toThrowError(CfInspectorError);
-    expect(() => parseRemoteRoot("/(\\d+)+/i")).toThrowError(CfInspectorError);
+    expect(() => parseRemoteRoot("regex:(a+)+$")).toThrow(CfInspectorError);
+    expect(() => parseRemoteRoot("regex:(a*)+$")).toThrow(CfInspectorError);
+    expect(() => parseRemoteRoot("/(\\d+)+/i")).toThrow(CfInspectorError);
   });
 
   it("still accepts a normal, non-nested-quantifier regex pattern", () => {

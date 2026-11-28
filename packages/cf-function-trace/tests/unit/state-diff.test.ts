@@ -202,7 +202,7 @@ describe("trace state diff", () => {
     ];
 
     for (const operations of invalidOperations) {
-      expect(() => applyStatePatch({ safe: true }, operations)).toThrowError(expect.objectContaining({
+      expect(() => applyStatePatch({ safe: true }, operations)).toThrow(expect.objectContaining({
         code: "INVALID_ARTIFACT",
       }));
     }
@@ -211,7 +211,7 @@ describe("trace state diff", () => {
   it("requires replace operations to target an existing property", () => {
     expect(() => applyStatePatch({ safe: true }, [
       { op: "replace", path: "/missing", value: false },
-    ])).toThrowError(expect.objectContaining({ code: "INVALID_ARTIFACT" }));
+    ])).toThrow(expect.objectContaining({ code: "INVALID_ARTIFACT" }));
   });
 
   it("replays changes to records containing an own __proto__ key", () => {

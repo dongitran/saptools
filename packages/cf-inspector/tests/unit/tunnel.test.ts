@@ -61,7 +61,7 @@ describe("openCfTunnel", () => {
     await expect(openCfTunnel({ region: "eu10", org: "org-a", space: "dev", app: "demo" }))
       .rejects.toMatchObject({
         code: "INSPECTOR_DISCOVERY_FAILED",
-        message: expect.stringMatching(/claims tunnel port 20000.*stale or still finishing setup/i) as unknown as string,
+        message: expect.stringMatching(/claims tunnel port 20000.*stale or still finishing setup/i),
       });
   });
 

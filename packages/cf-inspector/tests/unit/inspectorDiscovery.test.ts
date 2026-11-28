@@ -204,7 +204,7 @@ describe("startInspectorKeepalive", () => {
     });
     await expect(keepalive.failure).rejects.toMatchObject({
       code: "INSPECTOR_CONNECTION_FAILED",
-      message: expect.stringMatching(/3 consecutive keepalive probes.*no longer round-tripping/i) as unknown as string,
+      message: expect.stringMatching(/3 consecutive keepalive probes.*no longer round-tripping/i),
     });
     expect(probe).toHaveBeenCalledTimes(3);
   });

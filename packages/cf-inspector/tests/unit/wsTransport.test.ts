@@ -57,7 +57,7 @@ describe("wsTransportFactory connect timeout", () => {
         wsTransportFactory(`ws://127.0.0.1:${tcp.port.toString()}`, { connectTimeoutMs: 50 }),
       ).rejects.toMatchObject({
         code: "INSPECTOR_CONNECTION_FAILED",
-        message: expect.stringContaining("timed out after 50ms") as unknown as string,
+        message: expect.stringContaining("timed out after 50ms"),
       });
     } finally {
       await tcp.close();

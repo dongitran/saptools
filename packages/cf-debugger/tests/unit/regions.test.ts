@@ -143,7 +143,7 @@ describe("resolveApiEndpoint", () => {
     ["control character", "https://h.example/\n"],
     ["non-URL", "not-a-url"],
   ])("rejects an unsafe %s endpoint override", (_name, endpoint) => {
-    expect(() => resolveApiEndpoint("eu10", endpoint)).toThrowError(
+    expect(() => resolveApiEndpoint("eu10", endpoint)).toThrow(
       expect.objectContaining({ code: "UNSAFE_INPUT" }),
     );
   });
@@ -155,7 +155,7 @@ describe("resolveApiEndpoint", () => {
   });
 
   it("rejects non-string programmatic endpoint input with a coded error", () => {
-    expect(() => validateApiEndpointOverride(42)).toThrowError(
+    expect(() => validateApiEndpointOverride(42)).toThrow(
       expect.objectContaining({ code: "UNSAFE_INPUT" }),
     );
   });

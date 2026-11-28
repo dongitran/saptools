@@ -6,7 +6,9 @@ export default defineConfig({
     environment: "node",
     env: { SAPTOOLS_AUTO_UPDATE: "off" },
     pool: "forks",
-    poolOptions: { forks: { singleFork: true } },
+    // Run test files one at a time, as `poolOptions.forks.singleFork` did before Vitest 4. Keep the default
+    // `isolate: true`: the suites mock modules per file and fail when that state leaks between files.
+    maxWorkers: 1,
     coverage: {
       provider: "v8",
       reportsDirectory: "./coverage",
