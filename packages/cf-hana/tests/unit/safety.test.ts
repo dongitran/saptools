@@ -547,7 +547,7 @@ describe("evaluateGuard", () => {
       it("allows a HANA anonymous DO block through despite its internal semicolons", () => {
         const decision = evaluateGuard(
           "DO BEGIN DECLARE x INT; SELECT 1 INTO x FROM DUMMY; END;",
-          { readOnly: false, allowDestructive: false },
+          { readOnly: false, allowDestructive: true },
         );
         expect(decision.allowed).toBe(true);
       });
@@ -593,7 +593,30 @@ describe("evaluateGuard", () => {
   });
 });
 
+describe("evaluateGuard: statements whose writes the guard cannot see", () => {
+  const DEFAULT_GUARD = { readOnly: false, allowDestructive: false };
+
+  it.each(["DO BEGIN DELETE FROM T; END", "DO BEGIN TRUNCATE TABLE T; END;", "{call APP.REFRESH()}", "  { CALL APP.REFRESH() }"])(
+    "requires --allow-destructive for %j, like CALL",
+    (sql) => {
+      expect(evaluateGuard(sql, DEFAULT_GUARD)).toMatchObject({ allowed: false, violation: "destructive" });
+      expect(evaluateGuard(sql, { readOnly: false, allowDestructive: true }).allowed).toBe(true);
+    },
+  );
+});
+
 describe("evaluateGuard: reads with side effects in read-only mode", () => {
+  it.each(["SELECT * INTO T2 FROM T1", "WITH X AS (SELECT 1 AS A FROM DUMMY) SELECT A INTO T2 FROM X"])(
+    "refuses %j, which writes its result",
+    (sql) => {
+      expect(evaluateGuard(sql, { readOnly: true, allowDestructive: false })).toMatchObject({
+        allowed: false,
+        violation: "read-only",
+        reason: "read-only mode blocks SELECT ... INTO, which writes its result",
+      });
+    },
+  );
+
   const READ_ONLY = { readOnly: true, allowDestructive: false };
 
   it.each([
@@ -670,6 +693,12 @@ describe("applyAutoLimit", () => {
       applied: true,
       requestedLimit: 100,
     });
+  });
+
+  it("places the LIMIT before WITH PARAMETERS, where HANA requires it", () => {
+    expect(applyAutoLimit("SELECT 1 AS A FROM DUMMY WITH PARAMETERS ('LOCALE' = 'en')", 10).sql).toBe(
+      "SELECT 1 AS A FROM DUMMY LIMIT 11 WITH PARAMETERS ('LOCALE' = 'en')",
+    );
   });
 
   it("strips a trailing semicolon before appending LIMIT", () => {

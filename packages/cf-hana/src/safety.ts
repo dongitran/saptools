@@ -1,5 +1,10 @@
 import { DestructiveStatementError, ReadOnlyViolationError } from "./errors.js";
-import { isIdentifierChar, skipLineComment, skipWhitespace } from "./sql-scan.js";
+import {
+  isIdentifierChar,
+  skipLineComment,
+  skipWhitespace,
+  skipWhitespaceAndComments,
+} from "./sql-scan.js";
 import {
   classifyStatement,
   firstKeyword,
@@ -15,6 +20,16 @@ import type { StatementKind } from "./types.js";
 
 const DESTRUCTIVE_DDL_KEYWORDS = new Set(["DROP", "TRUNCATE", "ALTER"]);
 const UNSCOPED_WRITE_KEYWORDS = new Set(["UPDATE", "DELETE"]);
+/**
+ * Statements that run other statements the guard cannot inspect or back up:
+ * a procedure call, and an anonymous `DO BEGIN ... END` block.
+ */
+const OPAQUE_WRITE_KEYWORDS = new Set(["CALL", "DO"]);
+
+/** An ODBC escape such as `{call P()}`, which the HANA server expands itself. */
+function startsWithOdbcEscape(sql: string): boolean {
+  return sql.charAt(skipWhitespaceAndComments(sql, 0)) === "{";
+}
 
 export type GuardViolation = "read-only" | "destructive" | "multi-statement";
 
@@ -163,7 +178,11 @@ export function inspectStatement(sql: string): StatementInspection {
     // this is a safety net independent of the parser's own correctness, not
     // a substitute for fixing a specific parsing gap when one is found.
     const unresolvedWith = leading === "WITH" && withResolved === undefined;
-    return { kind, destructive: keyword === "CALL" || unresolvedWith, multiStatement: false };
+    return {
+      kind,
+      destructive: OPAQUE_WRITE_KEYWORDS.has(keyword) || unresolvedWith || startsWithOdbcEscape(sql),
+      multiStatement: false,
+    };
   }
   return { kind, destructive: false, multiStatement: false };
 }
@@ -184,6 +203,9 @@ function readSideEffect(sql: string): string | undefined {
   );
   if (locks) {
     return "SELECT ... FOR UPDATE/FOR SHARE LOCK, which locks the rows it reads";
+  }
+  if (words.includes("INTO")) {
+    return "SELECT ... INTO, which writes its result";
   }
   return /\.\s*NEXTVAL\b/i.test(masked) ? "NEXTVAL, which advances the sequence" : undefined;
 }
@@ -356,7 +378,11 @@ function trailingClause(
     if (entry.word === "FOR" && (LOCK_CLAUSE_WORDS.has(next.word) || DOCUMENT_CLAUSE_WORDS.has(next.word))) {
       return { start: entry.start, isDocument: DOCUMENT_CLAUSE_WORDS.has(next.word) };
     }
-    if (entry.word === "WITH" && next.word === "HINT" && nextNonSpaceChar(masked, next.end) === "(") {
+    if (
+      entry.word === "WITH" &&
+      (next.word === "HINT" || next.word === "PARAMETERS") &&
+      nextNonSpaceChar(masked, next.end) === "("
+    ) {
       return { start: entry.start, isDocument: false };
     }
   }
