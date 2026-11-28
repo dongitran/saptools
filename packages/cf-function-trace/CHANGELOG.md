@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.2
+
+- Accept `@saptools/cf-inspector` 0.10 as a dependency (range widened, no behaviour change).
+
 ## 0.3.1
 
 - Accept the self-updating releases of `@saptools/cf-inspector` as dependencies (range widened, no behaviour change).
