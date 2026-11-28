@@ -136,16 +136,19 @@ cf-hana info    <selector>                  Print the resolved connection metada
 cf-hana result  <command>                   Inspect saved query refs
 ```
 
-`ping` prints the round trip of a statement on an already open connection, then the
-time of the first statement, which also opened the connection:
-`OK  <host>  schema=<schema>  <round-trip>ms  (first query incl. connect: <n>ms)`.
-`info` also prints the selected `binding` and, when the app has several, every
-binding name. Schema and table names are matched exactly as stored (HANA upper-cases
-only unquoted SQL identifiers); an empty `tables` or `columns` listing keeps its
-header and adds a stderr note, with a did-you-mean when the name differs only in case.
+`ping` prints `OK  <host>  schema=<schema>  <n>ms`, where `<n>` is the latency of a
+`SELECT 1 FROM DUMMY` on an already open connection (a prepared statement: prepare,
+execute, and cleanup round trips). The first statement, which also opened the
+connection, is reported on stderr. `info` also prints the selected `binding` and,
+when the app has several, every binding name. Schema and table names are matched
+exactly as stored (HANA upper-cases only unquoted SQL identifiers); an empty `tables`
+or `columns` listing keeps its header and adds a stderr note naming close matches,
+including names that differ only in case. Catalog views list only what the database
+user may see, so an empty listing can also mean a missing privilege.
 
-Statements that `--read-only`, the destructive-statement guard, or the `?` parameter
-count would refuse are rejected before any Cloud Foundry lookup or database session.
+Statements that the write-backup planner, `--read-only`, the destructive-statement
+guard, or the `?` parameter count would refuse are rejected before any Cloud Foundry
+lookup or database session, in the order the connected flow would report them.
 
 Common options: `--refresh` (deprecated compatibility flag; binding discovery is already live), `--role <runtime|hdi>`, `--binding <name>` /
 `--binding-index <n>`, `--timeout <ms>`, `--read-only`, `--allow-destructive`,
@@ -439,11 +442,15 @@ mode `0600`.
   already treated as non-destructive regardless of any routine/trigger
   wrapper.
 - **Auto-limit** adds a `LIMIT` to a `SELECT` whose own top-level clauses do not
-  already cap the returned rows (default 100); a `LIMIT` or `TOP` inside a subquery
-  or CTE does not count. The `LIMIT` goes before trailing `FOR UPDATE`,
-  `FOR SHARE LOCK`, `FOR JSON`, `FOR XML`, and `WITH HINT(...)` clauses, where HANA
-  requires it. `QueryResult.truncated` reports when it clipped the result. Disable
-  with `autoLimit: false` / `--no-auto-limit`.
+  already cap the returned rows (default 100). A `LIMIT` or `TOP` inside a subquery
+  or CTE does not count, and neither does a `TOP` in one branch of a `UNION`,
+  `INTERSECT`, `EXCEPT`, or `MINUS`; a top-level `LIMIT` does. The `LIMIT` goes
+  before trailing `FOR UPDATE`, `FOR SHARE LOCK`, and `WITH HINT(...)` clauses,
+  where HANA requires it, so such a statement locks at most the capped rows. A
+  `FOR JSON` or `FOR XML` statement is left alone: its single result row holds the
+  whole document, and a `LIMIT` would cut rows inside it without any sign of
+  truncation. `QueryResult.truncated` reports when the cap clipped the result.
+  Disable with `autoLimit: false` / `--no-auto-limit`.
 
 The guard is a convenience, not a security control: always pass values as bound
 parameters.
@@ -499,13 +506,16 @@ tunnel path got a chance at all. This only ever shortens an
 otherwise-hanging attempt; it never affects a host that refuses quickly, or
 a configured timeout that is already shorter.
 
-A configured timeout below that ceiling (for example `--timeout 300`) can run
-out during the TLS and HANA handshake of a host that is perfectly reachable;
-a tunnel cannot speed that up. So when such a shortened direct attempt times
-out, `cf-hana` first checks whether the host accepts a plain TCP connection
-(up to 3s). If it does, the timeout is reported as-is with a stderr note to
-raise `--timeout`, and no SSH session is opened; if it does not, the tunnel
-fallback runs as before.
+A timeout you shorten below both the default and that ceiling (for example
+`--timeout 300`) can run out during the HANA handshake of a host that is
+perfectly reachable; a tunnel cannot speed that up. So when such a shortened
+direct attempt times out, `cf-hana` first checks, for up to 3s, whether the host
+completes a TLS handshake verified against the binding's certificate (no data is
+sent). If it does, the timeout is reported as-is with a stderr note, and no SSH
+session is opened; raise `--timeout` (15000 or more keeps the fallback) or pass
+`--tunnel`. A host that does not complete the handshake — including a proxy or
+firewall that accepts TCP but never answers TLS — gets the tunnel fallback as
+before, as does any timeout at the default or a longer value.
 
 `cf-hana` also disables SAP HANA Cloud's reactive mid-auth redirect (used
 for per-node/pod locality routing) on every connection, direct or tunneled:

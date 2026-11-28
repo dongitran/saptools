@@ -24,32 +24,42 @@ Every item below was reproduced against a live SAP HANA Cloud 4.00 database befo
   decimal text: `80`, `0.5`, `-42.75` instead of hdb's `8e+1`, `5e-1`, `-4.275e+1`. The rewrite moves
   the decimal point in the digit string, so no precision is lost; fixed-scale decimals are unchanged.
 - The automatic row cap no longer breaks valid SQL: the `LIMIT` is placed before trailing
-  `FOR UPDATE`, `FOR SHARE LOCK`, `FOR JSON`, `FOR XML`, and `WITH HINT(...)` clauses instead of after
-  them, which HANA rejected as a syntax error.
-- The automatic row cap is no longer switched off by a `LIMIT` or `TOP` inside a subquery or CTE, which
-  caps only that subquery: such a query returned every row with no row-limit notice.
+  `FOR UPDATE`, `FOR SHARE LOCK`, and `WITH HINT(...)` clauses instead of after them, which HANA
+  rejected as a syntax error. `FOR JSON` and `FOR XML` statements are no longer capped at all: their
+  single result row holds the whole document, so a `LIMIT` would cut rows inside it with no
+  truncation notice.
+- The automatic row cap is no longer switched off by a `LIMIT` or `TOP` inside a subquery or CTE, or by
+  a `TOP` in one branch of a `UNION`/`INTERSECT`/`EXCEPT`/`MINUS`, each of which caps only its own
+  part: such a query returned every row with no row-limit notice. A statement ending in two `--`
+  comment lines no longer gets its `LIMIT` inside the first comment.
 - `result show --column <c> --path <pointer>` works on `CLOB`/`NCLOB` cells, which the driver returns as
   bytes; it failed with `JSON Pointer requires a text cell` while `result search` read the same cell.
   `result search` also reports a JSON member once when both its key and its value match.
 - A `--timeout` shorter than the 15 s tunnel ceiling no longer opens SSH sessions when the database host
   is reachable. A handshake that outlived the short timeout was classified as lost connectivity, so the
   fallback tried `cf ssh` through the target app and then through other apps in the space before
-  reporting the same timeout about 27 s later. cf-hana now checks whether the host accepts a plain TCP
-  connection first and, if it does, reports the timeout with a note to raise `--timeout`.
+  reporting the same timeout about 27 s later. When the caller shortened the timeout, cf-hana now first
+  checks whether the host completes a TLS handshake verified against the binding's certificate and, if
+  it does, reports the timeout with a note to raise `--timeout` or pass `--tunnel`. A host that does not
+  complete the handshake, and any default or longer timeout, keep the tunnel fallback.
 
 ### Changed
 
-- `query` refuses a statement that `--read-only`, the destructive-statement guard, or the `?`
-  parameter count would reject before resolving bindings or opening a database session.
+- `query` refuses a statement that the write-backup planner, `--read-only`, the destructive-statement
+  guard, or the `?` parameter count would reject before resolving bindings or opening a database
+  session, in the same order the connected flow reports them.
 - Binding selection errors name the CLI flags (`--binding <name>`, `--binding-index <n>`) and list the
   available binding names or the valid index range.
 - `info` prints the selected `binding` and, when the app has several, all binding names.
 - An empty `tables` or `columns` listing keeps its header instead of printing `(0 row(s) affected)`,
-  and stderr says nothing was found, with a did-you-mean when a schema or object differs only in case.
-- `ping` prints the round trip of a statement on an open connection, followed by the time of the
-  first statement, which includes opening the connection; the single number it printed before was
-  mostly connection setup. Its `SELECT 1 FROM DUMMY` is no longer recorded in SQL history, like other
-  helper SQL. New `HanaClient.ping()`.
+  and stderr says nothing is visible there, naming close matches (including case-only differences).
+- `ping` keeps its `OK  <host>  schema=<schema>  <n>ms` line, but `<n>` now measures a statement on an
+  already open connection; the number it printed before was mostly connection setup, which is now
+  reported on stderr as the first statement's time. Scripts that read `<n>` as connect time should use
+  the stderr line. Its `SELECT 1 FROM DUMMY` is no longer recorded in SQL history, like other helper
+  SQL. New `HanaClient.ping()`.
+- When a result has several columns with the same name, value normalization follows the type of the
+  last one, whose value the row holds.
 - `result show --path /` explains that `/` names the member with an empty key and that `--path ""`
   addresses the whole document.
 

@@ -79,7 +79,8 @@ pre-image cannot be derived or stored, even with `--allow-destructive`.
 
 Use `tables` and `columns` for schema discovery; `columns` describes tables and views.
 Schema and object names are case-sensitive as stored (usually upper case); an empty
-listing prints a stderr note with a did-you-mean. Use `json-compact` for flat name lists:
+listing prints a stderr note naming close matches (it can also mean a missing
+privilege). Use `json-compact` for flat name lists:
 
 ```bash
 cf-hana tables eu10/example-org/space-demo/app-demo APP_SCHEMA --format json
@@ -139,6 +140,7 @@ skip the direct attempt and its connect-timeout cost. If every candidate app
 fails too, the original connection error is preserved unchanged; do not
 retry with a different selector without checking with the user first.
 
-If a short `--timeout` expires while the host still accepts TCP connections,
-the CLI says so and skips the tunnel; raise `--timeout` (the handshake needs a
-few seconds from distant regions) rather than adding `--tunnel`.
+If a shortened `--timeout` expires while the host still completes a TLS
+handshake, the CLI says so and skips the tunnel. Raise `--timeout` (the HANA
+handshake can need several seconds from distant regions; 15000 or more keeps the
+tunnel fallback), or pass `--tunnel` if the host is known to need one.
