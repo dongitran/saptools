@@ -82,7 +82,93 @@ async function startInspectorWithVanishingWorker(): Promise<FakeInspector> {
   };
 }
 
+interface ExitDuringAttach extends FakeInspector {
+  /** Methods sent to the worker before the connection closed. */
+  readonly workerMethods: string[];
+}
+
+/**
+ * An inspector whose main isolate exits while its one worker is still being
+ * attached: the worker's Debugger.enable is never answered.
+ */
+async function startInspectorExitingDuringAttach(): Promise<ExitDuringAttach> {
+  const workerMethods: string[] = [];
+  const server: Server = createServer((req, res) => {
+    const { port } = server.address() as AddressInfo;
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify([{
+      description: "node.js instance",
+      id: "fake",
+      title: "fake",
+      type: "node",
+      url: "file:///fake.js",
+      webSocketDebuggerUrl: `ws://127.0.0.1:${port.toString()}/fake`,
+    }]));
+  });
+  const sockets = new WebSocketServer({ server });
+  sockets.on("connection", (socket: WebSocket) => {
+    socket.on("message", (data: Buffer) => {
+      const request = JSON.parse(data.toString("utf8")) as CdpRequest & { readonly params?: { readonly message?: string } };
+      socket.send(JSON.stringify({ id: request.id, result: {} }));
+      if (request.method === "Runtime.enable") {
+        socket.send(JSON.stringify({
+          method: "Runtime.executionContextCreated",
+          params: { context: { id: 1, auxData: { isDefault: true } } },
+        }));
+      }
+      if (request.method === "NodeWorker.enable") {
+        socket.send(JSON.stringify({
+          method: "NodeWorker.attachedToWorker",
+          params: {
+            sessionId: "w1",
+            workerInfo: { workerId: "1", type: "worker", title: "pool", url: "file:///pool.js" },
+            waitingForDebugger: false,
+          },
+        }));
+      }
+      if (request.method === "NodeWorker.sendMessageToWorker") {
+        const inner = JSON.parse(request.params?.message ?? "{}") as CdpRequest;
+        workerMethods.push(inner.method);
+        if (inner.method === "Debugger.enable" && workerMethods.filter((method) => method === "Debugger.enable").length === 1) {
+          socket.send(JSON.stringify({ method: "Runtime.executionContextDestroyed", params: { executionContextId: 1 } }));
+        }
+      }
+    });
+  });
+  await new Promise<void>((resolve) => {
+    server.listen(0, "127.0.0.1", resolve);
+  });
+  return {
+    port: (server.address() as AddressInfo).port,
+    workerMethods,
+    close: async (): Promise<void> => {
+      for (const client of sockets.clients) {
+        client.terminate();
+      }
+      await new Promise<void>((resolve) => {
+        sockets.close(() => {
+          server.close(() => {
+            resolve();
+          });
+        });
+      });
+    },
+  };
+}
+
 describe("a session group", () => {
+  it("releases a worker that is still being attached when the target exits", async () => {
+    const exiting = await startInspectorExitingDuringAttach();
+    try {
+      await expect(connectInspectorGroup({ port: exiting.port })).rejects.toMatchObject({
+        code: "INSPECTOR_CONNECTION_FAILED",
+      });
+      expect(exiting.workerMethods).toEqual(expect.arrayContaining(["Debugger.setSkipAllPauses", "Debugger.resume"]));
+    } finally {
+      await exiting.close();
+    }
+  });
+
   let inspector: FakeInspector | undefined;
 
   afterEach(async () => {

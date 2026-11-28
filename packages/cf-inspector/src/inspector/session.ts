@@ -389,6 +389,8 @@ class DynamicInspectorSessionGroup implements InspectorSessionGroup {
   private readonly errorListeners = new Set<(error: Error) => void>();
   private readonly pending = new Set<Promise<void>>();
   private readonly detachedSessionIds = new Set<string>();
+  /** Clients of workers whose session is still being set up. */
+  private readonly attachingClients = new Set<CdpClient>();
   private readonly detachDiscoveryListeners: readonly (() => void)[];
   private initializationError: Error | undefined;
   private initializing = true;
@@ -467,8 +469,9 @@ class DynamicInspectorSessionGroup implements InspectorSessionGroup {
    */
   public async releaseForTargetExit(): Promise<void> {
     const main = this.sessions.get("main");
-    const workers = this.list().filter((session) => session !== main);
-    await Promise.allSettled(workers.map(releaseWorkerSession));
+    const workers = this.list().filter((session) => session !== main).map((session) => session.client);
+    // A worker still being attached has no session yet, but it may be paused.
+    await Promise.allSettled([...workers, ...this.attachingClients].map(releaseWorker));
     this.parent.dispose(targetExitError());
   }
 
@@ -524,11 +527,14 @@ class DynamicInspectorSessionGroup implements InspectorSessionGroup {
 
   private async attachWorker(worker: InspectorWorkerTarget): Promise<void> {
     const client = await createNodeWorkerClient(this.parent, worker.sessionId);
+    this.attachingClients.add(client);
     try {
       const session = await initSession(client, workerToInspectorTarget(worker), {
         kind: "worker",
         workerId: worker.workerId,
-      }, { skipAllPauses: this.skipAllPauses });
+      }, { skipAllPauses: this.skipAllPauses }).finally(() => {
+        this.attachingClients.delete(client);
+      });
       if (this.disposed || this.detachedSessionIds.delete(worker.sessionId)) {
         await session.dispose();
         return;
@@ -733,7 +739,7 @@ async function settleWithin(work: Promise<unknown>, ms: number): Promise<void> {
  */
 async function releaseWorkerOnTargetExit(parent: CdpClient, worker: InspectorSession): Promise<void> {
   parent.on("NodeRuntime.waitingForDisconnect", () => {
-    void releaseWorkerSession(worker).then(() => {
+    void releaseWorker(worker.client).then(() => {
       parent.dispose(targetExitError());
     });
   });
@@ -749,10 +755,10 @@ async function releaseWorkerOnTargetExit(parent: CdpClient, worker: InspectorSes
  * and resumes if it is paused. A worker left paused keeps the process alive
  * for good, because Node waits for it.
  */
-async function releaseWorkerSession(session: InspectorSession): Promise<void> {
+async function releaseWorker(client: CdpClient): Promise<void> {
   await settleWithin(Promise.allSettled([
-    session.client.send("Debugger.setSkipAllPauses", { skip: true }),
-    session.client.send("Debugger.resume"),
+    client.send("Debugger.setSkipAllPauses", { skip: true }),
+    client.send("Debugger.resume"),
   ]), 1_000);
 }
 
