@@ -315,6 +315,8 @@ test("log keeps NaN, -0, BigInt fields, and circular objects in its values", asy
     expect(JSON.parse(withBigInt.value ?? "null")).toEqual({ id: expect.stringMatching(/^\d+n$/u) as unknown });
     const circular = await run("(() => { const node = { name: user.name }; node.self = node; return node; })()");
     expect(JSON.parse(circular.value ?? "null")).toMatchObject({ self: "[Circular]" });
+    // A real Buffer renders as JSON.stringify renders it.
+    expect(await run("({ bytes: Buffer.from(\"hi\") })")).toMatchObject({ value: "{\"bytes\":{\"type\":\"Buffer\",\"data\":[104,105]}}" });
   } finally {
     await fixture.close();
   }

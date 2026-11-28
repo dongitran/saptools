@@ -102,10 +102,18 @@ function buildRenderer(maxValueLength: number | undefined): readonly string[] {
     // would keep nearly the whole string.
     "const emitString = (string) => { emit(json.stringify(string.length > room ? string.slice(0, room > 0 ? room : 0) : string)); };",
     // As in JSON.stringify, any object, a function included, or a BigInt may
-    // stand in for itself through toJSON.
-    "const resolve = (item, key) => item !== null",
-    "  && (typeof item === \"object\" || typeof item === \"function\" || typeof item === \"bigint\")",
-    "  && typeof item.toJSON === \"function\" ? item.toJSON(key) : item;",
+    // stand in for itself through toJSON. Node's Buffer#toJSON copies every
+    // byte into an array first, so only the bytes that can show are copied.
+    "const bufferJSON = globalObject.Buffer?.prototype?.toJSON;",
+    "const resolve = (item, key) => {",
+    "if (item === null || (typeof item !== \"object\" && typeof item !== \"function\" && typeof item !== \"bigint\")) { return item; }",
+    "const toJSON = item.toJSON;",
+    "if (typeof toJSON !== \"function\") { return item; }",
+    "if (bufferJSON !== undefined && toJSON === bufferJSON) {",
+    "return { type: \"Buffer\", data: list.prototype.slice.call(item, 0, room > 0 ? room : 0) };",
+    "}",
+    "return toJSON.call(item, key);",
+    "};",
     "const writable = (item) => item === null || (item !== undefined && typeof item !== \"function\" && typeof item !== \"symbol\");",
     ...buildValueWriter(),
     ...buildContainerWriters(),

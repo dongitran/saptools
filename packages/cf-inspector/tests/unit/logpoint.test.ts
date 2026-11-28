@@ -173,6 +173,24 @@ describe("buildLogpointCondition", () => {
     expect(Number(event?.["n"])).toBeLessThan(1_000);
   });
 
+  it("copies only the bytes of a Buffer that can show, instead of calling its toJSON", () => {
+    // A stand-in for Node's Buffer, whose toJSON copies every byte first.
+    const buffer = [
+      "(() => {",
+      "globalThis.__toJSONCalls = 0;",
+      "globalThis.Buffer = class Buffer extends Uint8Array {",
+      "toJSON() { globalThis.__toJSONCalls += 1; return { type: \"Buffer\", data: Array.from(this) }; }",
+      "};",
+      "return { payload: new globalThis.Buffer(1_000_000) };",
+      "})()",
+    ].join(" ");
+    const evaluation = evaluateInFrame(`${buildLogpointCondition(sentinel, buffer, { maxValueLength: 40 })} || globalThis.__toJSONCalls`);
+    expect(evaluation.results).toEqual([0]);
+    const event = JSON.parse(evaluation.payloads[0] ?? "{}") as Record<string, unknown>;
+    expect(event["v"]).toBe("{\"payload\":{\"type\":\"Buffer\",\"data\":[0,0,");
+    expect(Number(event["n"])).toBeLessThan(1_000);
+  });
+
   it("renders ordinary values exactly as JSON.stringify does", () => {
     const cases = [
       "({ b: 1, a: [1, \"two\", null, true], 2: \"two\", 1: \"one\", nested: { deep: { x: 0.1 } } })",
