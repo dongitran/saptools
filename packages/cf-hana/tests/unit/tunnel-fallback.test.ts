@@ -17,6 +17,7 @@ import { claimEstablishing, readTunnelCacheEntry } from "../../src/tunnel/cache.
 import type { TunnelCacheOptions } from "../../src/tunnel/cache.js";
 import { connectWithTunnelFallback } from "../../src/tunnel/fallback.js";
 import type { TunnelFallbackConfig, TunnelFallbackOverrides } from "../../src/tunnel/fallback.js";
+import { allocateLocalPort } from "../../src/tunnel/process.js";
 import type { SpawnTunnelProcessFn, TunnelChildProcess } from "../../src/tunnel/process.js";
 
 import { FakeHanaDriver } from "./fixtures/fake-driver.js";
@@ -466,21 +467,28 @@ describe("connectWithTunnelFallback: shortened direct timeout", () => {
     return new CfHanaError("TIMEOUT", `HANA connection timed out after ${String(ms)}ms`);
   }
 
+  interface ProbeCall {
+    readonly host: string;
+    readonly port: number;
+    readonly certificate: string;
+    readonly timeoutMs: number;
+  }
+
   function probeRecorder(reachable: boolean): {
-    readonly probe: (host: string, port: number, timeoutMs: number) => Promise<boolean>;
-    readonly calls: { readonly host: string; readonly port: number }[];
+    readonly probe: (host: string, port: number, certificate: string, timeoutMs: number) => Promise<boolean>;
+    readonly calls: ProbeCall[];
   } {
-    const calls: { readonly host: string; readonly port: number }[] = [];
+    const calls: ProbeCall[] = [];
     return {
-      probe: (host, port) => {
-        calls.push({ host, port });
+      probe: (host, port, certificate, timeoutMs) => {
+        calls.push({ host, port, certificate, timeoutMs });
         return Promise.resolve(reachable);
       },
       calls,
     };
   }
 
-  it("rethrows without any SSH tunnel when the host still accepts TCP connections", async () => {
+  it("rethrows without any SSH tunnel when the host completes a TLS handshake", async () => {
     const driver = new FakeHanaDriver();
     const timeout = connectTimeoutError(300);
     driver.connectErrors.push(timeout);
@@ -507,11 +515,14 @@ describe("connectWithTunnelFallback: shortened direct timeout", () => {
     expect(driver.connectCalls).toHaveLength(1);
     expect(spawnCalls).toEqual([]);
     expect(cf.cfAppsDirect).not.toHaveBeenCalled();
-    expect(reachability.calls).toEqual([{ host: config.host, port: config.port }]);
-    expect(statuses.join("\n")).toContain("not trying an SSH tunnel");
+    expect(reachability.calls).toEqual([
+      { host: config.host, port: config.port, certificate: config.certificate, timeoutMs: 3_000 },
+    ]);
+    expect(statuses.join("\n")).toContain("skipped the SSH tunnel fallback");
+    expect(statuses.join("\n")).toContain("--tunnel");
   });
 
-  it("still falls back to a tunnel when the host does not accept TCP connections either", async () => {
+  it("still falls back to a tunnel when the host does not complete a TLS handshake either", async () => {
     const driver = new FakeHanaDriver();
     driver.connectErrors.push(connectTimeoutError(300));
     const root = await tempRoot();
@@ -544,6 +555,19 @@ describe("connectWithTunnelFallback: shortened direct timeout", () => {
     expect(driver.connectCalls).toHaveLength(2);
   });
 
+  it("probes with a real TLS handshake by default, so a host that does not answer goes to the tunnel", async () => {
+    const driver = new FakeHanaDriver();
+    driver.connectErrors.push(connectTimeoutError(300));
+    const root = await tempRoot();
+    const closedPort = await allocateLocalPort();
+    const config = ambientConfig({ host: "127.0.0.1", port: closedPort, connectTimeoutMs: 300 });
+
+    const connection = await connectWithTunnelFallback(driver, config, successOverrides(root));
+
+    expect(connection).toBeDefined();
+    expect(driver.connectCalls[1]).toMatchObject({ host: "127.0.0.1", port: 39100 });
+  });
+
   it("does not probe a refused connection, which already proves the host is unreachable directly", async () => {
     const driver = new FakeHanaDriver();
     driver.connectErrors.push(connectivityError());
@@ -557,6 +581,45 @@ describe("connectWithTunnelFallback: shortened direct timeout", () => {
 
     expect(connection).toBeDefined();
     expect(reachability.calls).toEqual([]);
+  });
+});
+
+describe("connectWithTunnelFallback: raised tunnel ceiling", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.resetModules();
+  });
+
+  it("does not probe when the caller kept the default timeout, even with a ceiling above it", async () => {
+    vi.stubEnv("CF_HANA_TUNNEL_CANDIDATE_TIMEOUT_MS", "61000");
+    vi.resetModules();
+    const freshCf = await import("../../src/cf.js");
+    vi.spyOn(freshCf, "cfAppsDirect").mockResolvedValue("name   requested state\n");
+    const freshErrors = await import("../../src/errors.js");
+    const freshFallback = await import("../../src/tunnel/fallback.js");
+    const driver = new FakeHanaDriver();
+    driver.connectErrors.push(
+      new freshErrors.CfHanaError("TIMEOUT", "HANA connection timed out after 60000ms"),
+    );
+    const root = await tempRoot();
+    let probed = false;
+
+    const connection = await freshFallback.connectWithTunnelFallback(
+      driver,
+      ambientConfig({ connectTimeoutMs: 60_000 }),
+      {
+        ...successOverrides(root),
+        reachability: () => {
+          probed = true;
+          return Promise.resolve(true);
+        },
+      },
+    );
+
+    expect(connection).toBeDefined();
+    expect(probed).toBe(false);
+    expect(driver.connectCalls[0]).toMatchObject({ connectTimeoutMs: 60_000 });
+    expect(driver.connectCalls[1]).toMatchObject({ host: "127.0.0.1", port: 39100 });
   });
 });
 

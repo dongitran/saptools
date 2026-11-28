@@ -1,6 +1,7 @@
 import * as cf from "../cf.js";
 import type { CfExecContext } from "../cf.js";
 import {
+  DEFAULT_CONNECT_TIMEOUT_MS,
   DEFAULT_TUNNEL_CANDIDATE_TIMEOUT_MS,
   DEFAULT_TUNNEL_FALLBACK_BUDGET_MS,
   DEFAULT_TUNNEL_KEEPALIVE_SECONDS,
@@ -30,11 +31,11 @@ import {
 } from "./classifier.js";
 import {
   killTunnelProcess,
-  probeTcpEndpoint,
   spawnTunnel,
   withScopedCfSession,
 } from "./process.js";
 import type { SpawnTunnelDeps, SpawnTunnelResult } from "./process.js";
+import { probeTlsEndpoint } from "./reachability.js";
 
 /**
  * Everything `connectWithTunnelFallback` needs from `ConnectionConfig`,
@@ -65,12 +66,17 @@ export interface TunnelFallbackConfig {
 export interface TunnelFallbackOverrides {
   readonly cache?: TunnelCacheOptions;
   readonly process?: SpawnTunnelDeps;
-  /** Plain TCP reachability check for a direct host; defaults to a real socket probe. */
-  readonly reachability?: (host: string, port: number, timeoutMs: number) => Promise<boolean>;
+  /** TLS reachability check for a direct host; defaults to a real handshake (`probeTlsEndpoint`). */
+  readonly reachability?: (
+    host: string,
+    port: number,
+    certificate: string,
+    timeoutMs: number,
+  ) => Promise<boolean>;
 }
 
 const EXPIRY_SAFETY_MARGIN_MS = 30_000;
-/** A TCP handshake needs one round trip; this bounds the extra wait for a host that never answers. */
+/** A TCP plus TLS handshake needs two or three round trips; this bounds the wait for a host that never answers. */
 const REACHABILITY_PROBE_TIMEOUT_MS = 3_000;
 
 function directParamsOf(config: TunnelFallbackConfig): DriverConnectParams {
@@ -321,28 +327,44 @@ async function tryCachedTunnel(
   return { connection, hintApp: entry.app };
 }
 
+/** The shortest connect timeout that keeps the automatic tunnel fallback for any timeout. */
+function fullFallbackTimeoutMs(): number {
+  return Math.min(DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_TUNNEL_CANDIDATE_TIMEOUT_MS);
+}
+
 /**
  * A connect timeout normally means the host never answered, which is what an
- * IP allowlist looks like and what a tunnel fixes. But a caller-shortened
- * budget (e.g. `--timeout 300`) can also expire during the TLS and HANA
- * handshake of a host that is perfectly reachable, and a tunnel adds latency
- * rather than removing it - every candidate would fail the same way after an
- * SSH session was opened into it. Only in that shortened case is a plain TCP
- * connect probed: if the host answers, the timeout is reported as-is.
+ * IP allowlist looks like and what a tunnel fixes. But a timeout the caller
+ * shortened (e.g. `--timeout 300`) can also expire during the HANA handshake
+ * of a host that is perfectly reachable, and a tunnel only adds latency - every
+ * candidate would fail the same way after an SSH session was opened into it.
+ * Only in that caller-shortened case is the host probed, with a real TLS
+ * handshake verified against the binding's CA: a proxy that merely accepts
+ * TCP does not count. Default and longer timeouts always keep the fallback.
  */
 async function isShortenedTimeoutOnReachableHost(
   error: unknown,
   directParams: DriverConnectParams,
   overrides: TunnelFallbackOverrides,
 ): Promise<boolean> {
-  if (
-    !isConnectTimeoutFailure(error) ||
-    directParams.connectTimeoutMs >= DEFAULT_TUNNEL_CANDIDATE_TIMEOUT_MS
-  ) {
+  if (!isConnectTimeoutFailure(error) || directParams.connectTimeoutMs >= fullFallbackTimeoutMs()) {
     return false;
   }
-  const probe = overrides.reachability ?? probeTcpEndpoint;
-  return await probe(directParams.host, directParams.port, REACHABILITY_PROBE_TIMEOUT_MS);
+  const probe = overrides.reachability ?? probeTlsEndpoint;
+  return await probe(
+    directParams.host,
+    directParams.port,
+    directParams.certificate,
+    REACHABILITY_PROBE_TIMEOUT_MS,
+  );
+}
+
+function shortenedTimeoutNotice(host: string, timeoutMs: number): string {
+  return (
+    `${host} completed a TLS handshake, so the ${String(timeoutMs)}ms connect timeout most likely ` +
+    "ran out during HANA authentication; skipped the SSH tunnel fallback. Raise --timeout " +
+    `(${String(fullFallbackTimeoutMs())}ms or more keeps the fallback) or pass --tunnel.`
+  );
 }
 
 async function tryDirectConnect(
@@ -371,11 +393,8 @@ async function tryDirectConnect(
     if (!isConnectivityFailure(error)) {
       throw error;
     }
-    if (await isShortenedTimeoutOnReachableHost(error, boundedDirectParams, overrides)) {
-      config.onTunnelStatus?.(
-        `${config.host} accepts TCP connections, so the ${String(boundedDirectParams.connectTimeoutMs)}ms ` +
-          "connect timeout ran out during the HANA handshake; not trying an SSH tunnel - raise the timeout (--timeout)",
-      );
+    if (await isShortenedTimeoutOnReachableHost(error, directParams, overrides)) {
+      config.onTunnelStatus?.(shortenedTimeoutNotice(config.host, directParams.connectTimeoutMs));
       throw error;
     }
     return { connection: undefined, directError: error };
