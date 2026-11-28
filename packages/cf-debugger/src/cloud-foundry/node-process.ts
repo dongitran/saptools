@@ -63,16 +63,20 @@ export function resolveNodeTarget(input: NodeTargetSelectors): ResolvedNodeTarge
     : { process: processName, instance, nodePid: input.nodePid };
 }
 
+function procPortHex(port: number): string {
+  return port.toString(16).toUpperCase().padStart(4, "0");
+}
+
 export function buildNodeInspectorCommand(
   nodePid?: number,
   remotePort = DEFAULT_NODE_INSPECTOR_PORT,
 ): string {
   validateNodePid(nodePid);
   validateRemotePort(remotePort);
-  const remotePortHex = remotePort.toString(16).toUpperCase().padStart(4, "0");
   return NODE_INSPECTOR_SCRIPT
     .replace("__REQUESTED_NODE_PID__", nodePid?.toString() ?? "")
-    .replaceAll("__INSPECTOR_PORT_HEX__", remotePortHex);
+    .replaceAll("__INSPECTOR_PORT_HEX__", procPortHex(remotePort))
+    .replaceAll("__DEFAULT_INSPECTOR_PORT_HEX__", procPortHex(DEFAULT_NODE_INSPECTOR_PORT));
 }
 
 export function parseNodeInspectorMarkers(
@@ -136,11 +140,26 @@ function throwForRuntimeFailure(markers: ReadonlyMap<string, string>, remotePort
     throw new CfDebuggerError("USR1_SIGNAL_FAILED", `Failed to signal remote Node PID ${safePidText(signalFailed)}.`);
   }
   if (markers.has("saptools-inspector-not-ready")) {
-    throw new CfDebuggerError(
-      "INSPECTOR_NOT_READY",
-      `Remote Node inspector did not become ready on port ${remotePort.toString()}.`,
-    );
+    throw new CfDebuggerError("INSPECTOR_NOT_READY", inspectorNotReadyMessage(markers, remotePort));
   }
+}
+
+function inspectorNotReadyMessage(markers: ReadonlyMap<string, string>, remotePort: number): string {
+  const port = remotePort.toString();
+  const message = `Remote Node inspector did not become ready on port ${port}.`;
+  const selectedPid = readMarkerPid(markers, "saptools-inspector-not-ready");
+  const defaultPortOwner = readMarkerPid(markers, "saptools-inspector-default-port-owner");
+  if (
+    remotePort === DEFAULT_NODE_INSPECTOR_PORT ||
+    selectedPid === undefined ||
+    defaultPortOwner !== selectedPid
+  ) {
+    return message;
+  }
+  // SIGUSR1 opens the port from the app's own --inspect-port (default 9229), never --remote-port.
+  return `${message} Node PID ${selectedPid.toString()} is listening on the default inspector port ` +
+    `${DEFAULT_NODE_INSPECTOR_PORT.toString()} instead, and that inspector stays open until the ` +
+    `instance restarts. Re-run without --remote-port, or start the app with --inspect-port=${port}.`;
 }
 
 function readMarkerPid(markers: ReadonlyMap<string, string>, name: string): number | undefined {
@@ -159,6 +178,7 @@ function safePidText(raw: string): string {
 const NODE_INSPECTOR_SCRIPT = [
   "requested_node_pid=__REQUESTED_NODE_PID__",
   "inspector_port_hex=__INSPECTOR_PORT_HEX__",
+  "default_inspector_port_hex=__DEFAULT_INSPECTOR_PORT_HEX__",
   "is_node_pid() {",
   "  candidate_pid=\"$1\"",
   "  candidate_exe=\"$(readlink \"/proc/$candidate_pid/exe\" 2>/dev/null || true)\"",
@@ -232,6 +252,14 @@ const NODE_INSPECTOR_SCRIPT = [
   "  app_port_hex=\"$(printf '%04X' \"$PORT\" 2>/dev/null || true)\"",
   "  find_listener_pid \"$app_port_hex\"",
   "}",
+  "report_default_inspector_owner() {",
+  "  [ \"$inspector_port_hex\" != \"$default_inspector_port_hex\" ] || return 0",
+  "  default_inode=\"$(find_listener_inode \"$default_inspector_port_hex\")\"",
+  "  [ -n \"$default_inode\" ] || return 0",
+  "  if pid_owns_inode \"$selected_pid\" \"$default_inode\"; then",
+  "    echo \"saptools-inspector-default-port-owner=$selected_pid\"",
+  "  fi",
+  "}",
   "find_supports_lname=false",
   "if find /proc/self/fd -lname __saptools_no_match__ -print -quit >/dev/null 2>&1; then",
   "  find_supports_lname=true",
@@ -288,5 +316,6 @@ const NODE_INSPECTOR_SCRIPT = [
   // CF Linux stacks accept fractional sleep; retain a one-second POSIX fallback.
   "  sleep 0.25 2>/dev/null || sleep 1",
   "done",
+  "report_default_inspector_owner",
   "echo \"saptools-inspector-not-ready=$selected_pid\"",
 ].join("\n");

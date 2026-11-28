@@ -69,7 +69,9 @@ home deletion fails, warn that it may retain a refresh token and use
 
 - **Error: "No current CF target found"**: The user used a bare app name but hasn't run `cf target` recently. Use the full `<region>/<org>/<space>/<app>` selector.
 - **Error: "SESSION_ALREADY_RUNNING"**: There is already an active debugger session for this app. Use `cf-debugger list` to see it.
-- **Error: "SSH_NOT_ENABLED"**: No restart was performed. Check space-level SSH and roles; either enable/restart manually or, only with the user's approval, retry with `--allow-ssh-enable-restart`.
+- **Error: "SSH_NOT_ENABLED"**: No restart was performed. The message says whether SSH is off for the app itself (enable/restart manually or, only with the user's approval, retry with `--allow-ssh-enable-restart`) or blocked by a space or platform policy (a space or org manager must allow it; cf-debugger never changes policy, so do not retry with the restart flag).
+- **Error: "SSH_PERMISSION_DENIED"**: SSH is enabled for the app, its space, and the platform (or its state could not be verified), so the user's role is the problem: SSH needs the Space Developer role. Restarting cannot help.
+- **Error: "INSPECTOR_NOT_READY" with `--remote-port`**: `SIGUSR1` opens the app's own `--inspect-port` (default 9229), never the `--remote-port` value. When the message says the process listens on 9229 instead, re-run without `--remote-port`.
 - **Error: "CF_MUTATION_TIMEOUT"**: A permitted enable/restart was issued once and may still be completing on the platform. Check app state before retrying; cf-debugger deliberately does not repeat mutating commands.
 - **Error: "UNSAFE_INPUT" for `--api-endpoint`**: Only an absolute HTTPS endpoint without userinfo, query, fragment, or non-root path is accepted. Do not bypass this guard for a plaintext landscape because CF credentials are sent to the selected endpoint.
 - **Error: "TUNNEL_NOT_READY"**: The spawned local forward never bound. Use the retained/redacted CF SSH stderr to diagnose transport/authentication.
@@ -78,3 +80,9 @@ home deletion fails, warn that it may retain a refresh token and use
 
 On macOS, local ownership verification uses `lsof`. The CLI names this soft
 dependency when it is unavailable.
+
+## Remote Effects
+
+- The inspector that `SIGUSR1` opens stays listening on the container's loopback interface after `stop`, which closes only the local tunnel, until that instance restarts. A later `start` reuses it without another signal. Tell the user when a session leaves an inspector open on an app they care about.
+- cf-debugger's readiness check only reads `/json/list`; it never attaches a debugger session.
+- The app log records the remote side: `Debugger listening on ws://127.0.0.1:9229/<id>` (inspector opened), `Debugger attached.` (a client connected), and `Debugger ending on ...` (the last client left; the inspector keeps listening). Busy apps can push these lines out of `cf logs --recent` within seconds; use `cf-log-search search --app <app> --query "Debugger" --since 1h` for history.

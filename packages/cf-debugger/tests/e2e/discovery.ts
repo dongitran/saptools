@@ -91,7 +91,8 @@ async function loginTo(
 ): Promise<boolean> {
   try {
     await cfExec(["api", apiEndpoint], env, 45_000);
-    await cfExec(["auth", email, password], env, 45_000);
+    // Credentials stay out of argv, where other local users and error messages could see them.
+    await cfExec(["auth"], { ...env, CF_USERNAME: email, CF_PASSWORD: password }, 45_000);
     return true;
   } catch {
     return false;
@@ -190,9 +191,10 @@ export async function discoverDebugTargets(
   password: string,
   count: number,
 ): Promise<readonly DebugTarget[]> {
-  const configuredTargets = await discoverConfiguredTargets(email, password, count);
-  if (configuredTargets.length >= count) {
-    return configuredTargets;
+  // Pinned targets are authoritative: falling back would signal Node processes in whatever
+  // other org or space the credentials can reach.
+  if (configuredTargetInput() !== undefined) {
+    return await discoverConfiguredTargets(email, password, count);
   }
 
   const regions = candidateRegions();

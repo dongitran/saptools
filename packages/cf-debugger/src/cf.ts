@@ -16,6 +16,8 @@ export {
 export type {
   CurrentCfTarget,
   CurrentCfTargetReadOptions,
+  SshDisabledScope,
+  SshEnablement,
   SshEnablementState,
 } from "./cloud-foundry/commands.js";
 export type {

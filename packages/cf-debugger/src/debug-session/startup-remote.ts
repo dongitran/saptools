@@ -6,6 +6,7 @@ import {
   isSshDisabledError,
   isSshPermissionError,
   type CfExecContext,
+  type SshEnablement,
 } from "../cf.js";
 import {
   buildNodeInspectorCommand,
@@ -115,13 +116,62 @@ function ensureRestartSafe(inputs: RemoteSignalInputs, stderr: string): void {
   }
 }
 
-async function enableAppSsh(inputs: RemoteSignalInputs, stderr: string): Promise<void> {
-  ensureRestartSafe(inputs, stderr);
-  const state = await cfSshEnabled(
-    inputs.options.app,
-    { ...inputs.context, phase: "checking app SSH state" },
+async function probeSshEnablement(
+  inputs: RemoteSignalInputs,
+  phase: string,
+): Promise<SshEnablement> {
+  return await cfSshEnabled(inputs.options.app, { ...inputs.context, phase });
+}
+
+function rejectSshPolicy(
+  options: StartDebuggerOptions,
+  enablement: SshEnablement,
+  stderr: string,
+): void {
+  if (enablement.disabledScope === "space") {
+    throw new CfDebuggerError(
+      "SSH_NOT_ENABLED",
+      `SSH is disabled for space ${options.space}, so enabling SSH for ${options.app} or ` +
+        "restarting it cannot help; no deployment change was made. A space or org manager can " +
+        `allow it with \`cf allow-space-ssh ${options.space}\`.`,
+      stderr,
+    );
+  }
+  if (enablement.disabledScope === "global") {
+    throw new CfDebuggerError(
+      "SSH_NOT_ENABLED",
+      `SSH is disabled for the whole Cloud Foundry platform, so enabling SSH for ${options.app} ` +
+        "or restarting it cannot help; no deployment change was made.",
+      stderr,
+    );
+  }
+}
+
+function sshPermissionDenied(
+  options: StartDebuggerOptions,
+  enablement: SshEnablement,
+  stderr: string,
+): CfDebuggerError {
+  const detail = enablement.state === "enabled"
+    ? "SSH is enabled for the app, its space, and the platform, so check that your user has " +
+      `the Space Developer role in ${options.org}/${options.space}.`
+    : "Its SSH enablement could not be verified; check your space role and the app, space, " +
+      "and platform SSH settings.";
+  return new CfDebuggerError(
+    "SSH_PERMISSION_DENIED",
+    `CF SSH permission was denied for ${options.app}. ${detail}`,
+    stderr,
   );
-  if (state === "enabled") {
+}
+
+async function enableAppSsh(
+  inputs: RemoteSignalInputs,
+  stderr: string,
+  known?: SshEnablement,
+): Promise<void> {
+  ensureRestartSafe(inputs, stderr);
+  const enablement = known ?? await probeSshEnablement(inputs, "checking app SSH state");
+  if (enablement.state === "enabled") {
     throw new CfDebuggerError(
       "SSH_NOT_ENABLED",
       `SSH is already enabled for ${inputs.options.app}, so restarting it is not a remedy. ` +
@@ -129,24 +179,22 @@ async function enableAppSsh(inputs: RemoteSignalInputs, stderr: string): Promise
       stderr,
     );
   }
-  if (state === "unknown") {
+  if (enablement.state === "unknown") {
     throw new CfDebuggerError(
       "SSH_STATE_UNKNOWN",
       `Could not verify whether SSH is enabled for ${inputs.options.app}; no deployment change was made.`,
       stderr,
     );
   }
+  rejectSshPolicy(inputs.options, enablement, stderr);
   inputs.emit("ssh-enabling", "Enabling app-level SSH");
   await inputs.transition("ssh-enabling", "Enabling app-level SSH");
   await cfEnableSsh(
     inputs.options.app,
     { ...inputs.context, phase: "enabling app SSH" },
   );
-  const confirmed = await cfSshEnabled(
-    inputs.options.app,
-    { ...inputs.context, phase: "confirming app SSH state" },
-  );
-  if (confirmed !== "enabled") {
+  const confirmed = await probeSshEnablement(inputs, "confirming app SSH state");
+  if (confirmed.state !== "enabled") {
     throw new CfDebuggerError(
       "SSH_STATE_UNKNOWN",
       `App-level SSH enablement for ${inputs.options.app} could not be confirmed; no restart was attempted.`,
@@ -154,8 +202,12 @@ async function enableAppSsh(inputs: RemoteSignalInputs, stderr: string): Promise
   }
 }
 
-async function enableAndRestart(inputs: RemoteSignalInputs, stderr: string): Promise<void> {
-  await enableAppSsh(inputs, stderr);
+async function enableAndRestart(
+  inputs: RemoteSignalInputs,
+  stderr: string,
+  known?: SshEnablement,
+): Promise<void> {
+  await enableAppSsh(inputs, stderr, known);
   const { app, org, space } = inputs.options;
   inputs.warn(
     `Restarting app ${app} in ${org}/${space} so newly enabled SSH becomes active.`,
@@ -184,6 +236,20 @@ async function retrySignal(inputs: RemoteSignalInputs): Promise<number> {
   );
 }
 
+async function recoverSshAuthorizationFailure(
+  inputs: RemoteSignalInputs,
+  stderr: string,
+): Promise<void> {
+  // CF CLI v7+ reports an app whose own SSH flag is off with the same generic authorization
+  // error as a missing space role, so the probed SSH state decides which failure this is.
+  const enablement = await probeSshEnablement(inputs, "checking app SSH state");
+  if (enablement.state !== "disabled") {
+    throw sshPermissionDenied(inputs.options, enablement, stderr);
+  }
+  rejectSshPolicy(inputs.options, enablement, stderr);
+  await enableAndRestart(inputs, stderr, enablement);
+}
+
 export async function signalRemoteNode(inputs: RemoteSignalInputs): Promise<number> {
   inputs.emit("signaling");
   await inputs.transition("signaling");
@@ -194,15 +260,11 @@ export async function signalRemoteNode(inputs: RemoteSignalInputs): Promise<numb
     return parseSignalResult(inputs.options.app, remotePort, result);
   }
   if (isSshPermissionError(result.stderr)) {
-    throw new CfDebuggerError(
-      "SSH_PERMISSION_DENIED",
-      `CF SSH permission was denied for ${inputs.options.app}. Check your space role and SSH policy.`,
-      result.stderr,
-    );
-  }
-  if (!isSshDisabledError(result.stderr)) {
+    await recoverSshAuthorizationFailure(inputs, result.stderr);
+  } else if (isSshDisabledError(result.stderr)) {
+    await enableAndRestart(inputs, result.stderr);
+  } else {
     return parseSignalResult(inputs.options.app, remotePort, result);
   }
-  await enableAndRestart(inputs, result.stderr);
   return await retrySignal(inputs);
 }

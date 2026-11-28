@@ -289,8 +289,12 @@ describe("cfSshOneShot", () => {
         command: "cf",
         deadlineAt: Date.now() - 1,
         phase: "remote signalling",
+        startupTimeoutMs: 12_000,
       },
-    )).rejects.toMatchObject({ code: "STARTUP_TIMEOUT" });
+    )).rejects.toMatchObject({
+      code: "STARTUP_TIMEOUT",
+      message: "Debugger startup exceeded its 12s deadline during remote signalling.",
+    });
     expect(mocks.spawn).not.toHaveBeenCalled();
   });
 

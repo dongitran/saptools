@@ -108,8 +108,10 @@ export async function cfTarget(
 
 export async function cfAppExists(appName: string, context: CfExecContext): Promise<boolean> {
   try {
+    // `--guid` needs one lookup instead of the full health summary (about a third of the
+    // latency on a remote landscape) and fails with the same "not found" diagnostic.
     await runCf({
-      args: ["app", appName],
+      args: ["app", appName, "--guid"],
       retryPolicy: "retry-transient",
     }, context);
     return true;
@@ -124,27 +126,56 @@ export async function cfAppExists(appName: string, context: CfExecContext): Prom
 }
 
 export type SshEnablementState = "disabled" | "enabled" | "unknown";
+export type SshDisabledScope = "app" | "global" | "space";
+
+export interface SshEnablement {
+  readonly state: SshEnablementState;
+  /** The layer `cf ssh-enabled` names as disabling SSH; older CLIs name none. */
+  readonly disabledScope?: SshDisabledScope;
+}
+
+function sshDisabledScope(lines: readonly string[]): SshDisabledScope | undefined {
+  // Cloud Controller reports only the first disabling layer: platform, then space, then app.
+  if (lines.includes("ssh is disabled globally")) {
+    return "global";
+  }
+  if (lines.some((line) => line.startsWith("ssh is disabled for space"))) {
+    return "space";
+  }
+  return lines.includes("ssh is disabled for app") ? "app" : undefined;
+}
+
+export function parseSshEnabledOutput(stdout: string): SshEnablement {
+  const lines = stdout
+    .split(/\r?\n/)
+    .map((line) => line.trim().toLowerCase())
+    .filter((line) => line.length > 0);
+  // Match the fixed status prefix so an app name inside the line cannot flip the verdict.
+  if (lines.some((line) => line.startsWith("ssh support is enabled"))) {
+    return { state: "enabled" };
+  }
+  if (!lines.some((line) => line.startsWith("ssh support is disabled"))) {
+    return { state: "unknown" };
+  }
+  const disabledScope = sshDisabledScope(lines);
+  return disabledScope === undefined
+    ? { state: "disabled" }
+    : { state: "disabled", disabledScope };
+}
 
 export async function cfSshEnabled(
   appName: string,
   context: CfExecContext,
-): Promise<SshEnablementState> {
+): Promise<SshEnablement> {
   try {
     const stdout = await runCf({
       args: ["ssh-enabled", appName],
       retryPolicy: "retry-transient",
     }, context);
-    const normalized = stdout.toLowerCase();
-    if (normalized.includes("ssh support is enabled")) {
-      return "enabled";
-    }
-    if (normalized.includes("ssh support is disabled")) {
-      return "disabled";
-    }
-    return "unknown";
+    return parseSshEnabledOutput(stdout);
   } catch (err: unknown) {
     rethrowControlFlowError(err);
-    return "unknown";
+    return { state: "unknown" };
   }
 }
 

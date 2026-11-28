@@ -11,6 +11,45 @@ const args = process.argv.slice(2);
 const cfHome = process.env["CF_HOME"] ?? process.cwd();
 const statePath = join(cfHome, "fake-cf-state.json");
 const logPath = process.env["CF_DEBUGGER_FAKE_LOG"];
+// CF CLI v7+ reports an app whose SSH flag is off with this generic authorization error.
+const SSH_AUTHORIZATION_ERROR =
+  "Error opening SSH connection: You are not authorized to perform the requested action.";
+const SSH_DISABLED_REASONS = {
+  app: "ssh is disabled for app",
+  space: "ssh is disabled for space 'dev'",
+  global: "ssh is disabled globally",
+};
+
+function sshDisabledOnce() {
+  return process.env["CF_DEBUGGER_FAKE_SSH_DISABLED_ONCE"] === "1";
+}
+
+function cliV7Style() {
+  return process.env["CF_DEBUGGER_FAKE_SSH_DISABLED_STYLE"] === "cf8";
+}
+
+function sshDisabledScope() {
+  return process.env["CF_DEBUGGER_FAKE_SSH_DISABLED_SCOPE"] || "app";
+}
+
+function sshEnabledFor(state) {
+  if (!sshDisabledOnce()) {
+    return true;
+  }
+  // A space or platform policy keeps SSH off even after the app flag is turned on.
+  return sshDisabledScope() === "app" && state.sshEnabled;
+}
+
+function sshEnabledOutput(app, enabled) {
+  if (!cliV7Style()) {
+    return enabled ? "SSH support is enabled\n" : "SSH support is disabled\n";
+  }
+  if (enabled) {
+    return `ssh support is enabled for app '${app}'.\n`;
+  }
+  const reason = SSH_DISABLED_REASONS[sshDisabledScope()] ?? SSH_DISABLED_REASONS.app;
+  return `ssh support is disabled for app '${app}'.\n${reason}\n`;
+}
 
 function logCommand() {
   if (logPath === undefined || logPath === "") {
@@ -131,12 +170,8 @@ function handleSsh() {
   };
   writeState(nextState);
 
-  if (
-    process.env["CF_DEBUGGER_FAKE_SSH_DISABLED_ONCE"] === "1" &&
-    !state.sshEnabled &&
-    nextState.signalAttempts === 1
-  ) {
-    exitWithError("SSH support is disabled");
+  if (sshDisabledOnce() && !sshEnabledFor(state) && nextState.signalAttempts === 1) {
+    exitWithError(cliV7Style() ? SSH_AUTHORIZATION_ERROR : "SSH support is disabled");
   }
   writeInspectorMarkers();
 }
@@ -195,13 +230,13 @@ function handleCommand() {
       if (process.env["CF_DEBUGGER_FAKE_APP_MISSING"] === "1") {
         exitWithError(`App '${args[1] ?? ""}' not found`);
       }
-      process.stdout.write(`name: ${args[1] ?? ""}\nstate: started\n`);
+      process.stdout.write(args.includes("--guid")
+        ? "00000000-0000-4000-8000-000000000000\n"
+        : `name: ${args[1] ?? ""}\nstate: started\n`);
       return;
     }
     case "ssh-enabled": {
-      const state = readState();
-      const enabled = state.sshEnabled || process.env["CF_DEBUGGER_FAKE_SSH_DISABLED_ONCE"] !== "1";
-      process.stdout.write(enabled ? "SSH support is enabled\n" : "SSH support is disabled\n");
+      process.stdout.write(sshEnabledOutput(args[1] ?? "", sshEnabledFor(readState())));
       return;
     }
     case "enable-ssh": {

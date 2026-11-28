@@ -3,6 +3,7 @@ import { CfDebuggerError } from "../types.js";
 import {
   normalizeSensitiveValues,
   redactSensitiveText,
+  startupDeadlineLabel,
   type CfExecContext,
 } from "./execute.js";
 import {
@@ -149,7 +150,8 @@ export function sshAbortError(context: CfExecContext): CfDebuggerError {
   if (context.deadlineAt !== undefined && Date.now() >= context.deadlineAt) {
     return new CfDebuggerError(
       "STARTUP_TIMEOUT",
-      `Debugger startup exceeded its configured deadline during ${context.phase ?? "remote signalling"}.`,
+      `Debugger startup exceeded its ${startupDeadlineLabel(context.startupTimeoutMs)} deadline ` +
+        `during ${context.phase ?? "remote signalling"}.`,
     );
   }
   return new CfDebuggerError("ABORTED", "Operation aborted by caller");

@@ -127,16 +127,25 @@ endpoint.
 
 Even with permission, a restart occurs only when all of these are true:
 
-1. the one-shot SSH error specifically says SSH support is disabled;
-2. `cf ssh-enabled <app>` proves app-level SSH is disabled;
+1. the one-shot SSH attempt fails with an SSH-disabled diagnostic, or with the
+   generic "not authorized" error that CF CLI v7+ prints for an app whose own
+   SSH flag is off;
+2. `cf ssh-enabled <app>` proves SSH is disabled at the app level, not by a
+   space or platform policy;
 3. this invocation runs `cf enable-ssh <app>`;
-4. a second probe proves app-level SSH is now enabled.
+4. a second probe proves SSH is now enabled.
 
-An unknown probe result, an already-enabled app, a permission error, or a
-space-level SSH policy never causes a restart. Before an allowed restart,
-stderr names the app and org/space. With an explicit `--node-pid`, automatic
-restart is always rejected because the container replacement invalidates that
-PID.
+An unknown probe result, an already-enabled app, a missing space role, or a
+space or platform SSH policy never causes a restart. A policy is reported
+with the command a space or org manager can run, and the app is not mutated.
+Before an allowed restart, stderr names the app and org/space. With an
+explicit `--node-pid`, automatic restart is always rejected because the
+container replacement invalidates that PID.
+
+CF CLI v7+ prints the same "not authorized" error for an app whose SSH flag is
+off as for a user without the Space Developer role, so cf-debugger runs the
+read-only `cf ssh-enabled <app>` probe before it chooses between
+`SSH_NOT_ENABLED` and `SSH_PERMISSION_DENIED`.
 
 Read-only CF commands have a 60-second per-attempt cap and retry transient
 transport errors with bounded exponential delays while the single overall
@@ -232,7 +241,8 @@ with `UNKNOWN_REGION`.
 
 1. Resolve and validate the endpoint, deadline, target, and credentials.
 2. Prune only provably stale state and register a unique session/port.
-3. Run `cf api`, environment-only `cf auth`, `cf target`, and an app existence check.
+3. Run `cf api`, environment-only `cf auth`, `cf target`, and a GUID-only app
+   existence check (`cf app <app> --guid`).
 4. Probe the selected instance through one-shot `cf ssh`.
 5. If an inspector already owns the remote port and is Node, reuse that PID.
 6. Otherwise:
@@ -259,9 +269,13 @@ results. GNU `find -lname` is capability-probed and is normally fast; the
 portable fallback walks descriptors with `readlink` and can take roughly
 10–12 seconds in a descriptor-heavy non-GNU container.
 
-`--remote-port` does not choose the port opened by `SIGUSR1`; Node always uses
-its default inspector port for that signal. A non-default value is therefore
-for an app already started with matching `--inspect=<port>`.
+`--remote-port` does not choose the port opened by `SIGUSR1`. Node opens the
+port from the app's own `--inspect-port` option (default `9229`, also settable
+through `NODE_OPTIONS`), so a non-default value is for an app started with a
+matching `--inspect=<port>` or `--inspect-port=<port>`. When the requested
+port never opens but the selected process now listens on `9229`,
+`INSPECTOR_NOT_READY` says so. That inspector stays open until the instance
+restarts, and a start without `--remote-port` reuses it.
 
 ### Status sequence
 
@@ -355,7 +369,7 @@ domain code; it is never converted into success.
 | `CF_MUTATION_TIMEOUT` | A deployment mutation timed out, was not retried, and may still be completing remotely |
 | `STARTUP_TIMEOUT`, `ABORTED` | Overall deadline expired, or caller/stop intent cancelled startup |
 | `APP_NOT_FOUND` | The targeted app does not exist in the selected org/space |
-| `SSH_NOT_ENABLED`, `SSH_PERMISSION_DENIED`, `SSH_STATE_UNKNOWN` | Restart refused/not useful, permission denied, or SSH state ambiguous |
+| `SSH_NOT_ENABLED`, `SSH_PERMISSION_DENIED`, `SSH_STATE_UNKNOWN` | SSH is disabled for the app, its space, or the platform; SSH is enabled but the user's role (or an unverifiable SSH state) denies it; or the SSH state is ambiguous |
 | `NODE_PID_RESTART_UNSAFE` | Explicit PID cannot survive an app restart |
 | `NODE_PROCESS_NOT_FOUND`, `NODE_PROCESS_AMBIGUOUS`, `NODE_PID_INVALID` | Remote Node selection failed closed |
 | `USR1_SIGNAL_FAILED`, `INSPECTOR_NOT_READY`, `INSPECTOR_OWNER_MISMATCH`, `INSPECTOR_OUTPUT_TOO_LARGE` | Remote signal/ownership protocol failed |
@@ -418,8 +432,29 @@ Not by default. Inspector activation sends `SIGUSR1` to the verified Node
 process, but app-level SSH enablement and `cf restart` require explicit
 `--allow-ssh-enable-restart` permission. Even with permission, restart occurs
 only after this run changes app SSH from proven disabled to proven enabled; an
-already-enabled, unknown, permission-denied, or space-policy result never
-restarts the app.
+already-enabled, unknown, permission-denied, or space/platform-policy result
+never restarts the app.
+
+The inspector that `SIGUSR1` opens listens on the container's loopback
+interface and stays open after `stop`, which closes only the local tunnel. It
+closes when that app instance restarts, and a later `start` reuses it without
+another signal. Readiness checks only read `/json/list`; cf-debugger never
+attaches a debugger session itself.
+
+### How can I confirm what happened inside the app container?
+
+Node writes its inspector events to the app's stderr, so they appear in the
+app log stream:
+
+| Log line | Meaning |
+| --- | --- |
+| `Debugger listening on ws://127.0.0.1:9229/<id>` | `SIGUSR1` opened the inspector |
+| `Debugger attached.` | A debugger client connected through the tunnel |
+| `Debugger ending on ws://127.0.0.1:9229/<id>` | The last client disconnected; the inspector keeps listening |
+
+A busy app can push these lines out of `cf logs <app> --recent` within
+seconds, so search a historical log backend (for example SAP Cloud Logging)
+when you need them later.
 
 ### Is session state always removed when the CLI exits?
 

@@ -1,5 +1,29 @@
 # Changelog
 
+## Unreleased
+
+- **Disabled app SSH is no longer reported as a permission problem.** CF CLI v7+ prints the same
+  "not authorized" error for an app whose own SSH flag is off as for a user without the Space
+  Developer role. A read-only `cf ssh-enabled` probe now tells them apart: a disabled app fails
+  with `SSH_NOT_ENABLED` and the enable/restart guidance, so `--allow-ssh-enable-restart` works
+  with CF CLI v7+, and `SSH_PERMISSION_DENIED` now means SSH is enabled but the role is missing
+  (or the SSH state could not be verified).
+- **Space and platform SSH policies are never worked around.** When `cf ssh-enabled` names a space
+  or platform policy, startup fails with `SSH_NOT_ENABLED` and the `cf allow-space-ssh` hint
+  instead of running `cf enable-ssh`, even with restart permission.
+- **Faster startup.** The app existence check runs `cf app <app> --guid`, one lookup instead of the
+  full health summary, which saved about 2.4 seconds per start against a remote landscape.
+- **Clear `--remote-port` mismatches.** When the requested inspector port never opens but the
+  selected Node process listens on the default port 9229, `INSPECTOR_NOT_READY` says so, notes that
+  this inspector stays open until the instance restarts, and suggests `--inspect-port`.
+- Startup timeouts during remote signalling and tunnel startup now name the configured duration,
+  like CF command timeouts.
+- Live E2E discovery passes `cf auth` credentials through the environment instead of argv, and
+  pinned `CF_DEBUGGER_E2E_*` targets no longer fall back to scanning other regions, orgs, and
+  spaces.
+- Docs describe the inspector's lifetime after `stop` and the Node log lines that confirm
+  activation, attach, and detach.
+
 ## 0.3.0
 
 - **Self-updating.** Every command now checks npm for a newer `@saptools/cf-debugger` (at most once an hour)
