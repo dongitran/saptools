@@ -71,6 +71,18 @@ describe("count command", () => {
     logSpy.mockRestore();
   });
 
+  it("rejects a single-value filter given twice, as search does", async () => {
+    const program = new Command();
+    registerCountCommand(program);
+    const errorSpy = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    program.exitOverride();
+
+    await expect(program.parseAsync(["node", "cf-log-search", "count", "--level", "warn", "--level", "warning"])).rejects.toThrow(/--level was given more than once/);
+    expect(countMock).not.toHaveBeenCalled();
+
+    errorSpy.mockRestore();
+  });
+
   it.each(["not-a-number", "1e2"])("rejects --status %j before any network call", async (status) => {
     const program = new Command();
     registerCountCommand(program);

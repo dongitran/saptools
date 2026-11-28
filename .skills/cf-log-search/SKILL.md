@@ -37,9 +37,11 @@ If `cf-log-search` is missing, install it from `@saptools/cf-log-search`:
    one; router rows have none, they are already fully structured), and exact
    `--vcap-request-id`/`--correlation-id`/`--status` filters. Each of these filters takes one
    value; giving one twice is an error.
-   `--query` is plain words, every one of which must appear, in any order. There is no
-   `AND`/`OR`/`NOT` or `*` wildcard syntax — such input is rejected with an explanation, because
-   `OR` would otherwise just be one more required word — and quotes are ignored. Letters joined by
+   `--query` is plain words, every one of which must appear, in any order; quotes are ignored and
+   lower-case `and`/`or`/`not` are ordinary words. There is no operator syntax: a standalone
+   upper-case `AND`/`OR`/`NOT`, `&&`/`||`, a `+`/`-`/`!` in front of a word, or a `*` at a word's
+   start or end is rejected with an explanation, since it would otherwise be matched as one more
+   literal word (`error -timeout` would require "timeout"). Letters joined by
    `.`, `:`, `_` or `'` form a single word (`com.example.Service`, `prefix:name`, `snake_case`, an
    IP address), so search for the whole token: a fragment of it matches nothing.
    `--exclude-logger <name>` and `--exclude-query <text>` (both repeatable) drop a chatty logger or

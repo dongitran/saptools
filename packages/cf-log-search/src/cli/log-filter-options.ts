@@ -7,8 +7,10 @@ import type { LogFilterOpts } from "./commandTypes.js";
 import { collectRepeatable } from "./output.js";
 
 const WORD_CHARACTER = /[\p{L}\p{Nd}\p{Extended_Pictographic}]/u;
-const BOOLEAN_OPERATOR = /(?:^|\s)(?:AND|OR|NOT)(?=\s|$)/;
-const WILDCARD = /[\p{L}\p{Nd}]\*|\*[\p{L}\p{Nd}]/u;
+/** A standalone upper-case AND/OR/NOT, `&&`/`||`, or a `+`/`-`/`!` in front of a word — so `ORDER`, a negative number and `re-try` pass. */
+const OPERATOR_SYNTAX = /(?:^|\s)(?:AND|OR|NOT|&&|\|\|)(?=\s|$)|(?:^|\s)[-+!]\p{L}/u;
+/** A single `*` at a word's start or end — so a masked card number, a product such as `a*b`, or `**WARN**` pass. */
+const WILDCARD = /(?:^|\s)\*[\p{L}\p{Nd}]|[\p{L}\p{Nd}]\*(?=\s|$)/u;
 
 function parseStatusOption(value: string): number {
   const trimmed = value.trim();
@@ -25,18 +27,21 @@ function parseStatusOption(value: string): number {
  * answer something other than what was meant, and are rejected instead:
  * text with no word in it at all (letters, decimal digits or emoji — an
  * approximation of the cluster's standard analyzer, which has the final
- * say); a standalone AND/OR/NOT, which is not an operator there but one more
- * required word; and a `*` against a word, which the analyzer drops, so
- * `conn*` would match only the word "conn".
+ * say); operator syntax such as AND/OR/NOT or `-word`, which is no operator
+ * there — the analyzer keeps the word and drops the sign, so `error -timeout`
+ * would require "timeout", the opposite of what was meant; and a `*` at a
+ * word's edge, which the analyzer drops, so `conn*` would match only the word
+ * "conn".
  */
 function requireSearchableText(flag: string, value: string): string {
   if (!WORD_CHARACTER.test(value)) {
     throw new CfLogSearchError("CONFIG", `${flag} "${value}" has no letter or digit to match on — the message is matched word by word`);
   }
-  if (BOOLEAN_OPERATOR.test(value)) {
+  if (OPERATOR_SYNTAX.test(value)) {
+    const alternatives = flag === "--exclude-query" ? "repeat --exclude-query once per OR alternative" : "run one search per OR alternative, use --exclude-query for NOT";
     throw new CfLogSearchError(
       "CONFIG",
-      `${flag} "${value}" has no AND/OR/NOT syntax: every word is required. Drop AND, run one search per OR alternative, use --exclude-query for NOT, or write the word in lower case to match it literally`,
+      `${flag} "${value}" has no AND/OR/NOT, &&/|| or +/-/! operator syntax: every word is required. Drop AND, ${alternatives}, or write the word in lower case to match it literally`,
     );
   }
   if (WILDCARD.test(value)) {
@@ -45,7 +50,12 @@ function requireSearchableText(flag: string, value: string): string {
   return value;
 }
 
-/** Commander keeps only the last of a repeated single-value option; next to the repeatable --exclude-* flags that silently drops a filter, so a repeat is rejected. */
+/**
+ * Commander keeps only the last of a repeated single-value option; next to
+ * the repeatable --exclude-* flags that silently drops a filter, so a repeat
+ * is rejected. Commander passes an option's default as `previous` on its
+ * first use, so a wrapped option must not have one.
+ */
 function once<T>(flag: string, parse: (value: string) => T): (value: string, previous: T | undefined) => T {
   return (value, previous) => {
     if (previous !== undefined) {
@@ -74,7 +84,7 @@ export function withLogFilterOptions(command: Command): Command {
     .option("--source-type <type>", "filter by source type: RTR, APP/PROC/WEB, CELL, STG, API, or an APP/TASK/<id>", once("--source-type", asGiven))
     .option(
       "--query <text>",
-      "full-text match on the log message: every word must appear, in any order; plain words only, no AND/OR/NOT or * wildcards, and letters joined by . : _ or ' count as one word (rows with a message; RTR rows have none)",
+      "full-text match on the log message: every word must appear, in any order; plain words only, no AND/OR/NOT, +/-/! or * wildcard syntax, and letters joined by . : _ or ' count as one word (rows with a message; RTR rows have none)",
       once("--query", (value) => requireSearchableText("--query", value)),
     )
     .option("--exclude-logger <name>", "drop rows from this exact logger, e.g. a chatty one drowning out the rest (repeatable; RTR rows are never dropped)", collectRepeatable, [])

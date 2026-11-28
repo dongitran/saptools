@@ -154,10 +154,10 @@ function buildExclusionClauses(filters: LogSearchFilters): Record<string, unknow
 
 /**
  * Structured filters go under `bool.filter` (non-scoring, exact `.keyword`
- * sub-field matches — verified present with an `ignore_above: 256`
- * `.keyword` multi-field on `app_name`/`space_name`/`level`/`source_type`/
- * `correlation_id`/`vcap_request_id`/`msg` across all 52 backing-index
- * generations). Full-text search goes under `bool.must` as an analyzed
+ * sub-field matches — verified present with an `ignore_above` `.keyword`
+ * multi-field on `app_name`/`space_name`/`level`/`source_type`/
+ * `correlation_id`/`vcap_request_id`/`msg` in every backing-index
+ * generation checked). Full-text search goes under `bool.must` as an analyzed
  * `match` against `msg`, which every row type but RTR carries, and
  * exclusions under `bool.must_not`, which never drops a row for lacking
  * `logger`/`msg` — so never an RTR row. `logger.keyword` has the same

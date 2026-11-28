@@ -179,6 +179,12 @@ describe("search command", () => {
     ["--query", "refused AND db", /no AND\/OR\/NOT/],
     ["--query", "NOT found", /no AND\/OR\/NOT/],
     ["--exclude-query", "health OR ping", /no AND\/OR\/NOT/],
+    ["--query", "error -timeout", /no AND\/OR\/NOT/],
+    ["--query", "+refused db", /no AND\/OR\/NOT/],
+    ["--query", "!refused", /no AND\/OR\/NOT/],
+    ["--query", "refused && db", /no AND\/OR\/NOT/],
+    ["--query", "refused || db", /no AND\/OR\/NOT/],
+    ["--exclude-query", "health OR ping", /repeat --exclude-query/],
     ["--query", "conn*", /wildcard/],
     ["--exclude-query", "*refused", /wildcard/],
   ])("rejects operator syntax in %s %j, which would otherwise be searched as literal words", async (flag, text, message) => {
@@ -195,7 +201,21 @@ describe("search command", () => {
     errorSpy.mockRestore();
   });
 
-  it.each(["not found", "SELECT * FROM users", "status 403", "deadline 🔥 exceeded", "🔥"])("accepts plain words %j, including a lower-case not, a standalone * and emoji", async (text) => {
+  it.each([
+    "not found",
+    "SELECT * FROM users",
+    "status 403",
+    "deadline 🔥 exceeded",
+    "🔥",
+    "ERROR connecting",
+    "ORDER failed",
+    "ANDROID NOTICE",
+    "card ****1234 declined",
+    "2*3",
+    "**WARN** disk",
+    "exit code -1",
+    "re-try failed",
+  ])("accepts plain words %j — operators only count as whole words, and a * only next to a word's edge", async (text) => {
     await runSearch(["--query", text, "--format", "json"]);
 
     const query = searchBodies()[0]?.["query"] as { bool: { must: unknown[] } };
@@ -207,13 +227,19 @@ describe("search command", () => {
     ["--logger", "audit", "--logger", "remote"],
     ["--app", "a", "--app", "b"],
     ["--status", "500", "--status", "404"],
+    ["--log-space", "a", "--log-space", "b"],
+    ["--level", "warn", "--level", "warning"],
+    ["--source-type", "RTR", "--source-type", "CELL"],
+    ["--vcap-request-id", "a", "--vcap-request-id", "b"],
+    ["--correlation-id", "a", "--correlation-id=b", undefined],
   ])("rejects %s given twice instead of silently keeping only the last value", async (flag, first, again, second) => {
     const program = new Command();
     registerSearchCommand(program);
     const errorSpy = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
     program.exitOverride();
 
-    await expect(program.parseAsync(["node", "cf-log-search", "search", flag, first, again, second])).rejects.toThrow(/more than once/);
+    const args = [flag, first, again, second].filter((arg): arg is string => arg !== undefined);
+    await expect(program.parseAsync(["node", "cf-log-search", "search", ...args])).rejects.toThrow(/more than once/);
     expect(rawMock).not.toHaveBeenCalled();
 
     errorSpy.mockRestore();

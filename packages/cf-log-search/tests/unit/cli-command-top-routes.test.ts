@@ -1,3 +1,4 @@
+import { OpenSearchRequestError } from "@saptools/core";
 import { Command } from "commander";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -75,12 +76,39 @@ describe("top-routes command", () => {
     logSpy.mockRestore();
   });
 
-  it("points a cluster's script rejection at --with-query-string", async () => {
-    searchMock.mockRejectedValueOnce(new Error('OpenSearch request to logs-cfsyslog-*/_search failed: HTTP 400 {"error":{"reason":"cannot execute [inline] scripts"}}'));
+  it("points a cluster's script rejection at --with-query-string, keeping its HTTP status", async () => {
+    searchMock.mockRejectedValueOnce(
+      new OpenSearchRequestError('OpenSearch request to logs-cfsyslog-*/_search failed: HTTP 400 {"error":{"reason":"cannot execute [inline] scripts"}}', { status: 400 }),
+    );
     const program = new Command();
     registerTopRoutesCommand(program);
 
-    await expect(program.parseAsync(["node", "cf-log-search", "top-routes", "--format", "json"])).rejects.toThrow(/cannot execute \[inline\] scripts.*--with-query-string/);
+    const failure = program.parseAsync(["node", "cf-log-search", "top-routes", "--format", "json"]);
+
+    await expect(failure).rejects.toThrow(/cannot execute \[inline\] scripts.*--with-query-string/);
+    await expect(failure).rejects.toMatchObject({ status: 400 });
+    // Narrowing the window cannot help a cluster that refuses scripts outright.
+    await expect(failure).rejects.not.toThrow(/--since/);
+  });
+
+  it.each([
+    ["an HTML error page", 401, "<html><script>window.location='/login'</script></html>"],
+    ["a JSON body that merely mentions the word", 403, '{"error":"no permissions for the description of this index"}'],
+  ])("passes an auth rejection with %s through untouched, so the stale credential is still refreshed", async (_label, status, body) => {
+    const rejection = new OpenSearchRequestError(`OpenSearch request to logs-cfsyslog-*/_search failed: HTTP ${String(status)} ${body}`, { status });
+    searchMock.mockRejectedValueOnce(rejection);
+    const program = new Command();
+    registerTopRoutesCommand(program);
+
+    await expect(program.parseAsync(["node", "cf-log-search", "top-routes", "--format", "json"])).rejects.toBe(rejection);
+  });
+
+  it("points a gateway timeout of the route script at a narrower window or --with-query-string", async () => {
+    searchMock.mockRejectedValueOnce(new OpenSearchRequestError("OpenSearch request to logs-cfsyslog-*/_search failed: HTTP 504 Gateway Time-out", { status: 504 }));
+    const program = new Command();
+    registerTopRoutesCommand(program);
+
+    await expect(program.parseAsync(["node", "cf-log-search", "top-routes", "--format", "json"])).rejects.toThrow(/Gateway Time-out.*--since.*--with-query-string/);
   });
 
   it("passes any other failure through untouched, so an auth rejection can still be retried", async () => {

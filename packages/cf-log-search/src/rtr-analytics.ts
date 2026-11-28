@@ -1,3 +1,5 @@
+import { isAuthRejection } from "@saptools/core";
+
 import { CfLogSearchError, errorMessage } from "./errors.js";
 import { resolveTimeRange } from "./query-builder.js";
 
@@ -38,26 +40,45 @@ export function routeTermsSource(withQueryString: boolean): Record<string, unkno
   return { script: { lang: "painless", source: ROUTE_PATH_SCRIPT } };
 }
 
+/** OpenSearch's own wording for a script it refused or failed to run — never the bare word, which an error page's body can contain anywhere. */
+const SCRIPT_FAILURE = /script_exception|\[inline\] scripts/i;
+const TIMEOUT = /timed out|gateway time-?out/i;
+
+function routeScriptHint(message: string): string | undefined {
+  if (SCRIPT_FAILURE.test(message)) {
+    return "grouping routes by request path runs a Painless script, which this cluster refused: pass --with-query-string to group by the raw request field instead.";
+  }
+  if (TIMEOUT.test(message)) {
+    return "grouping routes by request path runs a Painless script over every router row in the window: narrow --since/--until, or pass --with-query-string to group by the raw request field instead.";
+  }
+  return undefined;
+}
+
+function statusOf(error: unknown): number | undefined {
+  return error instanceof Error && "status" in error && typeof error.status === "number" ? error.status : undefined;
+}
+
 /**
  * Runs a route aggregation and, when it used the route-path script, points a
- * script rejection or a timeout at the ways around it: an instance can
+ * script failure or a timeout at the ways around it: an instance can
  * disallow inline scripts, and a very long window costs the script more than
- * a plain field aggregation. Any other failure — an auth rejection the
- * client retries on included — passes through untouched.
+ * a plain field aggregation. An auth rejection is never touched, even when
+ * its response body happens to mention scripts — the client must still see
+ * it to refresh the credential — and neither is any other failure.
  */
 export async function withRouteScriptHint<T>(usesScript: boolean, work: () => Promise<T>): Promise<T> {
   try {
     return await work();
   } catch (error) {
-    const message = errorMessage(error);
-    if (!usesScript || !/script|timed out/i.test(message)) {
+    const hint = usesScript && !isAuthRejection(error) ? routeScriptHint(errorMessage(error)) : undefined;
+    if (hint === undefined) {
       throw error;
     }
-    throw new CfLogSearchError(
-      "OPENSEARCH_REQUEST_FAILED",
-      `${message} — grouping routes by request path runs a Painless script on the cluster: narrow --since/--until, or pass --with-query-string to group by the raw request field instead.`,
-      { cause: error },
-    );
+    const status = statusOf(error);
+    throw new CfLogSearchError("OPENSEARCH_REQUEST_FAILED", `${errorMessage(error)} — ${hint}`, {
+      cause: error,
+      ...(status === undefined ? {} : { status }),
+    });
   }
 }
 

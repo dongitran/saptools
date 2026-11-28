@@ -19,11 +19,11 @@ All notable changes to `@saptools/cf-log-search` are documented in this file.
 
 ### Changed
 
-- `search` whose `--limit` fits in one page (the default does) makes a single plain request instead of opening and closing a Point-in-Time, and every search asks OpenSearch only for the fields a row is built from; a larger `--limit` still pages through a Point-in-Time, and its last page now asks only for the rows still needed. These noticeably shorten a search through the Dashboards console proxy.
-- `latency` rounds its percentiles, in every output format, instead of printing raw estimator floats.
+- `search` whose `--limit` fits in a single internal page of results (the default does) makes a single plain request instead of opening and closing a Point-in-Time, and every search asks OpenSearch only for the fields a row is built from; a larger `--limit` still pages through a Point-in-Time, and its last page now asks only for the rows still needed. These noticeably shorten a search through the Dashboards console proxy.
+- `latency` rounds its percentiles to the precision of the router-row summary in `search`'s message column, in every output format, instead of printing raw estimator floats.
 - Stricter input, rejected before any network call:
   - `--status` accepts only a valid HTTP status code; it used to coerce malformed values such as exponent notation, decimals or an empty string.
-  - `--query` must contain a word (a letter, digit or emoji) and no `AND`/`OR`/`NOT` operator or `*` wildcard, none of which the search supports. A blank `--query` used to be ignored, a punctuation-only one matched nothing, and `a OR b` required the literal word "or". `--exclude-query` follows the same rules.
+  - `--query` must contain a word (a letter, digit or emoji) and no operator syntax the search does not support: a standalone upper-case `AND`/`OR`/`NOT`, `&&`/`||`, a `+`/`-`/`!` in front of a word, or a `*` at a word's start or end. Now that every word is required, these would otherwise be matched as literal words — `error -timeout` would require "timeout". Lower-case `and`/`or`/`not` are ordinary words. A blank `--query` used to be ignored and a punctuation-only one matched nothing. `--exclude-query` follows the same rules.
   - `search`/`count` filters that take one value (`--app`, `--level`, `--query`, `--status`, ...) reject being given twice, instead of silently keeping only the last value.
 
 ### Library

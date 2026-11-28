@@ -84,8 +84,8 @@ function isoOffsetFromNow(msAgo: number): string {
 }
 
 /**
- * The documents added after the original ones (obj-*, tel-1) are all older
- * than every original one, so "newest RTR row" and "newest APP-log row" are
+ * The documents obj-* and tel-1, added after the original ones, are all
+ * older than every original one, so "newest RTR row" and "newest APP-log row" are
  * still rtr-1 and app-1, and no original per-app count changes: obj-* model
  * one OData endpoint hit with different `$filter` values, tel-1 a
  * chatty `metrics-exporter` logger at level error.

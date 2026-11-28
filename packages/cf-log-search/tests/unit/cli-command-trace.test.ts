@@ -207,8 +207,69 @@ describe("trace command", () => {
     expect(rtrLookup?.body["query"]).toEqual({
       bool: { filter: [{ term: { "vcap_request_id.keyword": "11111111-1111-4111-8111-111111111111" } }, { term: { "source_type.keyword": "RTR" } }] },
     });
+    expect(rtrLookup?.body["sort"]).toEqual([{ "@timestamp": "desc" }]);
     expect(searchCalls.find((call) => call.index === "otel-v1-apm-span-*")?.body["query"]).toEqual({ term: { traceId: "deaddeaddeaddeaddeaddeaddeaddead" } });
     expect(errSpy.mock.calls.map((call) => String(call[0])).join("")).not.toMatch(/nothing to join on/);
+    logSpy.mockRestore();
+    errSpy.mockRestore();
+  });
+
+  it("--with-span joins through a router row already among the shown rows without looking it up again", async () => {
+    vi.resetModules();
+    const searchCalls: { index: string; body: Record<string, unknown> }[] = [];
+    vi.doMock("../../src/cli/client-bootstrap.js", () => ({
+      withOpenSearchClient: vi.fn(async (_opts: unknown, work: (client: unknown) => Promise<void>) => {
+        await work({
+          search: vi.fn(async (index: string, body: Record<string, unknown>) => {
+            searchCalls.push({ index, body });
+            if (index === "otel-v1-apm-span-*") {
+              return { totalHits: 0, hits: [] };
+            }
+            return { totalHits: 61, hits: [fakeLogHit("app-1", "APP/PROC/WEB"), fakeLogHit("rtr-1", "RTR", { trace_id: "deaddeaddeaddeaddeaddeaddeaddead" })] };
+          }),
+        });
+      }),
+    }));
+    const { registerTraceCommand } = await import("../../src/cli/commands/trace.js");
+    const program = new Command();
+    registerTraceCommand(program);
+    const logSpy = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+    const errSpy = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+
+    await program.parseAsync(["node", "cf-log-search", "trace", "11111111-1111-4111-8111-111111111111", "--with-span", "--format", "json"]);
+
+    expect(searchCalls.map((call) => call.index)).toEqual(["logs-cfsyslog-*", "otel-v1-apm-span-*"]);
+    expect(searchCalls[1]?.body["query"]).toEqual({ term: { traceId: "deaddeaddeaddeaddeaddeaddeaddead" } });
+    logSpy.mockRestore();
+    errSpy.mockRestore();
+  });
+
+  it("--with-span reports nothing to join on when the direct router-row lookup finds none either", async () => {
+    vi.resetModules();
+    const searchCalls: { index: string; body: Record<string, unknown> }[] = [];
+    vi.doMock("../../src/cli/client-bootstrap.js", () => ({
+      withOpenSearchClient: vi.fn(async (_opts: unknown, work: (client: unknown) => Promise<void>) => {
+        await work({
+          search: vi.fn(async (index: string, body: Record<string, unknown>) => {
+            searchCalls.push({ index, body });
+            if (JSON.stringify(body["query"]).includes('"source_type.keyword":"RTR"')) {
+              return { totalHits: 0, hits: [] };
+            }
+            return { totalHits: 61, hits: [fakeLogHit("app-1", "APP/PROC/WEB")] };
+          }),
+        });
+      }),
+    }));
+    const { registerTraceCommand } = await import("../../src/cli/commands/trace.js");
+    const program = new Command();
+    registerTraceCommand(program);
+    const logSpy = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+    const errSpy = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+
+    await program.parseAsync(["node", "cf-log-search", "trace", "11111111-1111-4111-8111-111111111111", "--with-span", "--format", "json"]);
+
+    expect(errSpy.mock.calls.map((call) => String(call[0])).join("")).toMatch(/nothing to join on/);
+    expect(searchCalls.some((call) => call.index === "otel-v1-apm-span-*")).toBe(false);
     logSpy.mockRestore();
     errSpy.mockRestore();
   });
