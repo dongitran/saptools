@@ -1,4 +1,10 @@
-import { describe, expect, it } from "vitest";
+import { execFile, spawn, type ChildProcessByStdio } from "node:child_process";
+import { createServer, type Server } from "node:net";
+import { basename } from "node:path";
+import type { Readable } from "node:stream";
+import { promisify } from "node:util";
+
+import { afterEach, describe, expect, it } from "vitest";
 
 import {
   buildNodeInspectorCommand,
@@ -6,6 +12,8 @@ import {
   parseNodeInspectorMarkers,
   resolveNodeTarget,
 } from "../../src/cloud-foundry/node-process.js";
+
+const execFileAsync = promisify(execFile);
 
 describe("Cloud Foundry Node process targeting", () => {
   it("defaults legacy targets to the web process and instance zero", () => {
@@ -58,6 +66,7 @@ describe("Cloud Foundry Node process targeting", () => {
           "find_inspector_owner() {",
           "find_selected_inspector_owner() {",
           "find_app_port_listener() {",
+          "report_default_inspector_owner() {",
         ],
         "header": [
           "requested_node_pid=4312",
@@ -189,4 +198,152 @@ describe("Cloud Foundry Node process targeting", () => {
       expect.objectContaining({ code: "INSPECTOR_OUTPUT_TOO_LARGE" }),
     );
   });
+
+  it("explains a remote-port mismatch when the selected PID listens on the default port", () => {
+    expect(() => parseNodeInspectorMarkers([
+      "saptools-inspector-default-port-owner=4312",
+      "saptools-inspector-not-ready=4312",
+    ].join("\n"), 9230)).toThrow(expect.objectContaining({
+      code: "INSPECTOR_NOT_READY",
+      message: expect.stringMatching(
+        /port 9230\. Node PID 4312 is listening on the default inspector port 9229 instead.*--inspect-port=9230/,
+      ),
+    }));
+  });
+
+  it.each([
+    ["another PID owns the default port", "saptools-inspector-default-port-owner=9876\nsaptools-inspector-not-ready=4312\n", 9230],
+    ["no default-port owner was reported", "saptools-inspector-not-ready=4312\n", 9230],
+    ["the requested port is the default port", "saptools-inspector-default-port-owner=4312\nsaptools-inspector-not-ready=4312\n", 9229],
+  ] as const)("keeps the plain not-ready message when %s", (_label, stdout, remotePort) => {
+    expect(() => parseNodeInspectorMarkers(stdout, remotePort)).toThrow(expect.objectContaining({
+      code: "INSPECTOR_NOT_READY",
+      message: `Remote Node inspector did not become ready on port ${remotePort.toString()}.`,
+    }));
+  });
 });
+
+async function listenOnLoopback(server: Server, port: number): Promise<number> {
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(port, "127.0.0.1", resolve);
+  });
+  const address = server.address();
+  if (address === null || typeof address === "string") {
+    throw new Error("Expected a TCP address");
+  }
+  return address.port;
+}
+
+async function closeServer(server: Server): Promise<void> {
+  if (!server.listening) {
+    return;
+  }
+  await new Promise<void>((resolve) => {
+    server.close(() => {
+      resolve();
+    });
+  });
+}
+
+async function reserveLoopbackPorts(count: number): Promise<number[]> {
+  // Hold every probe server until all ports are known, so no two ports can collide.
+  const servers = Array.from({ length: count }, () => createServer());
+  try {
+    return await Promise.all(servers.map(async (server) => await listenOnLoopback(server, 0)));
+  } finally {
+    await Promise.all(servers.map(closeServer));
+  }
+}
+
+function spawnIdleNode(inspectPort: number): ChildProcessByStdio<null, Readable, null> {
+  return spawn(process.execPath, [
+    `--inspect-port=127.0.0.1:${inspectPort.toString()}`,
+    "-e",
+    "process.stdout.write('ready\\n'); setInterval(() => {}, 1000);",
+  ], {
+    // An inherited NODE_OPTIONS hook (such as an IDE auto-attach) could open an inspector first.
+    env: { ...process.env, NODE_OPTIONS: "" },
+    stdio: ["ignore", "pipe", "ignore"],
+  });
+}
+
+async function waitUntilReady(child: ChildProcessByStdio<null, Readable, null>): Promise<void> {
+  // SIGUSR1 terminates a Node process that has not installed its inspector handler yet.
+  await new Promise<void>((resolve, reject) => {
+    child.once("error", reject);
+    child.once("exit", (code, signal) => {
+      reject(new Error(`idle Node process exited early (${String(code ?? signal)})`));
+    });
+    child.stdout.once("data", () => {
+      resolve();
+    });
+  });
+}
+
+function withDefaultInspectorPort(script: string, port: number): string {
+  const defaultLine = `default_inspector_port_hex=${DEFAULT_NODE_INSPECTOR_PORT.toString(16).toUpperCase()}`;
+  const replaced = script.replace(defaultLine, `default_inspector_port_hex=${port.toString(16).toUpperCase().padStart(4, "0")}`);
+  expect(replaced).not.toBe(script);
+  return replaced;
+}
+
+describe.runIf(process.platform === "linux" && /^node(?:js)?$/.test(basename(process.execPath)))(
+  "remote inspector script against a local Node process",
+  () => {
+    let child: ChildProcessByStdio<null, Readable, null> | undefined;
+
+    afterEach(() => {
+      child?.kill("SIGKILL");
+      child = undefined;
+    });
+
+    it("stays silent when another process owns the default inspector port", async () => {
+      const [defaultPort = 0, inspectPort = 0, requestedPort = 0] = await reserveLoopbackPorts(3);
+      const holder = createServer();
+      await listenOnLoopback(holder, defaultPort);
+      try {
+        child = spawnIdleNode(inspectPort);
+        await waitUntilReady(child);
+        const pid = child.pid ?? 0;
+        const script = withDefaultInspectorPort(buildNodeInspectorCommand(pid, requestedPort), defaultPort);
+
+        const { stdout } = await execFileAsync("sh", ["-c", script], { timeout: 30_000 });
+
+        expect(stdout.trim().split("\n")).toEqual([`saptools-inspector-not-ready=${pid.toString()}`]);
+      } finally {
+        await closeServer(holder);
+      }
+    }, 40_000);
+
+    it("reports that SIGUSR1 opened a different port than the requested one", async () => {
+      const [defaultPort = 0, requestedPort = 0] = await reserveLoopbackPorts(2);
+      child = spawnIdleNode(defaultPort);
+      await waitUntilReady(child);
+      const pid = child.pid ?? 0;
+      const script = withDefaultInspectorPort(buildNodeInspectorCommand(pid, requestedPort), defaultPort);
+
+      const { stdout } = await execFileAsync("sh", ["-c", script], { timeout: 30_000 });
+
+      expect(stdout.trim().split("\n")).toEqual([
+        `saptools-inspector-default-port-owner=${pid.toString()}`,
+        `saptools-inspector-not-ready=${pid.toString()}`,
+      ]);
+    }, 40_000);
+
+    it("selects the requested PID once SIGUSR1 opens the requested inspector port", async () => {
+      const [inspectPort = 0] = await reserveLoopbackPorts(1);
+      child = spawnIdleNode(inspectPort);
+      await waitUntilReady(child);
+      const pid = child.pid ?? 0;
+
+      const { stdout } = await execFileAsync(
+        "sh",
+        ["-c", buildNodeInspectorCommand(pid, inspectPort)],
+        { timeout: 30_000 },
+      );
+
+      expect(parseNodeInspectorMarkers(stdout, inspectPort)).toEqual({ remoteNodePid: pid });
+    }, 40_000);
+  },
+);

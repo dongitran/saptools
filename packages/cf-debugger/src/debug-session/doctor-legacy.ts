@@ -4,6 +4,7 @@ import { join } from "node:path";
 import nodeProcess from "node:process";
 
 import { saptoolsDir } from "../paths.js";
+import { shellQuoteForCommand } from "../shell-quote.js";
 
 const LEGACY_STATE_FILENAME = "cf-debugger-state.json";
 const LEGACY_LOCK_FILENAME = "cf-debugger-state.lock";
@@ -194,10 +195,6 @@ async function inspectLegacyHomes(path: string): Promise<LegacyHomesInspection> 
       warning: `Could not enumerate legacy v1 homes: ${errorMessage(error)}`,
     };
   }
-}
-
-export function shellQuoteForCommand(value: string): string {
-  return `'${value.replaceAll("'", "'\"'\"'")}'`;
 }
 
 export async function findLegacyArtifacts(): Promise<DoctorLegacyFinding> {

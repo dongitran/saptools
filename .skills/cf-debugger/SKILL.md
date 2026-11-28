@@ -69,7 +69,11 @@ home deletion fails, warn that it may retain a refresh token and use
 
 - **Error: "No current CF target found"**: The user used a bare app name but hasn't run `cf target` recently. Use the full `<region>/<org>/<space>/<app>` selector.
 - **Error: "SESSION_ALREADY_RUNNING"**: There is already an active debugger session for this app. Use `cf-debugger list` to see it.
-- **Error: "SSH_NOT_ENABLED"**: No restart was performed. Check space-level SSH and roles; either enable/restart manually or, only with the user's approval, retry with `--allow-ssh-enable-restart`.
+- **Error: "SSH_NOT_ENABLED"**: No restart was performed. Usually SSH is off for the app itself; it can also mean `cf enable-ssh` failed, or (after an older "SSH support is disabled" diagnostic) that SSH is already enabled so a restart would not help. Ask the user before enabling SSH or restarting the app in any way, then either retry with `--allow-ssh-enable-restart` or run the copy-paste command from the message, which starts with the right `cf login -a <api> -o <org> -s <space>`.
+- **Error: "SSH_POLICY_DISABLED"**: A space or platform policy disables SSH. Nothing was changed, and enabling app SSH or restarting cannot help; a space or org manager must allow SSH (`cf allow-space-ssh <space>` for a space). Do not retry with the restart flag.
+- **Error: "SSH_PERMISSION_DENIED"**: `cf ssh-enabled` reports SSH as enabled, so check that the user has the Space Developer role and that the space allows SSH (`cf space-ssh-allowed <space>`; older CLIs report only the app flag). If SSH was enabled after the app last started, a restart applies it, but ask the user before restarting. If the message says the state could not be verified, check the role and the app, space, and platform SSH settings; do not assume either cause.
+- **Error: "SSH_STATE_UNKNOWN"**: Either nothing was changed because `cf ssh-enabled` could not prove that only the app flag is off (for example CF CLI v6, which does not name the disabling layer; use CF CLI v7+ or the manual commands in the message), or `cf enable-ssh` ran but could not be confirmed, in which case the app's SSH flag may now be on and no restart was attempted. Tell the user which case the message describes.
+- **Error: "INSPECTOR_NOT_READY" with `--remote-port`**: `SIGUSR1` opens the app's own `--inspect-port` (default 9229), never the `--remote-port` value. When the message says the process listens on 9229 instead, re-run without `--remote-port`.
 - **Error: "CF_MUTATION_TIMEOUT"**: A permitted enable/restart was issued once and may still be completing on the platform. Check app state before retrying; cf-debugger deliberately does not repeat mutating commands.
 - **Error: "UNSAFE_INPUT" for `--api-endpoint`**: Only an absolute HTTPS endpoint without userinfo, query, fragment, or non-root path is accepted. Do not bypass this guard for a plaintext landscape because CF credentials are sent to the selected endpoint.
 - **Error: "TUNNEL_NOT_READY"**: The spawned local forward never bound. Use the retained/redacted CF SSH stderr to diagnose transport/authentication.
@@ -78,3 +82,9 @@ home deletion fails, warn that it may retain a refresh token and use
 
 On macOS, local ownership verification uses `lsof`. The CLI names this soft
 dependency when it is unavailable.
+
+## Remote Effects
+
+- The inspector that `SIGUSR1` opens stays listening on the container's loopback interface after `stop`, which closes only the local tunnel, until that instance restarts. A later `start` reuses it without another signal. Tell the user when a session leaves an inspector open on an app they care about.
+- cf-debugger's readiness check only reads `/json/list`; it never attaches a debugger session.
+- The app log records the remote side: `Debugger listening on ws://127.0.0.1:9229/<id>` (inspector opened), `Debugger attached.` (a client connected), and `Debugger ending on ...` (the last client left; the inspector keeps listening). Busy apps can push these lines out of `cf logs --recent` within seconds; use `cf-log-search search --app <app> --query "Debugger" --since 1h` for history.

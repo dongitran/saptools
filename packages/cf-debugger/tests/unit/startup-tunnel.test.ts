@@ -180,4 +180,29 @@ describe("openReadyTunnel", () => {
     });
     expect(mocks.probeInspectorReady).not.toHaveBeenCalled();
   });
+
+  it.each([
+    [1_000, "250ms"],
+    [180_000, "160s"],
+  ] as const)(
+    "names the real local-bind budget when a %sms readiness timeout expires",
+    async (tunnelReadyTimeoutMs, budget) => {
+      const session = createSession();
+      mocks.spawnSshTunnel.mockReturnValue(createChild(42_001));
+      mocks.updateSessionPid.mockResolvedValue({ ...session, pid: 42_001, tunnelPid: 42_001 });
+      mocks.probeTunnelReady.mockResolvedValue(false);
+
+      await expect(openReadyTunnel({
+        options,
+        target: { process: "web", instance: 0 },
+        session,
+        context: { cfHome: session.cfHomeDir },
+        tunnelReadyTimeoutMs,
+        onChild: vi.fn(),
+      })).rejects.toMatchObject({
+        code: "TUNNEL_NOT_READY",
+        message: `SSH tunnel on local port 20123 did not bind within ${budget}.`,
+      });
+    },
+  );
 });

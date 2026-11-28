@@ -13,6 +13,7 @@ import {
   cfRestartApp,
   cfSshEnabled,
   cfTarget,
+  parseSshEnabledOutput,
 } from "../../src/cloud-foundry/commands.js";
 import type {
   CfCommand,
@@ -118,7 +119,7 @@ switch (args[0]) {
     if (args[1] === "broken-app") {
       fail("connection failed");
     }
-    process.stdout.write("app ok\\n");
+    process.stdout.write(args.includes("--guid") ? "00000000-0000-4000-8000-000000000000\\n" : "app ok\\n");
     break;
   }
   case "apps": {
@@ -150,6 +151,13 @@ switch (args[0]) {
   case "restart": {
     await new Promise((resolve) => setTimeout(resolve, 2000));
     process.stdout.write("restart ok\\n");
+    break;
+  }
+  case "ssh-enabled": {
+    if (args[1] === "missing-app") {
+      fail("App 'missing-app' not found.");
+    }
+    process.stdout.write("ssh support is disabled for app '" + args[1] + "'.\\nssh is disabled for app\\n");
     break;
   }
   case "enable-ssh": {
@@ -628,5 +636,63 @@ describe("cloud-foundry command wrappers", () => {
     await expect(cfAppExists("broken-app", context)).rejects.toMatchObject({
       code: "CF_CLI_FAILED",
     });
+  });
+
+  it("probes SSH enablement with cf ssh-enabled and keeps the disabling layer", async () => {
+    await expect(cfSshEnabled("demo-app", context)).resolves.toEqual({
+      state: "disabled",
+      disabledScope: "app",
+    });
+
+    expect((await readLog(logPath)).map((command) => command.args)).toEqual([
+      ["ssh-enabled", "demo-app"],
+    ]);
+  });
+
+  it("reports an unknown SSH state, never a disabled one, when the probe itself fails", async () => {
+    await expect(cfSshEnabled("missing-app", context)).resolves.toEqual({
+      state: "unknown",
+      detail: expect.stringContaining("App 'missing-app' not found."),
+    });
+  });
+
+  it("checks app existence with a GUID-only lookup instead of the full app summary", async () => {
+    await expect(cfAppExists("demo-app", context)).resolves.toBe(true);
+
+    expect((await readLog(logPath)).map((command) => command.args)).toEqual([
+      ["app", "demo-app", "--guid"],
+    ]);
+  });
+});
+
+describe("cf ssh-enabled output parsing", () => {
+  it.each([
+    ["ssh support is enabled for app 'demo-app'.\n", { state: "enabled" }],
+    ["ssh support is disabled for app 'demo-app'.\nssh is disabled for app\n", {
+      state: "disabled",
+      disabledScope: "app",
+    }],
+    ["ssh support is disabled for app 'demo-app'.\nssh is disabled for space 'dev'\n", {
+      state: "disabled",
+      disabledScope: "space",
+    }],
+    ["ssh support is disabled for app 'demo-app'.\nssh is disabled globally\n", {
+      state: "disabled",
+      disabledScope: "global",
+    }],
+    ["ssh support is disabled for app 'demo-app'.\r\nssh is disabled for app\r\n", {
+      state: "disabled",
+      disabledScope: "app",
+    }],
+    ["ssh support is disabled for 'demo-app'\n", { state: "disabled" }],
+    ["SSH support is enabled\n", { state: "enabled" }],
+    ["ssh support is disabled for app 'ssh support is enabled'.\nssh is disabled for app\n", {
+      state: "disabled",
+      disabledScope: "app",
+    }],
+    ["Getting info for app demo-app...\nOK\n", { state: "unknown" }],
+    ["", { state: "unknown" }],
+  ] as const)("parses %j", (stdout, expected) => {
+    expect(parseSshEnabledOutput(stdout)).toEqual(expected);
   });
 });

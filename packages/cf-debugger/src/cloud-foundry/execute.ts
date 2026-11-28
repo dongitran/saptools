@@ -92,13 +92,18 @@ export function normalizeSensitiveValues(values: readonly string[]): readonly st
     .sort((left, right) => right.length - left.length);
 }
 
+export function startupDeadlineLabel(startupTimeoutMs: number | undefined): string {
+  return startupTimeoutMs === undefined
+    ? "configured"
+    : `${(startupTimeoutMs / 1000).toString()}s`;
+}
+
 function abortError(context: CfExecContext): CfDebuggerError {
   if (context.deadlineAt !== undefined && Date.now() >= context.deadlineAt) {
-    const timeoutMs = context.startupTimeoutMs;
-    const duration = timeoutMs === undefined ? "configured" : `${(timeoutMs / 1000).toString()}s`;
     return new CfDebuggerError(
       "STARTUP_TIMEOUT",
-      `Debugger startup exceeded its ${duration} deadline during ${context.phase ?? "a CF command"}.`,
+      `Debugger startup exceeded its ${startupDeadlineLabel(context.startupTimeoutMs)} deadline ` +
+        `during ${context.phase ?? "a CF command"}.`,
     );
   }
   return new CfDebuggerError("ABORTED", "Operation aborted by caller");
@@ -418,12 +423,10 @@ function timeoutError(
   redactionValues: readonly string[],
 ): CfDebuggerError {
   if (context.deadlineAt !== undefined) {
-    const timeoutMs = context.startupTimeoutMs;
-    const duration = timeoutMs === undefined ? "configured" : `${(timeoutMs / 1000).toString()}s`;
     return new CfDebuggerError(
       "STARTUP_TIMEOUT",
-      `Debugger startup could not complete within its ${duration} deadline during ` +
-        `${context.phase ?? "a CF command"}.`,
+      `Debugger startup could not complete within its ${startupDeadlineLabel(context.startupTimeoutMs)} ` +
+        `deadline during ${context.phase ?? "a CF command"}.`,
     );
   }
   return new CfDebuggerError(

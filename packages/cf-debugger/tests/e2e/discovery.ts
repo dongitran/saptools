@@ -16,6 +16,13 @@ export interface DebugTarget {
   readonly app: string;
 }
 
+const PIN_VARIABLES = [
+  "CF_DEBUGGER_E2E_REGION",
+  "CF_DEBUGGER_E2E_ORG",
+  "CF_DEBUGGER_E2E_SPACE",
+  "CF_DEBUGGER_E2E_APPS",
+] as const;
+
 interface ScoredTarget extends DebugTarget {
   readonly appState: string;
   readonly runningInstances: number;
@@ -91,7 +98,8 @@ async function loginTo(
 ): Promise<boolean> {
   try {
     await cfExec(["api", apiEndpoint], env, 45_000);
-    await cfExec(["auth", email, password], env, 45_000);
+    // Credentials stay out of argv, where other local users and error messages could see them.
+    await cfExec(["auth"], { ...env, CF_USERNAME: email, CF_PASSWORD: password }, 45_000);
     return true;
   } catch {
     return false;
@@ -160,7 +168,8 @@ async function discoverConfiguredTargets(
   return await withIsolatedCfHome(async ({ env }) => {
     const authenticated = await loginTo(apiEndpoint, email, password, env);
     if (!authenticated) {
-      return [];
+      // A pinned run that cannot log in is a misconfiguration, not a reason to skip silently.
+      throw new Error(`Could not log in to ${apiEndpoint} for the pinned live E2E targets.`);
     }
 
     try {
@@ -190,9 +199,16 @@ export async function discoverDebugTargets(
   password: string,
   count: number,
 ): Promise<readonly DebugTarget[]> {
-  const configuredTargets = await discoverConfiguredTargets(email, password, count);
-  if (configuredTargets.length >= count) {
-    return configuredTargets;
+  // Pinned targets are authoritative: falling back would signal Node processes in whatever
+  // other org or space the credentials can reach.
+  if (configuredTargetInput() !== undefined) {
+    return await discoverConfiguredTargets(email, password, count);
+  }
+  if (PIN_VARIABLES.some((name) => (process.env[name] ?? "").trim().length > 0)) {
+    throw new Error(
+      `Set all of ${PIN_VARIABLES.join(", ")} (with at least one app name) to pin live E2E ` +
+        "targets, or none of them.",
+    );
   }
 
   const regions = candidateRegions();

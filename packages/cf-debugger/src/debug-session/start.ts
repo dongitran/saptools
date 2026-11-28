@@ -297,6 +297,7 @@ async function establishDebuggerSession(inputs: StartupInputs): Promise<ActiveSe
     options: inputs.options,
     target: inputs.target,
     context: inputs.context,
+    apiEndpoint: inputs.session.apiEndpoint,
     transition: inputs.transition,
     emit: inputs.emit,
     warn: writeWarning,

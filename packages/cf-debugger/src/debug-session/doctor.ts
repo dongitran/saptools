@@ -24,6 +24,7 @@ import {
 } from "../paths.js";
 import { decodeStateFileDetailed } from "../session-state/decoder.js";
 import type { SessionHealthVerdict } from "../session-state/store.js";
+import { shellQuoteForCommand } from "../shell-quote.js";
 import type {
   ActiveSession,
   StateFile,
@@ -32,7 +33,6 @@ import type {
 import { discoverOrphanHomes } from "./doctor-homes.js";
 import {
   findLegacyArtifacts,
-  shellQuoteForCommand,
   type DoctorLegacyFinding,
 } from "./doctor-legacy.js";
 import { inspectDoctorSessions } from "./doctor-session-health.js";

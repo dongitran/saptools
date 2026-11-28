@@ -225,6 +225,9 @@ test("User can start, inspect, and stop a fake-backed session", async () => {
   try {
     session = await startCli(env, ["start", ...TARGET_ARGS, "--verbose"], 10_000);
     await expect(canConnect(session.localPort, 1_000)).resolves.toBe(true);
+    const startupCommands = await readFakeCommands(homeDir);
+    expect(startupCommands).toContain("app demo-app --guid");
+    expect(startupCommands).not.toContain("app demo-app");
 
     const list = await runCliCommand(env, ["list"]);
     expect(list.code, list.stderr).toBe(0);
@@ -706,12 +709,63 @@ test("User can see duplicate-session protection before a second tunnel starts", 
   }
 });
 
-test("User can exercise the SSH enable and restart retry path with a fake CF CLI", async () => {
+test("A CLI that cannot name the layer disabling SSH never enables SSH or restarts", async () => {
   expect(existsSync(CLI_PATH)).toBe(true);
   expect(existsSync(FAKE_CF_PATH)).toBe(true);
 
   const homeDir = await createIsolatedHome();
   const env = createFakeEnv(homeDir, { CF_DEBUGGER_FAKE_SSH_DISABLED_ONCE: "1" });
+
+  try {
+    const result = await runCliCommand(env, [
+      "start",
+      ...TARGET_ARGS,
+      "--allow-ssh-enable-restart",
+    ]);
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain("SSH_STATE_UNKNOWN");
+    expect(result.stderr).toContain("cf space-ssh-allowed dev");
+    const commands = await readFakeCommands(homeDir);
+    expect(commands).toContain("ssh-enabled demo-app");
+    expect(commands).not.toContain("enable-ssh demo-app");
+    expect(commands).not.toContain("restart demo-app");
+  } finally {
+    await cleanupHome(homeDir);
+  }
+});
+
+test("User must explicitly permit SSH enable and restart, and sees disabled app SSH rather than a role problem", async () => {
+  const homeDir = await createIsolatedHome();
+  const env = createFakeEnv(homeDir, {
+    CF_DEBUGGER_FAKE_SSH_DISABLED_ONCE: "1",
+    CF_DEBUGGER_FAKE_SSH_DISABLED_STYLE: "cf8",
+  });
+
+  try {
+    const result = await runCliCommand(env, ["start", ...TARGET_ARGS]);
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain("SSH_NOT_ENABLED");
+    expect(result.stderr).not.toContain("SSH_PERMISSION_DENIED");
+    expect(result.stderr).toContain("--allow-ssh-enable-restart");
+    expect(result.stderr).toContain("`cf login -a https://");
+    expect(result.stderr).toContain(
+      " -o org-a -s dev && cf enable-ssh demo-app && cf restart demo-app`",
+    );
+    const commands = await readFakeCommands(homeDir);
+    expect(commands).toContain("ssh-enabled demo-app");
+    expect(commands).not.toContain("enable-ssh demo-app");
+    expect(commands).not.toContain("restart demo-app");
+  } finally {
+    await cleanupHome(homeDir);
+  }
+});
+
+test("User can recover CF CLI v7+ disabled app SSH with explicit restart permission", async () => {
+  const homeDir = await createIsolatedHome();
+  const env = createFakeEnv(homeDir, {
+    CF_DEBUGGER_FAKE_SSH_DISABLED_ONCE: "1",
+    CF_DEBUGGER_FAKE_SSH_DISABLED_STYLE: "cf8",
+  });
   let session: StartedSession | undefined;
 
   try {
@@ -719,12 +773,11 @@ test("User can exercise the SSH enable and restart retry path with a fake CF CLI
       "start",
       ...TARGET_ARGS,
       "--allow-ssh-enable-restart",
-      "--verbose",
     ], 10_000);
     await expect(canConnect(session.localPort, 1_000)).resolves.toBe(true);
     const commands = await readFakeCommands(homeDir);
-    expect(commands).toContain("enable-ssh demo-app");
-    expect(commands).toContain("restart demo-app");
+    expect(commands.filter((command) => command === "enable-ssh demo-app")).toHaveLength(1);
+    expect(commands.filter((command) => command === "restart demo-app")).toHaveLength(1);
   } finally {
     if (session !== undefined) {
       await stopCli(session.child);
@@ -733,16 +786,23 @@ test("User can exercise the SSH enable and restart retry path with a fake CF CLI
   }
 });
 
-test("User must explicitly permit SSH enable and restart", async () => {
+test("A space SSH policy is reported without mutating the app even with restart permission", async () => {
   const homeDir = await createIsolatedHome();
-  const env = createFakeEnv(homeDir, { CF_DEBUGGER_FAKE_SSH_DISABLED_ONCE: "1" });
+  const env = createFakeEnv(homeDir, {
+    CF_DEBUGGER_FAKE_SSH_DISABLED_ONCE: "1",
+    CF_DEBUGGER_FAKE_SSH_DISABLED_STYLE: "cf8",
+    CF_DEBUGGER_FAKE_SSH_DISABLED_SCOPE: "space",
+  });
 
   try {
-    const result = await runCliCommand(env, ["start", ...TARGET_ARGS]);
-    expect(result.code).not.toBe(0);
-    expect(result.stderr).toContain("SSH_NOT_ENABLED");
-    expect(result.stderr).toContain("--allow-ssh-enable-restart");
-    expect(result.stderr).toContain("cf enable-ssh demo-app && cf restart demo-app");
+    const result = await runCliCommand(env, [
+      "start",
+      ...TARGET_ARGS,
+      "--allow-ssh-enable-restart",
+    ]);
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain("SSH_POLICY_DISABLED");
+    expect(result.stderr).toContain("cf allow-space-ssh dev");
     const commands = await readFakeCommands(homeDir);
     expect(commands).not.toContain("enable-ssh demo-app");
     expect(commands).not.toContain("restart demo-app");
@@ -767,6 +827,7 @@ for (const guard of [
     const homeDir = await createIsolatedHome();
     const env = createFakeEnv(homeDir, {
       CF_DEBUGGER_FAKE_SSH_DISABLED_ONCE: "1",
+      CF_DEBUGGER_FAKE_SSH_DISABLED_STYLE: "cf8",
       ...guard.env,
     });
 
@@ -811,7 +872,10 @@ test("User can see an explicit Node PID restart rejected before app mutation", a
   expect(existsSync(FAKE_CF_PATH)).toBe(true);
 
   const homeDir = await createIsolatedHome();
-  const env = createFakeEnv(homeDir, { CF_DEBUGGER_FAKE_SSH_DISABLED_ONCE: "1" });
+  const env = createFakeEnv(homeDir, {
+    CF_DEBUGGER_FAKE_SSH_DISABLED_ONCE: "1",
+    CF_DEBUGGER_FAKE_SSH_DISABLED_STYLE: "cf8",
+  });
 
   try {
     const result = await runCliCommand(env, [
