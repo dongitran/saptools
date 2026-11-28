@@ -34,6 +34,41 @@ describe("resolveTimeBound", () => {
   it("returns undefined when the value itself is undefined", () => {
     expect(resolveTimeBound(undefined, "--since", NOW)).toBeUndefined();
   });
+
+  // OpenSearch fills a missing time, fraction or offset in itself — rounding an `lte` bound up to the
+  // end of the day or second — and reads a value without an offset as UTC. Sending an exact instant
+  // keeps the window the server applies identical to the one this CLI validated.
+  it("sends a date-only value as that day's midnight UTC", () => {
+    expect(resolveTimeBound("2026-09-12", "--until", NOW)).toBe("2026-09-12T00:00:00.000Z");
+  });
+
+  it("reads a value without an offset as UTC and spells the fraction out", () => {
+    expect(resolveTimeBound("2026-09-12T05:30:00", "--until", NOW)).toBe("2026-09-12T05:30:00.000Z");
+  });
+
+  it("accepts a time of day without seconds and spells them out", () => {
+    expect(resolveTimeBound("2026-09-12T10:00", "--since", NOW)).toBe("2026-09-12T10:00:00.000Z");
+    expect(resolveTimeBound("2026-09-12T10:00+05:30", "--since", NOW)).toBe("2026-09-12T10:00:00.000+05:30");
+  });
+
+  it("keeps an explicit offset and fraction exactly as typed", () => {
+    expect(resolveTimeBound("2026-09-12T12:00:00+07:00", "--since", NOW)).toBe("2026-09-12T12:00:00.000+07:00");
+    expect(resolveTimeBound("2026-09-12T12:00:00.5-0130", "--since", NOW)).toBe("2026-09-12T12:00:00.5-0130");
+  });
+
+  it.each(["2026-09-12T24:00:00Z", "2026-09-12T23:60:00Z", "2026-09-12T23:59:60Z"])("rejects the out-of-range time in %j", (value) => {
+    // Date.parse reads T24:00 as the next midnight; OpenSearch rejects it.
+    expect(() => resolveTimeBound(value, "--since", NOW)).toThrow(/invalid time of day/);
+  });
+
+  it("rejects a fraction finer than nanoseconds, which OpenSearch cannot parse", () => {
+    expect(() => resolveTimeBound("2026-09-12T10:00:00.1234567890Z", "--since", NOW)).toThrow(/not a recognized/);
+    expect(resolveTimeBound("2026-09-12T10:00:00.123456789Z", "--since", NOW)).toBe("2026-09-12T10:00:00.123456789Z");
+  });
+
+  it.each(["2026-09-12T10:00:00+19:00", "2026-09-12T10:00:00-05:60"])("rejects the out-of-range UTC offset in %j", (value) => {
+    expect(() => resolveTimeBound(value, "--since", NOW)).toThrow(/invalid UTC offset/);
+  });
 });
 
 describe("resolveTimeRange", () => {
@@ -46,6 +81,51 @@ describe("resolveTimeRange", () => {
     expect(() => resolveTimeRange("2026-09-12T05:00:00Z", "2026-09-12T04:00:00Z", () => NOW)).toThrow(
       /--since .* is later than --until/,
     );
+  });
+
+  it("compares values without an offset in UTC, as OpenSearch reads them, whatever the local time zone", () => {
+    const zone = process.env["TZ"];
+    process.env["TZ"] = "Asia/Bangkok";
+    try {
+      expect(() => resolveTimeRange("2026-09-12T05:00:00", "2026-09-12T01:00:00Z", () => NOW)).toThrow(/later than --until/);
+      expect(resolveTimeRange("2026-09-12T01:00:00", "2026-09-12T05:00:00Z", () => NOW)).toEqual({
+        gte: "2026-09-12T01:00:00.000Z",
+        lte: "2026-09-12T05:00:00.000Z",
+      });
+    } finally {
+      if (zone === undefined) {
+        Reflect.deleteProperty(process.env, "TZ");
+      } else {
+        process.env["TZ"] = zone;
+      }
+    }
+  });
+
+  it("rejects a date-only --until equal to --since and says how to cover the whole day", () => {
+    expect(() => resolveTimeRange("2026-09-11", "2026-09-11", () => NOW)).toThrow(/same instant.*date-only --until is the start of that day/);
+    expect(() => resolveTimeRange("2026-09-11T00:00:00Z", "2026-09-11", () => NOW)).toThrow(/date-only --until/);
+  });
+
+  it("accepts one exact instant as a window, since --until is inclusive", () => {
+    // Pasting one row's timestamp into both bounds finds the rows stamped exactly then.
+    expect(resolveTimeRange("2026-09-12T05:00:00.123Z", "2026-09-12T05:00:00.123Z", () => NOW)).toEqual({
+      gte: "2026-09-12T05:00:00.123Z",
+      lte: "2026-09-12T05:00:00.123Z",
+    });
+  });
+
+  it("orders bounds exactly, beyond what a floating-point millisecond holds", () => {
+    expect(() => resolveTimeRange("2026-09-12T10:00:00.999999999Z", "2026-09-12T10:00:01Z", () => NOW)).not.toThrow();
+    expect(() => resolveTimeRange("2026-09-12T10:00:00.000000002Z", "2026-09-12T10:00:00.000000001Z", () => NOW)).toThrow(/later than --until/);
+  });
+
+  it("orders years before 0100 as the years they are", () => {
+    // Date.UTC reads a two-digit year as 19xx.
+    expect(() => resolveTimeRange("0099-01-01", "0100-01-01", () => NOW)).not.toThrow();
+  });
+
+  it("blames the default --since, not the user, when only --until was given and it is older", () => {
+    expect(() => resolveTimeRange(undefined, "2026-09-12T01:00:00Z", () => NOW)).toThrow(/--until .* is earlier than the default --since 1h .*pass --since/);
   });
 });
 
@@ -69,6 +149,17 @@ describe("buildSearchQuery", () => {
     };
     expect(query.bool.filter).toContainEqual({ term: { "vcap_request_id.keyword": "11111111-1111-4111-8111-111111111111" } });
     expect(query.bool.filter).toContainEqual({ term: { "correlation_id.keyword": "22222222-2222-4222-8222-222222222222" } });
+  });
+
+  it("filters router rows by method, request path prefix and minimum response time", () => {
+    const query = buildSearchQuery({ method: "POST", pathPrefix: "/odata/v4/", minResponseMs: 1500 }, () => NOW) as { bool: { filter: unknown[] } };
+    expect(query.bool.filter).toEqual(
+      expect.arrayContaining([
+        { term: { "method.keyword": "POST" } },
+        { prefix: { "request.keyword": "/odata/v4/" } },
+        { range: { response_time_ms: { gte: 1500 } } },
+      ]),
+    );
   });
 
   it("filters response_status as a numeric term, not a string", () => {

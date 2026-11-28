@@ -43,6 +43,35 @@ describe("resolveTraceId", () => {
   });
 });
 
+describe("trace and span id format", () => {
+  // Live router rows sometimes carry a client-supplied value (an e-mail address was seen) in the
+  // trace id field; joining spans on it can never succeed and would echo personal data.
+  it.each(["user@example.com", "not-a-trace-id", "0123456789abcdef", "00000000000000000000000000000000", "0123456789abcdef0123456789abcdeg"])(
+    "never treats %j on a router row as a trace id",
+    (value) => {
+      expect(resolveTraceId({ source_type: "RTR", trace_id: value })).toBeUndefined();
+    },
+  );
+
+  it("normalizes an upper-case hex trace id to the lower case spans are stored in", () => {
+    expect(resolveTraceId({ source_type: "RTR", trace_id: "AF152FBFBBA481911801AA1961E28384" })).toBe("af152fbfbba481911801aa1961e28384");
+  });
+
+  it.each(["user@example.com", "0123456789abcdef0123", "0000000000000000"])("never treats %j on a router row as a span id", (value) => {
+    expect(resolveSpanId({ source_type: "RTR", span_id: value })).toBeUndefined();
+  });
+
+  it("normalizes an upper-case hex span id", () => {
+    expect(resolveSpanId({ source_type: "RTR", span_id: "BEEFBEEFBEEFBEEF" })).toBe("beefbeefbeefbeef");
+  });
+
+  it("maps a router row with an invalid trace id to an empty traceId rather than the raw value", () => {
+    const row = mapHitToLogRow({ id: "r", source: { source_type: "RTR", trace_id: "user@example.com", span_id: "beefbeefbeefbeef" } });
+    expect(row.traceId).toBe("");
+    expect(row.spanId).toBe("beefbeefbeefbeef");
+  });
+});
+
 describe("resolveSpanId", () => {
   it("returns span_id only on RTR documents, mirroring resolveTraceId", () => {
     expect(resolveSpanId({ source_type: "RTR", span_id: "beefbeefbeefbeef" })).toBe("beefbeefbeefbeef");

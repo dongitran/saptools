@@ -12,6 +12,12 @@ export interface LogSearchFilters {
   readonly vcapRequestId?: string;
   readonly correlationId?: string;
   readonly status?: number;
+  /** Router rows with this HTTP method, as the router logs it (upper case). */
+  readonly method?: string;
+  /** Router rows whose request (path plus query string) starts with this. */
+  readonly pathPrefix?: string;
+  /** Router rows that took at least this many milliseconds. */
+  readonly minResponseMs?: number;
   /** Drop rows whose `logger` is exactly one of these — one chatty logger can be nearly all of a level's volume. */
   readonly excludeLoggers?: readonly string[];
   /** Drop rows whose message contains every word of any one of these texts (the negation of `query`). */
@@ -32,7 +38,11 @@ const KEYWORD_FILTER_FIELDS: readonly (readonly [KeywordFilterKey, string])[] = 
 
 const DURATION_PATTERN = /^([1-9]\d*)(s|m|h|d)$/;
 const DURATION_UNIT_MS: Readonly<Record<string, number>> = { s: 1_000, m: 60_000, h: 3_600_000, d: 86_400_000 };
-const ABSOLUTE_SHAPE_PATTERN = /^(\d{4})-(\d{2})-(\d{2})(?:T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)?$/;
+/** OpenSearch's date parser takes at most nine fraction digits (nanoseconds). */
+const ABSOLUTE_PATTERN = /^(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2})(?::(\d{2})(\.\d{1,9})?)?(Z|[+-]\d{2}:?\d{2})?)?$/;
+const OFFSET_PATTERN = /^([+-])(\d{2}):?(\d{2})$/;
+/** java.time's ZoneOffset range, which OpenSearch parses offsets with. */
+const MAX_OFFSET_MINUTES = 18 * 60;
 
 function isLeapYear(year: number): boolean {
   return (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
@@ -47,46 +57,105 @@ function daysInMonth(year: number, month: number): number {
   return DAYS_IN_MONTH[month - 1] ?? 31;
 }
 
-/**
- * `Date.parse` silently rolls an out-of-range day of month forward
- * (`2026-02-30` becomes March 2) while OpenSearch's `strict_date_optional_time`
- * format rejects it outright — verified against this exact index's `@timestamp`
- * mapping. An explicit days-in-month check is required; `Date.parse` alone
- * both over- and under-accepts. The value is returned verbatim (never
- * round-tripped through `new Date(...).toISOString()`), so a caller's
- * higher-precision fractional seconds are preserved exactly as typed.
- */
-function resolveAbsoluteInstant(value: string, flagName: string): string {
-  const match = ABSOLUTE_SHAPE_PATTERN.exec(value);
+interface TimeBound {
+  /** What OpenSearch is sent. */
+  readonly text: string;
+  /** Whole milliseconds since the epoch, and the nanoseconds past them, so ordering is exact. */
+  readonly epochMs: number;
+  readonly subMsNanos: number;
+  /** A date with no time of day, which means its midnight. */
+  readonly dateOnly: boolean;
+}
+
+/** `Date.UTC` reads a year below 100 as 19xx, so the year is set on its own. */
+function utcMillis(year: number, month: number, day: number, hour: number, minute: number, second: number): number {
+  const date = new Date(Date.UTC(2000, month - 1, day, hour, minute, second));
+  date.setUTCFullYear(year);
+  return date.getTime();
+}
+
+function compareBounds(a: TimeBound, b: TimeBound): number {
+  return a.epochMs - b.epochMs || a.subMsNanos - b.subMsNanos;
+}
+
+function invalidBound(flagName: string, value: string, problem: string): Error {
+  return new Error(`${flagName} "${value}" ${problem}`);
+}
+
+function offsetMinutes(offset: string, flagName: string, value: string): number {
+  const match = OFFSET_PATTERN.exec(offset);
   if (match === null) {
-    throw new Error(`${flagName} "${value}" is not a recognized relative duration (15m, 2h, 1d) or absolute ISO-8601 instant`);
+    return 0;
   }
-  const year = Number(match[1]);
-  const month = Number(match[2]);
-  const day = Number(match[3]);
+  const hours = Number(match[2]);
+  const minutes = Number(match[3]);
+  const total = hours * 60 + minutes;
+  if (minutes > 59 || total > MAX_OFFSET_MINUTES) {
+    throw invalidBound(flagName, value, "has an invalid UTC offset (expected Z or +HH:MM up to 18:00)");
+  }
+  return match[1] === "-" ? -total : total;
+}
+
+/**
+ * OpenSearch fills in whatever an absolute value leaves out — and for an
+ * `lte` bound it rounds up, so `--until 2026-09-12` reached the end of that
+ * day and `--until …T10:00:00` the end of that second — and reads a value
+ * without an offset as UTC, where `Date.parse` uses the local zone. So the
+ * bound is sent as an exact instant: midnight for a date alone, `.000` for a
+ * missing fraction, `Z` for a missing offset. The digits typed are kept as
+ * they are, so a fraction finer than milliseconds still reaches the server.
+ * The calendar and the clock are checked here too: `Date.parse` rolls
+ * `2026-02-30` over to March and reads `T24:00` as the next midnight, while
+ * OpenSearch's `strict_date_optional_time` rejects both.
+ */
+function resolveAbsoluteInstant(value: string, flagName: string): TimeBound {
+  const match = ABSOLUTE_PATTERN.exec(value);
+  if (match === null) {
+    throw invalidBound(
+      flagName,
+      value,
+      "is not a recognized relative duration (15m, 2h, 1d) or absolute ISO-8601 instant (2026-09-12, 2026-09-12T10:00, 2026-09-12T10:00:00Z)",
+    );
+  }
+  const [, yearText = "", monthText = "", dayText = "", hourText = "00", minuteText = "00", secondText = "00", fraction = ".000", offset = "Z"] = match;
+  const year = Number(yearText);
+  const month = Number(monthText);
+  const day = Number(dayText);
   if (month < 1 || month > 12) {
-    throw new Error(`${flagName} "${value}" has an invalid month`);
+    throw invalidBound(flagName, value, "has an invalid month");
   }
   if (day < 1 || day > daysInMonth(year, month)) {
-    throw new Error(`${flagName} "${value}" has an invalid day for that month`);
+    throw invalidBound(flagName, value, "has an invalid day for that month");
   }
-  if (!Number.isFinite(Date.parse(value))) {
-    throw new Error(`${flagName} "${value}" could not be parsed as a date`);
+  const hour = Number(hourText);
+  const minute = Number(minuteText);
+  const second = Number(secondText);
+  if (hour > 23 || minute > 59 || second > 59) {
+    throw invalidBound(flagName, value, "has an invalid time of day (hours 00-23, minutes and seconds 00-59)");
   }
-  return value;
+  const offsetMs = offsetMinutes(offset, flagName, value) * 60_000;
+  const nanos = fraction.slice(1).padEnd(9, "0");
+  return {
+    text: `${yearText}-${monthText}-${dayText}T${hourText}:${minuteText}:${secondText}${fraction}${offset}`,
+    epochMs: utcMillis(year, month, day, hour, minute, second) + Number(nanos.slice(0, 3)) - offsetMs,
+    subMsNanos: Number(nanos.slice(3)),
+    dateOnly: match[4] === undefined,
+  };
+}
+
+function resolveBound(value: string, flagName: string, now: Date): TimeBound {
+  const durationMatch = DURATION_PATTERN.exec(value.trim());
+  if (durationMatch === null) {
+    return resolveAbsoluteInstant(value, flagName);
+  }
+  const amount = Number(durationMatch[1]);
+  const unitMs = DURATION_UNIT_MS[durationMatch[2] ?? "m"] ?? 60_000;
+  const epochMs = now.getTime() - amount * unitMs;
+  return { text: new Date(epochMs).toISOString(), epochMs, subMsNanos: 0, dateOnly: false };
 }
 
 export function resolveTimeBound(value: string | undefined, flagName: string, now: Date): string | undefined {
-  if (value === undefined) {
-    return undefined;
-  }
-  const durationMatch = DURATION_PATTERN.exec(value.trim());
-  if (durationMatch !== null) {
-    const amount = Number(durationMatch[1]);
-    const unitMs = DURATION_UNIT_MS[durationMatch[2] ?? "m"] ?? 60_000;
-    return new Date(now.getTime() - amount * unitMs).toISOString();
-  }
-  return resolveAbsoluteInstant(value, flagName);
+  return value === undefined ? undefined : resolveBound(value, flagName, now).text;
 }
 
 export interface TimeRange {
@@ -94,17 +163,40 @@ export interface TimeRange {
   readonly lte?: string;
 }
 
-export function resolveTimeRange(sinceRaw: string | undefined, untilRaw: string | undefined, now: () => Date = () => new Date()): TimeRange | undefined {
+/**
+ * Both bounds are inclusive, so equal ones are a one-instant window — what
+ * pasting one row's timestamp into both finds. A date-only `--until` equal to
+ * `--since` is the exception: it reads as "that day" but means its first
+ * instant, so it is refused with the way to get the whole day.
+ */
+function checkOrder(since: TimeBound, until: TimeBound, sinceGiven: boolean): void {
+  const order = compareBounds(since, until);
+  if (order < 0) {
+    return;
+  }
+  if (!sinceGiven) {
+    const relation = order > 0 ? "earlier than" : "the same instant as";
+    throw new Error(`--until (${until.text}) is ${relation} the default --since ${DEFAULT_SINCE} (${since.text}); pass --since explicitly`);
+  }
+  if (order === 0 && until.dateOnly) {
+    throw new Error(
+      `--since and --until are the same instant (${since.text}) — a date-only --until is the start of that day, not its end: pass the next day to cover all of it`,
+    );
+  }
+  if (order > 0) {
+    throw new Error(`--since (${since.text}) is later than --until (${until.text})`);
+  }
+}
+
+export function resolveTimeRange(sinceRaw: string | undefined, untilRaw: string | undefined, now: () => Date = () => new Date()): TimeRange {
   const nowValue = now();
-  const since = resolveTimeBound(sinceRaw ?? DEFAULT_SINCE, "--since", nowValue);
-  const until = resolveTimeBound(untilRaw, "--until", nowValue);
-  if (since === undefined && until === undefined) {
-    return undefined;
+  const since = resolveBound(sinceRaw ?? DEFAULT_SINCE, "--since", nowValue);
+  if (untilRaw === undefined) {
+    return { gte: since.text };
   }
-  if (since !== undefined && until !== undefined && Date.parse(since) > Date.parse(until)) {
-    throw new Error(`--since (${since}) is later than --until (${until})`);
-  }
-  return { ...(since === undefined ? {} : { gte: since }), ...(until === undefined ? {} : { lte: until }) };
+  const until = resolveBound(untilRaw, "--until", nowValue);
+  checkOrder(since, until, sinceRaw !== undefined);
+  return { gte: since.text, lte: until.text };
 }
 
 /**
@@ -123,10 +215,7 @@ function hasText(value: string | undefined): value is string {
 
 function buildFilterClauses(filters: LogSearchFilters, now: () => Date): Record<string, unknown>[] {
   const filter: Record<string, unknown>[] = [];
-  const range = resolveTimeRange(filters.since, filters.until, now);
-  if (range !== undefined) {
-    filter.push({ range: { "@timestamp": range } });
-  }
+  filter.push({ range: { "@timestamp": resolveTimeRange(filters.since, filters.until, now) } });
   for (const [key, field] of KEYWORD_FILTER_FIELDS) {
     const value = filters[key];
     if (value !== undefined) {
@@ -135,6 +224,16 @@ function buildFilterClauses(filters: LogSearchFilters, now: () => Date): Record<
   }
   if (filters.status !== undefined) {
     filter.push({ term: { response_status: filters.status } });
+  }
+  if (filters.method !== undefined) {
+    filter.push({ term: { "method.keyword": filters.method } });
+  }
+  if (filters.pathPrefix !== undefined) {
+    // `request.keyword` is the one keyword sub-field without an `ignore_above` cut-off, so a long URL still matches.
+    filter.push({ prefix: { "request.keyword": filters.pathPrefix } });
+  }
+  if (filters.minResponseMs !== undefined) {
+    filter.push({ range: { response_time_ms: { gte: filters.minResponseMs } } });
   }
   return filter;
 }

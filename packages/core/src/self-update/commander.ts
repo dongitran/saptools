@@ -1,5 +1,7 @@
 import type { Command } from "commander";
 
+import { redactCredentials } from "../redact.js";
+
 import { SELF_UPDATE_COMMAND } from "./policy.js";
 import { inspectSelfUpdate, runSelfUpdate } from "./run.js";
 import type { SelfUpdateOptions, SelfUpdateOutcome, SelfUpdateStatus } from "./run.js";
@@ -36,7 +38,7 @@ export function attachSelfUpdate(program: Command, options: AttachSelfUpdateOpti
 
 export function formatSelfUpdateStatus(status: SelfUpdateStatus): readonly string[] {
   const latest =
-    status.latest ?? (status.checkError === undefined ? "unknown" : `unknown (${status.checkError})`);
+    status.latest ?? (status.checkError === undefined ? "unknown" : `unknown (${redactCredentials(status.checkError)})`);
   const install = status.location.packageDirectory === undefined ? status.location.detail : `${status.location.kind} ${status.location.packageDirectory}`;
   return [
     `package=${status.packageName}`,
@@ -45,7 +47,7 @@ export function formatSelfUpdateStatus(status: SelfUpdateStatus): readonly strin
     `policy=${status.policy.policy} (${status.policy.reason})`,
     `install=${install}`,
     `writable=${status.location.writable ? "yes" : "no"}`,
-    `registry=${status.registryUrl}`,
+    `registry=${redactCredentials(status.registryUrl)}`,
     `state=${status.statePath}`,
   ];
 }

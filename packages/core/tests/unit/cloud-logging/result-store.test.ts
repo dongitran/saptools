@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -29,6 +29,18 @@ describe("createResultSession / readResultSession", () => {
     const read = await readResultSession(session.ref, { cliName: "cf-log-search", saptoolsRoot: root });
     expect(read.rows).toEqual([{ A: 1 }]);
     expect(read.command).toBe("search");
+  });
+
+  it.skipIf(process.platform === "win32")("makes an existing results directory private before saving rows into it", async () => {
+    // Saved rows are log content; a directory an older version created with the default mode
+    // would keep listing every saved ref to other local users.
+    const resultsDirectory = join(root, "cf-log-search", "results");
+    mkdirSync(resultsDirectory, { recursive: true, mode: 0o755 });
+    chmodSync(resultsDirectory, 0o755);
+
+    await createResultSession({ cliName: "cf-log-search", command: "search", rows: [] }, { saptoolsRoot: root });
+
+    expect(statSync(resultsDirectory).mode & 0o777).toBe(0o700);
   });
 
   it("throws RESULT_NOT_FOUND for an unknown ref", async () => {

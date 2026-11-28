@@ -1,9 +1,12 @@
+import type { ChildProcess } from "node:child_process";
 import { execFile } from "node:child_process";
 import { rmSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
+
+import { redactCredentials } from "@saptools/core";
 
 const execFileAsync = promisify(execFile);
 
@@ -142,7 +145,22 @@ export function getRegionKeyForApi(apiEndpoint: string): string | undefined {
  * directory before going down.
  */
 const trackedCfHomes = new Set<string>();
+/**
+ * `cf` processes still running. A signal sent to this process alone (by a
+ * supervisor or `timeout`) does not reach them, and one still running after
+ * its CF_HOME was removed would write a fresh `.cf/config.json`, tokens
+ * included, back into it.
+ */
+const runningCfProcesses = new Set<ChildProcess>();
 let terminationHandlersInstalled = false;
+let terminating = false;
+
+function killRunningCfProcesses(): void {
+  for (const child of runningCfProcesses) {
+    child.kill("SIGKILL");
+  }
+  runningCfProcesses.clear();
+}
 
 function removeTrackedCfHomesSync(): void {
   for (const dir of trackedCfHomes) {
@@ -164,17 +182,23 @@ function removeTrackedCfHomesSync(): void {
  * handler — the two never overlap.
  */
 function onTerminationSignal(signal: NodeJS.Signals): void {
+  terminating = true;
+  killRunningCfProcesses();
   removeTrackedCfHomesSync();
   uninstallTerminationHandlers();
   process.kill(process.pid, signal);
 }
 
+/** SIGHUP too: a terminal or SSH session closing during credential discovery is just as final as Ctrl-C. */
+const TERMINATION_SIGNALS: readonly NodeJS.Signals[] = ["SIGINT", "SIGTERM", "SIGHUP"];
+
 function installTerminationHandlers(): void {
   if (terminationHandlersInstalled) {
     return;
   }
-  process.on("SIGINT", onTerminationSignal);
-  process.on("SIGTERM", onTerminationSignal);
+  for (const signal of TERMINATION_SIGNALS) {
+    process.on(signal, onTerminationSignal);
+  }
   terminationHandlersInstalled = true;
 }
 
@@ -182,8 +206,9 @@ function uninstallTerminationHandlers(): void {
   if (!terminationHandlersInstalled) {
     return;
   }
-  process.off("SIGINT", onTerminationSignal);
-  process.off("SIGTERM", onTerminationSignal);
+  for (const signal of TERMINATION_SIGNALS) {
+    process.off(signal, onTerminationSignal);
+  }
   terminationHandlersInstalled = false;
 }
 
@@ -209,8 +234,12 @@ export async function withCfSession<T>(work: (ctx: CfExecContext) => Promise<T>)
   try {
     return await work(ctx);
   } finally {
-    untrackTempDir(cfHome);
-    await rm(cfHome, { recursive: true, force: true });
+    // Still tracked while it is being removed, so a signal landing mid-removal finishes the job.
+    try {
+      await rm(cfHome, { recursive: true, force: true });
+    } finally {
+      untrackTempDir(cfHome);
+    }
   }
 }
 
@@ -222,17 +251,30 @@ export function resolveCfBin(): { bin: string; argsPrefix: readonly string[] } {
   return { bin: raw, argsPrefix: [] };
 }
 
-function buildEnv(ctx: CfExecContext, overrides: Record<string, string> = {}): NodeJS.ProcessEnv {
+/**
+ * The environment every `cf` call runs with.
+ *
+ * An inherited `CF_COLOR=true` makes the CLI emit ANSI escapes even when its
+ * output is piped, and every parser here keys off literal text — `status:`
+ * in particular, whose reader feeds the SAML restore check. A styled label
+ * never matches, so a successful restore would be reported as
+ * `SamlRestoreFailedError`: "SSO broken for ALL users". Forcing it off costs
+ * nothing and removes the whole class. An inherited `CF_TRACE` would print
+ * every HTTP exchange, bearer tokens included, into the output parsed here
+ * and the stderr quoted in errors (or into a trace file), so it is forced off
+ * too.
+ */
+function baseCfEnv(overrides: Record<string, string> = {}): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env, ...overrides };
   delete env["SAP_EMAIL"];
   delete env["SAP_PASSWORD"];
-  // An inherited `CF_COLOR=true` makes the CLI emit ANSI escapes even when its
-  // output is piped, and every parser here keys off literal text — `status:`
-  // in particular, whose reader feeds the SAML restore check. A styled label
-  // never matches, so a successful restore would be reported as
-  // `SamlRestoreFailedError`: "SSO broken for ALL users". Forcing it off costs
-  // nothing and removes the whole class.
   env["CF_COLOR"] = "false";
+  env["CF_TRACE"] = "false";
+  return env;
+}
+
+function buildEnv(ctx: CfExecContext, overrides: Record<string, string> = {}): NodeJS.ProcessEnv {
+  const env = baseCfEnv(overrides);
   if (ctx.cfHome !== undefined) {
     env["CF_HOME"] = ctx.cfHome;
   }
@@ -270,13 +312,18 @@ async function execWithRetries(
 ): Promise<string> {
   let lastErr: unknown;
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    if (terminating) {
+      throw new Error("cf was not run: this process is shutting down");
+    }
+    const pending = execFileAsync(bin, args, {
+      env,
+      maxBuffer: MAX_BUFFER,
+      timeout: timeoutMs,
+      killSignal: "SIGKILL",
+    });
+    runningCfProcesses.add(pending.child);
     try {
-      const { stdout } = await execFileAsync(bin, args, {
-        env,
-        maxBuffer: MAX_BUFFER,
-        timeout: timeoutMs,
-        killSignal: "SIGKILL",
-      });
+      const { stdout } = await pending;
       return stdout;
     } catch (err) {
       lastErr = err;
@@ -288,6 +335,8 @@ async function execWithRetries(
       if (attempt < maxAttempts - 1) {
         await new Promise((resolve) => setTimeout(resolve, CF_RETRY_BASE_DELAY_MS * (attempt + 1)));
       }
+    } finally {
+      runningCfProcesses.delete(pending.child);
     }
   }
   throw lastErr;
@@ -316,7 +365,7 @@ async function runCf(
     );
   } catch (lastErr) {
     const e = lastErr as { stderr?: string | Buffer; message?: string } | undefined;
-    const detail = redactSecretLikeText(e?.stderr ? String(e.stderr) : (e?.message ?? ""));
+    const detail = lastLines(redactSecretLikeText(e?.stderr ? String(e.stderr) : (e?.message ?? "")));
     throw new Error(`cf ${args.join(" ")} failed: ${detail}`.trim(), { cause: lastErr });
   }
 }
@@ -338,8 +387,10 @@ const JSON_STRING_CONTENTS = String.raw`(?:[^"\\]|\\.)*`;
  * chooses.
  */
 export const SECRET_KEY_SUBSTRINGS = ["password", "secret", "private", "signature", "token", "credential", "key"] as const;
+/** A key's text around the secret-looking part is bounded: keys are short, and unbounded runs made an unterminated quote quadratic. */
+const BOUNDED_KEY_CONTENTS = String.raw`(?:[^"\\]|\\.){0,64}`;
 const SENSITIVE_JSON_VALUE_PATTERN = new RegExp(
-  `"(${JSON_STRING_CONTENTS}(?:${SECRET_KEY_SUBSTRINGS.join("|")})${JSON_STRING_CONTENTS})"\\s*:\\s*"(${JSON_STRING_CONTENTS})"`,
+  `"(${BOUNDED_KEY_CONTENTS}(?:${SECRET_KEY_SUBSTRINGS.join("|")})${BOUNDED_KEY_CONTENTS})"\\s*:\\s*"(${JSON_STRING_CONTENTS})"`,
   "gi",
 );
 const PEM_BLOCK_PATTERN = /-----BEGIN[^-]*-----[\s\S]*?-----END[^-]*-----/gi;
@@ -356,11 +407,28 @@ const UNCLOSED_PEM_BLOCK_PATTERN = /-----BEGIN[^-]*-----[\s\S]*$/gi;
  * catches the two shapes most likely to appear: PEM key material, and
  * JSON-style "key":"value" pairs whose key name looks sensitive.
  */
+/**
+ * cf can write megabytes to stderr; its last lines say what failed. Cut only
+ * after redacting, so a secret is never split by the cut and left half-shown.
+ */
+const MAX_ERROR_DETAIL_CHARS = 8_192;
+
+function lastLines(text: string): string {
+  if (text.length <= MAX_ERROR_DETAIL_CHARS) {
+    return text;
+  }
+  const tail = text.slice(-MAX_ERROR_DETAIL_CHARS);
+  const lineStart = tail.indexOf("\n");
+  return `…${lineStart === -1 ? tail : tail.slice(lineStart + 1)}`;
+}
+
 export function redactSecretLikeText(text: string): string {
-  return text
-    .replace(PEM_BLOCK_PATTERN, "[REDACTED PEM BLOCK]")
-    .replace(UNCLOSED_PEM_BLOCK_PATTERN, "[REDACTED PEM BLOCK]")
-    .replace(SENSITIVE_JSON_VALUE_PATTERN, (_match, key: string) => `"${key}":"[REDACTED]"`);
+  return redactCredentials(
+    text
+      .replace(PEM_BLOCK_PATTERN, "[REDACTED PEM BLOCK]")
+      .replace(UNCLOSED_PEM_BLOCK_PATTERN, "[REDACTED PEM BLOCK]")
+      .replace(SENSITIVE_JSON_VALUE_PATTERN, (_match, key: string) => `"${key}":"[REDACTED]"`),
+  );
 }
 
 /**
@@ -504,12 +572,8 @@ export async function cfDeleteServiceKey(instance: string, keyName: string, ctx:
 
 export async function readCurrentCfTarget(): Promise<CurrentCfTarget | undefined> {
   const { bin, argsPrefix } = resolveCfBin();
-  const env = { ...process.env };
-  delete env["SAP_EMAIL"];
-  delete env["SAP_PASSWORD"];
-  // Same reason as `buildEnv`: `parseTargetFields` splits on a literal `:` and
-  // lowercases the key, which a styled label never matches.
-  env["CF_COLOR"] = "false";
+  // `parseTargetFields` splits on a literal `:` and lowercases the key, which a styled label never matches.
+  const env = baseCfEnv();
   try {
     const stdout = await execWithRetries(bin, [...argsPrefix, "target"], env);
     return parseCfTargetOutput(stdout);

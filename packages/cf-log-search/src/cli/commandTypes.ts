@@ -32,6 +32,9 @@ export interface LogFilterOpts {
   readonly vcapRequestId?: string;
   readonly correlationId?: string;
   readonly status?: number;
+  readonly method?: string;
+  readonly pathPrefix?: string;
+  readonly minResponseMs?: number;
   readonly excludeLogger: readonly string[];
   readonly excludeQuery: readonly string[];
   readonly since?: string;
@@ -42,7 +45,17 @@ export interface SearchOpts extends TargetOpts, CredentialOpts, FormatOpts, Save
   readonly limit: number;
 }
 
-export type CountOpts = TargetOpts & CredentialOpts & LogFilterOpts;
+/** One field `count --by` can break a count down by. */
+export interface CountDimension {
+  readonly name: string;
+  readonly field: string;
+  readonly column: string;
+}
+
+export interface CountOpts extends TargetOpts, CredentialOpts, FormatOpts, SaveOpts, LogFilterOpts {
+  readonly by?: CountDimension;
+  readonly limit: number;
+}
 
 export interface FieldsOpts extends TargetOpts, CredentialOpts, FormatOpts, SaveOpts {
   readonly raw: boolean;
@@ -66,6 +79,7 @@ export interface LatencyOpts extends TargetOpts, CredentialOpts, FormatOpts, Sav
   readonly app?: string;
   readonly by: "app" | "route";
   readonly withQueryString: boolean;
+  readonly includeUpgrades: boolean;
   readonly since?: string;
   readonly until?: string;
   readonly limit: number;

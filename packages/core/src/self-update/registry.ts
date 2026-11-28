@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { errorMessage, isRecord, readString } from "../records.js";
+import { redactCredentials } from "../redact.js";
 
 import { parseSemver } from "./semver.js";
 
@@ -23,6 +24,13 @@ export interface FetchLatestOptions {
   readonly userAgent?: string;
 }
 
+/**
+ * The registry URL without trailing slashes or credentials. `fetch` refuses a
+ * URL that carries a user or password and repeats the whole URL in its error,
+ * which is printed and saved to the update state, so userinfo is dropped here
+ * — the latest-version lookup needs none — and a value that does not parse is
+ * no registry at all.
+ */
 export function normalizeRegistryUrl(value: string | undefined): string | undefined {
   if (value === undefined) {
     return;
@@ -31,7 +39,18 @@ export function normalizeRegistryUrl(value: string | undefined): string | undefi
   if (!/^https?:\/\/\S+$/i.test(trimmed)) {
     return;
   }
-  return trimmed;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return;
+  }
+  if (parsed.username === "" && parsed.password === "") {
+    return trimmed;
+  }
+  parsed.username = "";
+  parsed.password = "";
+  return parsed.toString().replace(/\/+$/, "");
 }
 
 function registryFromNpmrc(text: string | undefined, key: string): string | undefined {
@@ -100,12 +119,13 @@ async function fetchJson(
   try {
     const response = await fetchImpl(url, { headers, signal: AbortSignal.timeout(timeoutMs), redirect: "follow" });
     if (!response.ok) {
-      return { ok: false, status: response.status, reason: `HTTP ${String(response.status)} from ${url}` };
+      return { ok: false, status: response.status, reason: redactCredentials(`HTTP ${String(response.status)} from ${url}`) };
     }
     const body: unknown = await response.json();
     return { ok: true, body };
   } catch (error) {
-    return { ok: false, status: undefined, reason: `${errorMessage(error)} (${url})` };
+    // fetch repeats a URL's userinfo in its own message, and the reason is printed and saved to state.
+    return { ok: false, status: undefined, reason: redactCredentials(`${errorMessage(error)} (${url})`) };
   }
 }
 

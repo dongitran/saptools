@@ -60,6 +60,32 @@ describe("latency command", () => {
     await expect(program.parseAsync(["node", "cf-log-search", "latency", "--by", "nonsense"])).rejects.toThrow(/--by must be "app" or "route"/);
   });
 
+  // A WebSocket upgrade's router row records how long the connection stayed open, often minutes,
+  // which says nothing about request latency and drags p95/p99 far up.
+  it("leaves HTTP 101 upgrades out of the percentiles by default", async () => {
+    const program = new Command();
+    registerLatencyCommand(program);
+    const logSpy = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+
+    await program.parseAsync(["node", "cf-log-search", "latency", "--format", "json"]);
+
+    const query = searchMock.mock.calls[0]?.[1].query as { bool?: { must_not?: readonly unknown[] } } | undefined;
+    expect(query?.bool?.must_not).toEqual([{ term: { response_status: 101 } }]);
+    logSpy.mockRestore();
+  });
+
+  it("--include-upgrades keeps HTTP 101 upgrades in", async () => {
+    const program = new Command();
+    registerLatencyCommand(program);
+    const logSpy = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+
+    await program.parseAsync(["node", "cf-log-search", "latency", "--include-upgrades", "--format", "json"]);
+
+    const query = searchMock.mock.calls[0]?.[1].query as { bool?: { must_not?: readonly unknown[] } } | undefined;
+    expect(query?.bool?.must_not).toBeUndefined();
+    logSpy.mockRestore();
+  });
+
   it("buckets by app_name.keyword by default", async () => {
     const program = new Command();
     registerLatencyCommand(program);
@@ -189,7 +215,7 @@ describe("latency command", () => {
     logSpy.mockRestore();
   });
 
-  it("handles empty aggregations", async () => {
+  it("refuses an answer without the by_bucket aggregation instead of printing no rows", async () => {
     searchMock.mockImplementationOnce(async (): Promise<{ totalHits: number; hits: never[]; aggregations: Record<string, unknown> | undefined }> => ({
       totalHits: 0,
       hits: [],
@@ -200,10 +226,8 @@ describe("latency command", () => {
     registerLatencyCommand(program);
     const logSpy = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
 
-    await program.parseAsync(["node", "cf-log-search", "latency", "--format", "json"]);
-
-    const printed = JSON.parse(logSpy.mock.calls.map((call) => String(call[0])).join(""));
-    expect(printed).toEqual([]);
+    await expect(program.parseAsync(["node", "cf-log-search", "latency", "--format", "json"])).rejects.toThrow(/no "by_bucket" aggregation/);
+    expect(logSpy).not.toHaveBeenCalled();
     logSpy.mockRestore();
   });
 

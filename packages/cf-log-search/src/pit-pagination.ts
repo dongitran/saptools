@@ -1,6 +1,13 @@
-import type { OpenSearchClient } from "@saptools/core";
-
 import { DEFAULT_PIT_KEEP_ALIVE } from "./config.js";
+
+/**
+ * The one client capability Point-in-Time paging needs. Declared here so the
+ * published typings stand alone: the shared client type lives in a workspace
+ * package that is bundled into this one, never published on its own.
+ */
+export interface PitSearchClient {
+  readonly raw: (path: string, method: string, body?: Record<string, unknown>, signal?: AbortSignal) => Promise<unknown>;
+}
 
 export interface PitPage<TSource> {
   readonly hits: readonly { readonly id: string; readonly source: TSource }[];
@@ -39,20 +46,25 @@ function sourceFilter(sourceIncludes: readonly string[] | undefined): Record<str
   return sourceIncludes === undefined ? {} : { _source: { includes: [...sourceIncludes] } };
 }
 
+/**
+ * A page without a `hits.hits` array is not a search answer; reading it as an
+ * empty page would end the search early and report fewer rows as all of them.
+ * A hit without `_source` keeps its row, with nothing in it.
+ */
 function parsePage<TSource>(response: unknown, description: string): ParsedPage<TSource> {
-  if (!isRecord(response)) {
+  const hitsRecord = isRecord(response) && isRecord(response["hits"]) ? response["hits"] : undefined;
+  const rawHitsValue: unknown = hitsRecord?.["hits"];
+  if (!isRecord(response) || hitsRecord === undefined || !Array.isArray(rawHitsValue)) {
     throw new Error(`OpenSearch returned an unexpected response shape for ${description}`);
   }
-  const hitsRecord = isRecord(response["hits"]) ? response["hits"] : undefined;
-  const rawHitsValue: unknown = hitsRecord?.["hits"];
-  const rawHits: readonly unknown[] = Array.isArray(rawHitsValue) ? rawHitsValue : [];
+  const rawHits: readonly unknown[] = rawHitsValue;
   const hits: { id: string; source: TSource }[] = [];
   for (const raw of rawHits) {
     if (isRecord(raw) && typeof raw["_id"] === "string") {
-      hits.push({ id: raw["_id"], source: raw["_source"] as TSource });
+      hits.push({ id: raw["_id"], source: (isRecord(raw["_source"]) ? raw["_source"] : {}) as TSource });
     }
   }
-  const total = hitsRecord?.["total"];
+  const total = hitsRecord["total"];
   const last = rawHits[rawHits.length - 1];
   const lastSort = isRecord(last) && Array.isArray(last["sort"]) ? last["sort"] : undefined;
   const pitId = response["pit_id"];
@@ -65,7 +77,7 @@ function parsePage<TSource>(response: unknown, description: string): ParsedPage<
   };
 }
 
-async function openPit(client: OpenSearchClient, index: string, keepAlive: string): Promise<string> {
+async function openPit(client: PitSearchClient, index: string, keepAlive: string): Promise<string> {
   const response = await client.raw(`${index}/_search/point_in_time?keep_alive=${encodeURIComponent(keepAlive)}`, "POST");
   const pitId = isRecord(response) ? response["pit_id"] : undefined;
   if (typeof pitId !== "string" || pitId.length === 0) {
@@ -74,20 +86,22 @@ async function openPit(client: OpenSearchClient, index: string, keepAlive: strin
   return pitId;
 }
 
-async function closePit(client: OpenSearchClient, pitId: string): Promise<void> {
+/** The rows are already in hand when the close runs, so it must not hold the command for a full request timeout. */
+const PIT_CLOSE_TIMEOUT_MS = 5_000;
+
+async function closePit(client: PitSearchClient, pitId: string): Promise<void> {
   try {
-    await client.raw("_search/point_in_time", "DELETE", { pit_id: [pitId] });
+    await client.raw("_search/point_in_time", "DELETE", { pit_id: [pitId] }, AbortSignal.timeout(PIT_CLOSE_TIMEOUT_MS));
   } catch {
     // Best effort: an unclosed PIT expires on its own after keep_alive elapses; a failed close must not fail the caller's query.
   }
 }
 
-async function pitPages<TSource>(client: OpenSearchClient, index: string, query: Record<string, unknown>, options: NewestHitsOptions): Promise<PitPage<TSource>> {
+async function pitPages<TSource>(client: PitSearchClient, index: string, query: Record<string, unknown>, options: NewestHitsOptions): Promise<PitPage<TSource>> {
   const keepAlive = options.keepAlive ?? DEFAULT_PIT_KEEP_ALIVE;
-  const pitId = await openPit(client, index, keepAlive);
+  let currentPitId = await openPit(client, index, keepAlive);
   try {
     const hits: { id: string; source: TSource }[] = [];
-    let currentPitId = pitId;
     let searchAfter: readonly unknown[] | undefined;
     let totalHits = 0;
 
@@ -122,7 +136,8 @@ async function pitPages<TSource>(client: OpenSearchClient, index: string, query:
       searchAfter = page.lastSort;
     }
   } finally {
-    await closePit(client, pitId);
+    // OpenSearch may hand back a new id with any page; the newest is the one still open.
+    await closePit(client, currentPitId);
   }
 }
 
@@ -133,7 +148,7 @@ async function pitPages<TSource>(client: OpenSearchClient, index: string, query:
  * PIT is always closed, including on error.
  */
 export async function pitSearchAll<TSource>(
-  client: OpenSearchClient,
+  client: PitSearchClient,
   index: string,
   query: Record<string, unknown>,
   pageSize: number,
@@ -153,7 +168,7 @@ export async function pitSearchAll<TSource>(
  * to `pageSize` hits.
  */
 export async function fetchNewestHits<TSource>(
-  client: OpenSearchClient,
+  client: PitSearchClient,
   index: string,
   query: Record<string, unknown>,
   options: NewestHitsOptions,

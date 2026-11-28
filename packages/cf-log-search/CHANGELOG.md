@@ -2,6 +2,53 @@
 
 All notable changes to `@saptools/cf-log-search` are documented in this file.
 
+## 0.5.0
+
+### Behaviour changes
+
+- **A date-only `--until` now ends where that day begins.** `--until 2026-09-12` is midnight UTC at the start of the 12th; OpenSearch used to round it up to the end of the day, so a script that relied on that now gets one day less. Pass the next day to keep the whole day. More generally an absolute bound is sent as the exact instant typed, read as UTC unless it carries an offset (the order check used to use the local time zone), so `--until …T10:00:00` no longer reaches the end of that second.
+- `latency` leaves out HTTP 101 rows (WebSocket upgrades), whose recorded time is how long the connection stayed open; `--include-upgrades` keeps them.
+- `apps`, `sources`, `errors`, `latency` and `top-routes` reject a `--limit` above the 10000 values one answer can list, as `search` (5000 rows) and `count --by` do; it used to be cut down silently. `0` means up to 10000.
+
+### Fixed
+
+- A router row's `traceId`/`spanId` is reported only when it is a well-formed W3C id (32 or 16 hex digits, not all zero), lower-cased. The router copies whatever the client sent, so the field could hold any text, personal data included; such a value is now reported as empty, and `trace --with-span` never joins spans on it.
+- Time bounds: an hour of 24, a minute or second of 60, an offset beyond 18 hours or a fraction finer than nanoseconds is rejected before any request, instead of by OpenSearch; `2026-09-12T10:00` (no seconds) is accepted; bounds are ordered exactly, years before 0100 included. Both bounds are inclusive, so equal bounds are a one-instant window, except that a date-only `--until` equal to `--since` is refused with advice. An `--until` older than the default `--since 1h` asks for `--since`. All of this is checked before any credential is looked up, so a mistyped bound is no longer reported behind an unrelated credential or Cloud Foundry error.
+- An answer that ran on shards but is not a search result — an empty body, JSON without hits, a count or an aggregation missing, a malformed Point-in-Time page — is an error instead of "0" or "(no rows)" at exit 0. An index pattern that matches no index still reads as no rows.
+- `trace --with-span`: when the span query fails — including a 403 from a span index this credential may not read — the log rows are still printed, with a notice, and the command exits 1; only a 401 still sends the command back for a fresh credential. The no-span notice tells a recent request (spans can lag; retry shortly) from an older one (most likely not sampled, or aged out).
+- Log text can no longer act on the terminal: control characters in table, CSV and JSON output and in notices and errors are written as `\uXXXX` escapes, and CSV shows a bare carriage return as `\r` while keeping real line breaks in quoted fields. A table row stays on one line, line breaks and tabs shown as escapes, and a cell longer than 200 characters is cut with `…`, never inside a character or an escape. JSON, saved results included, writes a missing value as `null`, so every row carries the same keys.
+- Credentials: only a cached credential is retried when OpenSearch rejects it; a freshly discovered one that is rejected is reported instead of being rediscovered in vain, and is not kept. A fresh credential is kept for reuse unless OpenSearch rejects it, and a failure to remove a rejected entry no longer hides the retry. When a cached credential's host no longer resolves or its route no longer exists — as after the instance was deleted or recreated — a notice suggests `--refresh-credential`.
+- Failure messages: network failures name their cause (DNS, connection refused, TLS) instead of a bare "fetch failed"; an HTTP error body is shown on one line, an HTML error page as its title; a response that is not JSON names its status and content type; a huge `cf` error shows its redacted last lines.
+- Credentials are removed from more of what is printed or saved: `Authorization` values, URL userinfo (an `@` in the password included), and secret JSON fields and query parameters (`apikey`, `clientSecret`, `_authToken`, …) in error bodies and `cf` errors. The self-update check drops credentials from a configured registry URL before using or printing it, and ignores one that does not parse. Redaction stays fast on very long text.
+- `CLOUD_LOGGING_ALLOW_PARTIAL_SHARDS` turns the partial-shard guard off only for `1`, `true`, `yes` or `on`; any other value, `0` and `false` included, used to turn it off too.
+- On SIGINT, SIGTERM or SIGHUP a running `cf` is stopped before its temporary `CF_HOME` is removed, so it cannot write a fresh session back into it, and the directory stays tracked until it is gone. `cf` always runs with `CF_TRACE=false`, so an inherited trace setting cannot print tokens.
+- The Point-in-Time is closed by the newest id OpenSearch returned, with its own short deadline, so a slow close no longer holds a finished command.
+- `search --limit` above the 5000-row ceiling is rejected up front, naming the ceiling; it used to be cut down silently. A `--limit` that is not a plain positive integer (`1e3`, `0x10`, `5.0`) is rejected.
+- `fields --index <name>` lists that index's mapping without needing `--raw`; it used to be ignored. An alias standing for one index is read (and named); one standing for several, or a comma-separated list, is rejected instead of printing an empty list.
+- `errors`, `latency` and `top-routes` reject `--app` given twice instead of keeping the last.
+- A closed output pipe (`| head`) ends the command quietly instead of with a stack trace, keeping a failing exit code set before it.
+- The saved-result directory is made private (0700) when it already existed with a wider mode.
+
+### Added
+
+- `search` and `count`: `--method <verb>`, `--path-prefix </path>` and `--min-response-ms <ms>` to narrow router rows by method, request prefix and response time.
+- `count --by <field>` (`app`, `space`, `level`, `logger`, `source-type`, `status`, `method`) breaks the count down per value in one query, most rows first, with `--limit` (default 20), `--format` and `--save`, which plain `count` does not take. Rows without the field are counted as `(none)`, placed by their count, so the rows add up to the plain count, and a notice says how many rows fall in values past the limit.
+- `latency --include-upgrades`.
+- The operator-syntax rejection of `--query`/`--exclude-query` names the word it objects to.
+
+### Changed
+
+- The curated `fields` reference lists `source_type`, `span_id` and `method` as text with a `.keyword` sub-field, as the live mapping has them, names the platform source types (`CELL/SSHD`, `SSH`, `PROXY`, ...), points at the new filters, and keeps every note short enough for a table cell.
+- The package now ships its MIT `LICENSE` file.
+
+### Library
+
+- Importing the package no longer reads `package.json`: the version is read when the CLI starts.
+- The published typings stand alone: `pitSearchAll` takes a `PitSearchClient` (exported), a structural type with the one `raw` method it uses, instead of a type from an unpublished workspace package.
+- `LogSearchFilters` gains `method`, `pathPrefix` and `minResponseMs`.
+- `resolveTimeRange` always returns a `TimeRange` (it falls back to the default `--since`), and `resolveTimeBound` returns an exact instant for an absolute value: the typed digits, with a missing time, fraction or offset spelled out.
+- `resolveTraceId`/`resolveSpanId` return only well-formed, lower-cased W3C ids.
+
 ## 0.4.0
 
 ### Fixed
