@@ -18,8 +18,12 @@ updates:
     groups:
       vitest:
         patterns: ["vitest", "@vitest/*"]
+      # Dependabot scores a group without patterns as more specific than a wildcard pattern, so
+      # without this exclusion @vitest/coverage-v8 would leave the vitest group and its major
+      # update would split from vitest's.
       development-dependencies:
         dependency-type: development
+        exclude-patterns: ["vitest", "@vitest/*"]
         update-types: [minor, patch]
       production-dependencies:
         dependency-type: production
