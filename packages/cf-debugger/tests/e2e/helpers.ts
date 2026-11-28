@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { createConnection, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -44,7 +44,30 @@ export async function findFreeLocalPort(): Promise<number> {
   return address.port;
 }
 
+// A test that fails mid-session must not leak its controller or fake tunnel into later tests.
+// On Linux, every process still running with this test's isolated HOME is stopped first.
+async function stopProcessesUsingHome(homeDir: string): Promise<void> {
+  if (process.platform !== "linux") {
+    return;
+  }
+  const marker = `HOME=${homeDir}\0`;
+  for (const entry of await readdir("/proc").catch(() => [])) {
+    if (!/^\d+$/.test(entry) || Number(entry) === process.pid) {
+      continue;
+    }
+    const environ = await readFile(`/proc/${entry}/environ`, "utf8").catch(() => "");
+    if (environ.includes(marker)) {
+      try {
+        process.kill(Number(entry), "SIGKILL");
+      } catch {
+        // The process exited on its own.
+      }
+    }
+  }
+}
+
 export async function cleanupHome(homeDir: string): Promise<void> {
+  await stopProcessesUsingHome(homeDir);
   await rm(homeDir, { recursive: true, force: true });
 }
 

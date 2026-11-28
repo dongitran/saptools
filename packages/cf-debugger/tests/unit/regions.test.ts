@@ -148,6 +148,30 @@ describe("resolveApiEndpoint", () => {
     );
   });
 
+  it.each([
+    ["userinfo", "https://user:s3cret-value@api.example.com"],
+    ["userinfo with surrounding whitespace", " https://user:s3cret-value@api.example.com"],
+    ["userinfo in a non-HTTPS URL", "http://user:s3cret-value@api.example.com"],
+    ["a token in the query string", "https://api.example.com/?token=s3cret-value"],
+    ["a token in the fragment", "https://api.example.com/#s3cret-value"],
+    ["a password containing ?", "https://user:s3cret-value?tail@api.example.com"],
+    ["a password containing #", "https://user:s3cret#value@api.example.com"],
+    ["a token in the path", "https://api.example.com/token/s3cret-value"],
+    ["scheme-less userinfo", "user:s3cret-value@api.example.com"],
+    ["a query behind an invalid port", "https://api.cf.eu10.hana.ondemand.com:99999?token=s3cret-value"],
+    ["a path behind an invalid port", "https://api.example.com:99999/token/s3cret-value"],
+  ])("never echoes embedded credentials when rejecting %s", (_name, endpoint) => {
+    let message = "";
+    try {
+      resolveApiEndpoint("eu10", endpoint);
+    } catch (error: unknown) {
+      message = error instanceof Error ? error.message : String(error);
+    }
+    expect(message).toContain("Invalid --api-endpoint");
+    expect(message).not.toContain("s3cret-value");
+    expect(message).not.toContain("user:");
+  });
+
   it("accepts a private HTTPS API endpoint without host allowlisting", () => {
     expect(resolveApiEndpoint("nonsense", "https://api.cf.internal.example")).toBe(
       "https://api.cf.internal.example",

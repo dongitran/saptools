@@ -4,6 +4,8 @@ import {
   CLEANUP_FAILURE_EXIT_CODE,
   CleanupFailureError,
   cliErrorExitCode,
+  describeCliError,
+  describeStopFailure,
   hasTunnelTerminationFailure,
   stopAllExitCode,
 } from "../../src/cli-errors.js";
@@ -47,11 +49,59 @@ describe("CLI error exit codes", () => {
     expect(cliErrorExitCode(new CfDebuggerError("UNKNOWN_REGION", "bad region"))).toBe(1);
   });
 
-  it("preserves a SIGTERM-specific exit code attached at the CLI boundary", () => {
+  it.each([129, 130, 143])("preserves a signal-specific exit code %i attached at the CLI boundary", (code) => {
     const failure = new CfDebuggerError("ABORTED", "cancelled");
-    Reflect.set(failure, "cliExitCode", 143);
+    Reflect.set(failure, "cliExitCode", code);
 
-    expect(cliErrorExitCode(failure)).toBe(143);
+    expect(cliErrorExitCode(failure)).toBe(code);
+  });
+
+  it("describes a failed stop with each step that did not finish", () => {
+    const failure = new AggregateError(
+      [new CfDebuggerError("CF_HOME_CLEANUP_FAILED", "home kept"), new Error("lock busy")],
+      "Debugger disposal failed",
+    );
+
+    expect(describeStopFailure(failure)).toBe(
+      "Error during stop: Debugger disposal failed\n" +
+        "  Error [CF_HOME_CLEANUP_FAILED]: home kept\n" +
+        "  Error: lock busy\n",
+    );
+    expect(describeStopFailure(new Error("plain"))).toBe("Error during stop: plain\n");
+  });
+
+  it("reports an incomplete cleanup ahead of the signal that started the stop", () => {
+    const failure = new CleanupFailureError(
+      [new CfDebuggerError("ABORTED", "cancelled"), new CfDebuggerError("CF_HOME_CLEANUP_FAILED", "kept")],
+      undefined,
+    );
+    Reflect.set(failure, "cliExitCode", 129);
+
+    expect(cliErrorExitCode(failure)).toBe(CLEANUP_FAILURE_EXIT_CODE);
+  });
+
+  it("describes a cleanup failure with the original error and every incomplete cleanup step", () => {
+    const homeCleanup = new CfDebuggerError(
+      "CF_HOME_CLEANUP_FAILED",
+      "Session CF home /tmp/home-a could not be deleted; run cf-debugger doctor --cleanup.",
+    );
+    // Mirrors cleanupFailedStartup: the startup error first, then what cleanup could not finish.
+    const failure = new CleanupFailureError(
+      [
+        new CfDebuggerError("CF_AUTH_FAILED", "cf auth failed. Check SAP_EMAIL and SAP_PASSWORD before retrying"),
+        new AggregateError([homeCleanup, new Error("lock file could not be released")], "cleanup failed"),
+      ],
+      homeCleanup,
+    );
+
+    expect(describeCliError(failure)).toBe(
+      "Error [CF_AUTH_FAILED]: cf auth failed. Check SAP_EMAIL and SAP_PASSWORD before retrying\n" +
+        "Error: Debugger startup failed and resource cleanup was incomplete:\n" +
+        "  Error [CF_HOME_CLEANUP_FAILED]: Session CF home /tmp/home-a could not be deleted; " +
+        "run cf-debugger doctor --cleanup.\n" +
+        "  Error: lock file could not be released\n",
+    );
+    expect(cliErrorExitCode(failure)).toBe(CLEANUP_FAILURE_EXIT_CODE);
   });
 
   it("uses the cleanup-failure exit code for stop --all when any cleanup failed", () => {

@@ -356,7 +356,7 @@ function artifactKind(name: string): DoctorArtifactKind | undefined {
     return "state-recovery";
   }
   if (
-    name.startsWith(`${CF_DEBUGGER_STATE_FILENAME}.`)
+    (name.startsWith(`${CF_DEBUGGER_STATE_FILENAME}.`) || name.startsWith(`${CF_DEBUGGER_LOCK_FILENAME}.`))
     && name.endsWith(".tmp")
   ) {
     return "state-temp";

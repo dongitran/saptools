@@ -5,6 +5,7 @@ import {
   type CfExecContext,
   executeFileBounded,
   runCf,
+  withoutCredentialEnv,
 } from "./execute.js";
 
 const CURRENT_TARGET_TIMEOUT_MS = 30_000;
@@ -137,14 +138,16 @@ export interface SshEnablement {
 }
 
 function sshDisabledScope(lines: readonly string[]): SshDisabledScope | undefined {
-  // Cloud Controller reports only the first disabling layer: platform, then space, then app.
-  if (lines.includes("ssh is disabled globally")) {
+  // Cloud Controller reports only the first disabling layer: platform, then space, then app. It has
+  // phrased the reason "ssh is disabled …" since October 2019 and "Disabled …" before that.
+  const reasons = lines.map((line) => line.replace(/^ssh is /, ""));
+  if (reasons.includes("disabled globally")) {
     return "global";
   }
-  if (lines.some((line) => line.startsWith("ssh is disabled for space"))) {
+  if (reasons.some((reason) => reason.startsWith("disabled for space"))) {
     return "space";
   }
-  return lines.includes("ssh is disabled for app") ? "app" : undefined;
+  return reasons.includes("disabled for app") ? "app" : undefined;
 }
 
 export function parseSshEnabledOutput(stdout: string): SshEnablement {
@@ -212,7 +215,7 @@ export async function readCurrentCfTarget(
       options.command ?? process.env["CF_DEBUGGER_CF_BIN"] ?? "cf",
       ["target"],
       {
-        env: { ...process.env, ...options.env, CF_COLOR: "false" },
+        env: { ...withoutCredentialEnv(process.env), ...options.env, CF_COLOR: "false" },
         maxBuffer: 16 * 1024 * 1024,
         timeoutMs: options.timeoutMs ?? CURRENT_TARGET_TIMEOUT_MS,
         ...(options.signal === undefined ? {} : { signal: options.signal }),

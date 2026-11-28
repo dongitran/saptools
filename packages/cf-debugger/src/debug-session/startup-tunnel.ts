@@ -151,12 +151,19 @@ function createReadyWindow(timeoutMs: number): ReadyWindow {
   };
 }
 
-// A short --timeout leaves the local bind a sub-second share of the window; rounding that to whole
-// seconds would report "0s".
+// A short --timeout leaves the local bind a few seconds or less of the window; rounding that to whole
+// seconds would misstate it ("0s" for 250 ms, "2s" for 1.5 s), so small budgets are shown exactly.
 function bindBudgetLabel(timeoutMs: number): string {
-  return timeoutMs < 1_000
+  return timeoutMs < 10_000
     ? `${timeoutMs.toString()}ms`
     : `${Math.round(timeoutMs / 1_000).toString()}s`;
+}
+
+function tunnelExitDetail(child: ChildProcess): string {
+  if (child.exitCode !== null) {
+    return `exited with code ${child.exitCode.toString()}`;
+  }
+  return child.signalCode === null ? "exited" : `was terminated by ${child.signalCode}`;
 }
 
 function remainingWindowMs(window: ReadyWindow): number {
@@ -226,6 +233,12 @@ async function waitForLocalTunnel(
     if (winner.kind === "child-exit") {
       childEnded.abort();
       await probe.catch(() => false);
+      throw new CfDebuggerError(
+        "TUNNEL_NOT_READY",
+        `SSH tunnel ${tunnelExitDetail(child)} before binding local port ` +
+          `${inputs.session.localPort.toString()}.`,
+        diagnosticsStderr(child),
+      );
     }
   } finally {
     childExit.dispose();

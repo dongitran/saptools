@@ -1,4 +1,4 @@
-import { chmod, mkdtemp, rm, stat, utimes, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, readdir, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -134,6 +134,47 @@ describe("withFileLock", () => {
       pollMs: 5,
       timeoutMs: 500,
     })).resolves.toBe("recovered");
+  });
+
+  it("recovers when a killed writer left both the lock and its recovery lock empty", async () => {
+    const lockPath = join(tempDir, "empty-pair.lock");
+    const recoveryPath = `${lockPath}.recovery`;
+    await writeFile(lockPath, "", "utf8");
+    await writeFile(recoveryPath, "", "utf8");
+    const oldTime = new Date(Date.now() - 60_000);
+    await utimes(lockPath, oldTime, oldTime);
+    await utimes(recoveryPath, oldTime, oldTime);
+
+    await expect(withFileLock(lockPath, async (): Promise<string> => "recovered", {
+      pollMs: 5,
+      staleMs: 10,
+      timeoutMs: 500,
+    })).resolves.toBe("recovered");
+  });
+
+  it("leaves a fresh owner-less recovery lock alone", async () => {
+    const lockPath = join(tempDir, "fresh-recovery.lock");
+    const recoveryPath = `${lockPath}.recovery`;
+    await writeFile(lockPath, "", "utf8");
+    const oldTime = new Date(Date.now() - 120_000);
+    await utimes(lockPath, oldTime, oldTime);
+    await writeFile(recoveryPath, "", "utf8");
+
+    await expect(withFileLock(lockPath, async (): Promise<string> => "unexpected", {
+      pollMs: 5,
+      staleMs: 60_000,
+      timeoutMs: 100,
+    })).rejects.toMatchObject({ code: "STATE_LOCK_TIMEOUT" });
+    await expect(stat(recoveryPath)).resolves.toMatchObject({ size: 0 });
+  });
+
+  it("publishes a lock only with its owner already written", async () => {
+    const lockPath = join(tempDir, "published.lock");
+
+    const observed = await withFileLock(lockPath, async () => (await readFile(lockPath, "utf8")).trim());
+
+    expect(JSON.parse(observed)).toMatchObject({ pid: process.pid, version: "1" });
+    expect((await readdir(tempDir)).filter((name) => name.startsWith("published.lock"))).toEqual([]);
   });
 
   it("recovers an old legacy lock without owner metadata", async () => {

@@ -27,6 +27,7 @@ import { decodeSession } from "../../src/session-state/decoder.js";
 import * as health from "../../src/session-state/health.js";
 import {
   hasSessionStopIntent,
+  isPidAlive,
   isPidOrGroupAlive,
   matchesKey,
   readActiveSessions,
@@ -1694,4 +1695,67 @@ describe("session recovery", () => {
     await expect(access(staleHome)).rejects.toMatchObject({ code: "ENOENT" });
     await expect(access(failedHome)).resolves.toBeUndefined();
   });
+});
+
+describe("process liveness", () => {
+  async function waitForZombie(pid: number): Promise<void> {
+    for (let attempt = 0; attempt < 40; attempt += 1) {
+      const stat = await readFile(`/proc/${pid.toString()}/stat`, "utf8").catch(() => "");
+      if (stat.slice(stat.lastIndexOf(")") + 2).startsWith("Z")) {
+        return;
+      }
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 50);
+      });
+    }
+    throw new Error(`process ${pid.toString()} never became a zombie`);
+  }
+
+  it.runIf(process.platform === "linux")(
+    "treats an unreaped zombie, and a process group led only by one, as exited",
+    async () => {
+      // `setsid` leads its own group, exits at once, and is never reaped: its parent has
+      // exec'd into `sleep`, just as a suspended controller never reaps its exited tunnel.
+      const parent = spawn("sh", ["-c", "setsid sleep 0 & echo $!; exec sleep 5"], {
+        stdio: ["ignore", "pipe", "ignore"],
+      });
+      try {
+        const [chunk] = (await once(parent.stdout, "data")) as [Buffer];
+        const zombiePid = Number.parseInt(chunk.toString("utf8").trim(), 10);
+        await waitForZombie(zombiePid);
+
+        expect(isPidAlive(zombiePid)).toBe(false);
+        expect(isPidOrGroupAlive(zombiePid)).toBe(false);
+        expect(isPidAlive(parent.pid ?? 0)).toBe(true);
+      } finally {
+        parent.kill("SIGKILL");
+      }
+    },
+  );
+
+  it.runIf(process.platform === "linux")(
+    "keeps a process group alive while a member outlives its zombie leader",
+    async () => {
+      // The setsid'd shell leads a new group, starts `sleep` in it, and exits unreaped.
+      const parent = spawn("sh", ["-c", "setsid sh -c 'sleep 5 & exit 0' & echo $!; exec sleep 5"], {
+        stdio: ["ignore", "pipe", "ignore"],
+      });
+      let leader = 0;
+      try {
+        const [chunk] = (await once(parent.stdout, "data")) as [Buffer];
+        leader = Number.parseInt(chunk.toString("utf8").trim(), 10);
+        await waitForZombie(leader);
+
+        expect(isPidAlive(leader)).toBe(false);
+        expect(isPidOrGroupAlive(leader)).toBe(true);
+      } finally {
+        try {
+          process.kill(-leader, "SIGKILL");
+        } catch {
+          // The group already exited.
+        }
+        parent.kill("SIGKILL");
+      }
+    },
+  );
 });

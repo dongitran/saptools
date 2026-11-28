@@ -3,6 +3,7 @@ import { hostname as getHostname } from "node:os";
 import { join } from "node:path";
 
 import {
+  CF_DEBUGGER_LOCK_FILENAME,
   CF_DEBUGGER_STATE_FILENAME,
   saptoolsDir,
 } from "../paths.js";
@@ -32,11 +33,9 @@ async function cleanupStaleStateTemps(): Promise<void> {
   const entries = await readdir(root, { withFileTypes: true }).catch(() => []);
   const now = Date.now();
   for (const entry of entries) {
-    if (
-      !entry.isFile() ||
-      !entry.name.startsWith(`${CF_DEBUGGER_STATE_FILENAME}.`) ||
-      !entry.name.endsWith(".tmp")
-    ) {
+    const stateOrLockTemp = entry.name.startsWith(`${CF_DEBUGGER_STATE_FILENAME}.`) ||
+      entry.name.startsWith(`${CF_DEBUGGER_LOCK_FILENAME}.`);
+    if (!entry.isFile() || !stateOrLockTemp || !entry.name.endsWith(".tmp")) {
       continue;
     }
     const path = join(root, entry.name);
