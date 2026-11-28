@@ -11,7 +11,7 @@ export async function handleAttach(opts: AttachCommandOptions): Promise<void> {
   await withTerminationSignal(async (signal) => {
     const tunnel = await openTarget(target, undefined, signal);
     try {
-      const version = await fetchInspectorVersion(tunnel.host, tunnel.port, 5_000);
+      const version = await fetchInspectorVersion(tunnel.host, tunnel.port, 5_000, signal);
       if (opts.json) {
         writeJson({ host: tunnel.host, port: tunnel.port, ...version });
         return;

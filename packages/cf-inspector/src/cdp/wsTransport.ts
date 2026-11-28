@@ -16,6 +16,14 @@ export interface WsTransportOptions {
  */
 export const MAX_CDP_MESSAGE_BYTES = 512 * 1024 * 1024;
 
+/**
+ * How long `close()` waits for the inspector to answer the close frame before
+ * it drops the connection. `ws` alone waits 30 s, and an inspector that is
+ * still sending the scripts it has loaded answers only after them, which kept
+ * the process alive that long after a signal.
+ */
+const CLOSE_GRACE_MS = 1_000;
+
 export async function wsTransportFactory(
   url: string,
   options: WsTransportOptions = {},
@@ -43,6 +51,16 @@ export async function wsTransportFactory(
     },
     close(): void {
       socket.close();
+      if (socket.readyState === WebSocket.CLOSED) {
+        return;
+      }
+      const timer = setTimeout(() => {
+        socket.terminate();
+      }, CLOSE_GRACE_MS);
+      timer.unref();
+      socket.once("close", () => {
+        clearTimeout(timer);
+      });
     },
     get readyState(): number {
       return socket.readyState;

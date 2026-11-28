@@ -22,7 +22,7 @@ import { parseCaptureList } from "../captureParser.js";
 import { DEFAULT_BREAKPOINT_TIMEOUT_SEC } from "../commandTypes.js";
 import type { Target, WatchCommandOptions } from "../commandTypes.js";
 import { writeArmedEvent, writeJson, writeWatchEvent } from "../output.js";
-import { isAbortedBy, withTerminationSignal } from "../signals.js";
+import { isAbortedBy, stoppedByClosedOutput, withTerminationSignal } from "../signals.js";
 import { parsePositiveInt, resolveTargetWithCurrentCfTarget, withSessions } from "../target.js";
 import {
   enforceNativeConditionMutationPolicy,
@@ -50,7 +50,7 @@ interface PreparedWatchCommand {
   readonly throwOnSideEffect: boolean;
 }
 
-type WatchStopReason = "duration" | "signal" | "max-events" | "transport-closed";
+type WatchStopReason = "duration" | "signal" | "max-events" | "transport-closed" | "output-closed";
 
 export async function handleWatch(opts: WatchCommandOptions): Promise<void> {
   const target = await resolveTargetWithCurrentCfTarget(opts, { useTimeoutForTunnel: false });
@@ -64,6 +64,7 @@ export async function handleWatch(opts: WatchCommandOptions): Promise<void> {
   }
   let stoppedReason: WatchStopReason = "signal";
   let emitted = 0;
+  const run: { finished: boolean; cleanupError?: Error } = { finished: false };
   await withTerminationSignal(async (signal) => {
     await withSessions(prepared.target, async (group, port) => {
       const host = prepared.target.kind === "port" ? prepared.target.host : "127.0.0.1";
@@ -91,19 +92,31 @@ export async function handleWatch(opts: WatchCommandOptions): Promise<void> {
             ? keepaliveError
             : new Error("Unknown inspector keepalive failure");
         }
+        run.finished = true;
       } finally {
         keepalive.cancel();
         signal.removeEventListener("abort", onSignal);
       }
     }, undefined, signal).catch((error: unknown) => {
+      if (run.finished) {
+        // The stream ended; only closing it failed. Its trailer comes first.
+        run.cleanupError = error instanceof Error ? error : new Error(String(error));
+        return;
+      }
       // A signal while the tunnel or the connection was still being set up:
       // a normal stop, reported with stoppedReason "signal".
       if (!isAbortedBy(signal, error)) {
         throw error;
       }
     });
+    if (stoppedReason === "signal" && stoppedByClosedOutput(signal)) {
+      stoppedReason = "output-closed";
+    }
   });
   writeWatchSummary(stoppedReason, emitted, opts.json);
+  if (run.cleanupError !== undefined) {
+    throw run.cleanupError;
+  }
 }
 
 async function runWatchGroup(
@@ -188,6 +201,10 @@ async function runWatchGroup(
           }
           continue;
         }
+        if (isConnectionGone(error, group)) {
+          stoppedReason = "transport-closed";
+          break;
+        }
         throw error;
       }
       const event = await captureWatchEvent(hit.session, command, hit.pause, emitted + 1, opts);
@@ -199,10 +216,8 @@ async function runWatchGroup(
         // pause the target again before cleanup runs.
         void fanout.disarm();
       }
-      try {
-        await resume(hit.session);
-      } catch {
-        process.stderr.write("[cf-inspector] warning: Debugger.resume failed during watch.\n");
+      if (!await resumeOrConfirmRunning(hit.session)) {
+        warnOnFailedResume(hit.session);
         stoppedReason = "transport-closed";
         break;
       }
@@ -355,10 +370,8 @@ async function runWatchLoop(
       const event = await captureWatchEvent(session, command, pause, emitted + 1, opts);
       emitted += 1;
       writeWatchEvent(event, opts.json);
-      try {
-        await resume(session);
-      } catch {
-        process.stderr.write("[cf-inspector] warning: Debugger.resume failed during watch.\n");
+      if (!await resumeOrConfirmRunning(session)) {
+        warnOnFailedResume(session);
         setStop("transport-closed");
         break;
       }
@@ -510,6 +523,41 @@ function formatLocation(
     return "(unknown)";
   }
   return `${first.file}:${first.line.toString()}`;
+}
+
+/**
+ * Resumes the isolate. A resume that fails because something else resumed it
+ * first, such as the release of every worker when the target exits, still
+ * leaves it running: V8 reported `Debugger.resumed` before the failure.
+ */
+async function resumeOrConfirmRunning(session: InspectorSession): Promise<boolean> {
+  try {
+    await resume(session);
+    return true;
+  } catch {
+    return !session.client.isClosed && !session.debuggerState.paused;
+  }
+}
+
+/**
+ * True when the whole inspector connection has gone, such as when the target
+ * exits; a worker that ends on its own only removes its own session.
+ */
+function isConnectionGone(error: unknown, group: InspectorSessionGroup): boolean {
+  return error instanceof CfInspectorError &&
+    error.code === "INSPECTOR_CONNECTION_FAILED" &&
+    group.list().every((session) => session.client.isClosed);
+}
+
+/**
+ * A resume fails on its own only on an open connection; once the connection
+ * has closed, such as when the target exits, the trailer's "transport-closed"
+ * already says so.
+ */
+function warnOnFailedResume(session: InspectorSession): void {
+  if (!session.client.isClosed) {
+    process.stderr.write("[cf-inspector] warning: Debugger.resume failed during watch.\n");
+  }
 }
 
 function writeWatchSummary(reason: WatchStopReason, emitted: number, json: boolean): void {

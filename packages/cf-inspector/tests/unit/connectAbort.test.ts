@@ -1,6 +1,7 @@
 import { createServer } from "node:http";
 import type { Server } from "node:http";
-import type { AddressInfo } from "node:net";
+import { createServer as createNetServer } from "node:net";
+import type { AddressInfo, Socket } from "node:net";
 
 import { afterEach, describe, expect, it } from "vitest";
 import { WebSocketServer } from "ws";
@@ -154,6 +155,41 @@ describe("connecting with an abort signal", () => {
       await inspector.socketClosed;
       await inspector.close();
       inspector = undefined;
+    }
+  });
+
+  it.each([
+    ["connectInspector", connectInspector],
+    ["connectInspectorGroup", connectInspectorGroup],
+  ] as const)("stops %s at once while /json/list never answers", async (_name, connect) => {
+    const sockets = new Set<Socket>();
+    const silent = createNetServer((socket) => {
+      sockets.add(socket);
+      socket.on("error", () => undefined);
+    });
+    await new Promise<void>((resolve) => {
+      silent.listen(0, "127.0.0.1", resolve);
+    });
+    try {
+      const { port } = silent.address() as AddressInfo;
+      const controller = new AbortController();
+      const connecting = connect({ port, signal: controller.signal });
+      setTimeout(() => {
+        controller.abort();
+      }, 100);
+      const started = performance.now();
+      await expect(connecting).rejects.toMatchObject({ code: "ABORTED" });
+      // Without the signal, discovery keeps retrying for the 5 s connect timeout.
+      expect(performance.now() - started).toBeLessThan(1_000);
+    } finally {
+      for (const socket of sockets) {
+        socket.destroy();
+      }
+      await new Promise<void>((resolve) => {
+        silent.close(() => {
+          resolve();
+        });
+      });
     }
   });
 

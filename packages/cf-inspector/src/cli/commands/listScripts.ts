@@ -80,7 +80,7 @@ export async function handleListTargets(opts: ListTargetsCommandOptions): Promis
   await withTerminationSignal(async (signal) => {
     const tunnel = await openTarget(target, undefined, signal);
     try {
-      const targets = await discoverInspectorTargets(tunnel.host, tunnel.port, 5_000);
+      const targets = await discoverInspectorTargets(tunnel.host, tunnel.port, 5_000, signal);
       const indexedTargets = await buildListedTargets(targets);
       const workerCount = indexedTargets.reduce((count, targetEntry) => {
         return count + targetEntry.workers.length;

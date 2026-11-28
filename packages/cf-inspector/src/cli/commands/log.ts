@@ -11,7 +11,7 @@ import { CfInspectorError } from "../../types.js";
 import type { RemoteRootSetting } from "../../types.js";
 import type { LogCommandOptions } from "../commandTypes.js";
 import { writeArmedEvent, writeLogEvent } from "../output.js";
-import { isAbortedBy, withTerminationSignal } from "../signals.js";
+import { isAbortedBy, stoppedByClosedOutput, withTerminationSignal } from "../signals.js";
 import { parsePositiveInt, resolveTargetWithCurrentCfTarget, withSessions } from "../target.js";
 import {
   InitialArmingWarnings,
@@ -41,8 +41,17 @@ export async function handleLog(opts: LogCommandOptions): Promise<void> {
     warnOnMutationRisk(condition, "log --condition");
   }
 
+  const outcome: {
+    stoppedReason: LogStopReason;
+    emitted: number;
+    finished: boolean;
+    cleanupError?: Error;
+  } = {
+    stoppedReason: "signal",
+    emitted: 0,
+    finished: false,
+  };
   await withTerminationSignal(async (signal) => {
-    const summary = { written: false };
     await withSessions(target, async (group) => {
       const result = await runLogGroup(group, {
         location,
@@ -57,22 +66,38 @@ export async function handleLog(opts: LogCommandOptions): Promise<void> {
         emitReadyEvent: opts.readyEvent === true,
         signal,
       });
-      summary.written = true;
-      writeLogSummary(result.stoppedReason, result.emitted, opts.json);
+      outcome.finished = true;
+      outcome.stoppedReason = result.stoppedReason;
+      outcome.emitted = result.emitted;
     },
     undefined,
     signal,
     // A logpoint never pauses, so neither may anything else on its behalf,
     // such as a `debugger` statement in the application.
     { skipAllPauses: true }).catch((error: unknown) => {
+      if (outcome.finished) {
+        // The stream ended; only closing it failed. Its trailer comes first.
+        outcome.cleanupError = error instanceof Error ? error : new Error(String(error));
+        return;
+      }
       // A signal while the tunnel or the connection was still being set up.
-      if (summary.written || !isAbortedBy(signal, error)) {
+      if (!isAbortedBy(signal, error)) {
         throw error;
       }
-      writeLogSummary("signal", 0, opts.json);
     });
+    if (outcome.stoppedReason === "signal" && stoppedByClosedOutput(signal)) {
+      outcome.stoppedReason = "output-closed";
+    }
   });
+  // Written once the target lock is released and the tunnel is closed, so a
+  // command started on the trailer finds the target free.
+  writeLogSummary(outcome.stoppedReason, outcome.emitted, opts.json);
+  if (outcome.cleanupError !== undefined) {
+    throw outcome.cleanupError;
+  }
 }
+
+type LogStopReason = LogGroupResult["stoppedReason"] | "output-closed";
 
 interface LogGroupOptions {
   readonly location: ReturnType<typeof parseBreakpointSpec>;

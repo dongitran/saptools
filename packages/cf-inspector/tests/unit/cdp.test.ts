@@ -550,7 +550,52 @@ describe("CdpClient progress events", () => {
     const pending = client.send("Debugger.resume");
     transport.receive({ method: "Runtime.executionContextDestroyed", params: { executionContextId: 1 } });
     expect(client.isClosed).toBe(true);
-    await expect(pending).rejects.toThrow("The target is exiting");
+    await expect(pending).rejects.toThrow("The target process is exiting");
+  });
+
+  it("leaves a worker's own exit to NodeWorker.detachedFromWorker", async () => {
+    const { client, transport } = await connect();
+    const target = {
+      description: "worker",
+      id: "worker-1",
+      type: "node",
+      title: "worker",
+      url: "file:///worker.js",
+      webSocketDebuggerUrl: "ws://test",
+    };
+    const setup = sessionInternals.initSession(client, target, { kind: "worker", workerId: "1" });
+    for (const message of transport.sent.map((raw) => JSON.parse(raw) as { id: number })) {
+      transport.receive({ id: message.id, result: {} });
+    }
+    await setup;
+    transport.receive({ method: "Runtime.executionContextCreated", params: { context: { id: 1, auxData: { isDefault: true } } } });
+    transport.receive({ method: "Runtime.executionContextDestroyed", params: { executionContextId: 1 } });
+    expect(client.isClosed).toBe(false);
+    client.dispose();
+  });
+
+  it("hands the target's exit to onTargetExit when one is given, once", async () => {
+    const { client, transport } = await connect();
+    const target = {
+      description: "node.js instance",
+      id: "target-1",
+      type: "node",
+      title: "fixture",
+      url: "file:///app.js",
+      webSocketDebuggerUrl: "ws://test",
+    };
+    const onTargetExit = vi.fn();
+    const setup = sessionInternals.initSession(client, target, { kind: "main" }, { onTargetExit });
+    for (const message of transport.sent.map((raw) => JSON.parse(raw) as { id: number })) {
+      transport.receive({ id: message.id, result: {} });
+    }
+    await setup;
+    transport.receive({ method: "Runtime.executionContextCreated", params: { context: { id: 1, auxData: { isDefault: true } } } });
+    transport.receive({ method: "Runtime.executionContextDestroyed", params: { executionContextId: 1 } });
+    transport.receive({ method: "Runtime.executionContextDestroyed", params: { executionContextId: 1 } });
+    expect(onTargetExit).toHaveBeenCalledTimes(1);
+    expect(client.isClosed).toBe(false);
+    client.dispose();
   });
 
   it("asks V8 to skip all pauses before it enables the Debugger domain", async () => {
@@ -563,7 +608,7 @@ describe("CdpClient progress events", () => {
       url: "file:///app.js",
       webSocketDebuggerUrl: "ws://test",
     };
-    const setup = sessionInternals.initSession(client, target, { kind: "main" }, true, true);
+    const setup = sessionInternals.initSession(client, target, { kind: "main" }, { skipAllPauses: true });
     const sent = transport.sent.map((raw) => JSON.parse(raw) as { id: number; method: string; params: unknown });
     expect(sent.map((message) => message.method)).toEqual([
       "Runtime.enable",
