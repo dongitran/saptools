@@ -320,6 +320,9 @@ test("User can inspect auto-saved exact values after compact output truncates", 
   expect(result.stderr).toContain(
     `cf-hana result show ${ref} --row <r> --column <c>`,
   );
+  expect(result.stderr).toContain(
+    `cf-hana result export ${ref} --row <r> --column <c> --output <file>`,
+  );
 
   const exact = await runCli(
     ["result", "show", ref, "--row", "1", "--column", "NAME", "--length", "50"],

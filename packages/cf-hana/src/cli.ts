@@ -243,8 +243,10 @@ function printCompactionHint(
   }
   const saved = explicitlySaved ? "" : ` exact values auto-saved as ${session.ref};`;
   process.stderr.write(
-    `${prefix}${saved} inspect exact values with ` +
-      `'${CLI_NAME} result show ${session.ref} --row <r> --column <c>' ` +
+    `${prefix}${saved} read a cell with ` +
+      `'${CLI_NAME} result show ${session.ref} --row <r> --column <c> --length <n>', ` +
+      "write one exactly with " +
+      `'${CLI_NAME} result export ${session.ref} --row <r> --column <c> --output <file>', ` +
       "or increase --cell-limit\n",
   );
 }

@@ -593,6 +593,50 @@ describe("evaluateGuard", () => {
   });
 });
 
+describe("evaluateGuard: reads with side effects in read-only mode", () => {
+  const READ_ONLY = { readOnly: true, allowDestructive: false };
+
+  it.each([
+    "SELECT * FROM ORDERS FOR UPDATE",
+    "SELECT * FROM ORDERS WHERE ID = 1 FOR UPDATE NOWAIT",
+    "select * from orders\nfor update of status ignore locked",
+    "SELECT * FROM ORDERS FOR SHARE LOCK",
+    "WITH O AS (SELECT * FROM ORDERS) SELECT * FROM O FOR UPDATE",
+  ])("refuses the row-locking read %j", (sql) => {
+    expect(evaluateGuard(sql, READ_ONLY)).toMatchObject({
+      allowed: false,
+      violation: "read-only",
+      reason: "read-only mode blocks SELECT ... FOR UPDATE/FOR SHARE LOCK, which locks the rows it reads",
+    });
+  });
+
+  it.each(["SELECT ORDER_SEQ.NEXTVAL FROM DUMMY", 'SELECT "APP"."ORDER_SEQ" . nextval AS N FROM DUMMY'])(
+    "refuses %j, which advances a sequence",
+    (sql) => {
+      expect(evaluateGuard(sql, READ_ONLY)).toMatchObject({
+        allowed: false,
+        violation: "read-only",
+        reason: "read-only mode blocks NEXTVAL, which advances the sequence",
+      });
+    },
+  );
+
+  it.each([
+    "SELECT 'FOR UPDATE' AS NOTE, 'S.NEXTVAL' AS T FROM DUMMY",
+    "SELECT * FROM ORDERS -- FOR UPDATE\n",
+    "SELECT ORDER_SEQ.CURRVAL FROM DUMMY",
+    "SELECT * FROM ORDERS FOR JSON",
+  ])("still allows the plain read %j", (sql) => {
+    expect(evaluateGuard(sql, READ_ONLY).allowed).toBe(true);
+  });
+
+  it("leaves locking reads to the other guards when read-only mode is off", () => {
+    expect(evaluateGuard("SELECT * FROM ORDERS FOR UPDATE", { readOnly: false, allowDestructive: false }).allowed).toBe(
+      true,
+    );
+  });
+});
+
 describe("assertGuardAllows", () => {
   it("throws a read-only violation for a write in read-only mode", () => {
     expect(() => {

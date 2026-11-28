@@ -168,6 +168,26 @@ export function inspectStatement(sql: string): StatementInspection {
   return { kind, destructive: false, multiStatement: false };
 }
 
+/**
+ * A read that still changes database state: `FOR UPDATE`/`FOR SHARE LOCK`
+ * takes row locks other sessions' writes wait for, and `NEXTVAL` advances a
+ * sequence. Read-only mode promises neither happens.
+ */
+function readSideEffect(sql: string): string | undefined {
+  const masked = maskIgnoredSqlText(sql);
+  const words = topLevelWords(masked).map((item) => item.word);
+  const locks = words.some(
+    (word, index) =>
+      word === "FOR" &&
+      (words[index + 1] === "UPDATE" ||
+        (words[index + 1] === "SHARE" && words[index + 2] === "LOCK")),
+  );
+  if (locks) {
+    return "SELECT ... FOR UPDATE/FOR SHARE LOCK, which locks the rows it reads";
+  }
+  return /\.\s*NEXTVAL\b/i.test(masked) ? "NEXTVAL, which advances the sequence" : undefined;
+}
+
 /** Decide whether a statement may run under the given safety configuration. */
 export function evaluateGuard(sql: string, config: GuardConfig): GuardDecision {
   const inspection = inspectStatement(sql);
@@ -193,6 +213,16 @@ export function evaluateGuard(sql: string, config: GuardConfig): GuardDecision {
         inspection.kind === "unknown"
           ? "read-only mode only permits SELECT/WITH statements"
           : `read-only mode blocks ${inspection.kind.toUpperCase()} statements`,
+    };
+  }
+
+  const sideEffect = config.readOnly ? readSideEffect(sql) : undefined;
+  if (sideEffect !== undefined) {
+    return {
+      allowed: false,
+      destructive: false,
+      violation: "read-only",
+      reason: `read-only mode blocks ${sideEffect}`,
     };
   }
 

@@ -40,6 +40,12 @@ import type {
  */
 const WHOLE_CELLS = Number.MAX_SAFE_INTEGER;
 
+/** `--save` prints its ref as `ref=q...`; accept that line as it is. */
+function savedRef(ref: string): string {
+  const trimmed = ref.trim();
+  return trimmed.startsWith("ref=") ? trimmed.slice("ref=".length) : trimmed;
+}
+
 interface ShowOptions {
   readonly row?: number;
   readonly column?: string;
@@ -116,7 +122,7 @@ function csv(rows: readonly QueryRow[], columns: readonly string[], limit: numbe
 }
 
 async function runShow(ref: string, options: ShowOptions): Promise<void> {
-  const session = await readResultSession(ref);
+  const session = await readResultSession(savedRef(ref));
   const length = boundedLength(options.length);
   if (options.row === undefined) {
     if (
@@ -169,6 +175,16 @@ async function runShow(ref: string, options: ShowOptions): Promise<void> {
       WHOLE_CELLS,
     ),
   );
+  const shown = Math.max(0, Math.min(length, window.originalLength - window.offset));
+  if (window.offset + shown < window.originalLength) {
+    const unit = window.type === "binary" ? "bytes" : "characters";
+    printNotice(
+      `showing ${String(shown)} of ${String(window.originalLength)} ${unit} from offset ` +
+        `${String(window.offset)}; page with --offset and --length, or write the exact value with ` +
+        `'${CLI_NAME} result export ${session.ref} --row ${String(selected.row)} ` +
+        `--column ${selected.column} --output <file>'`,
+    );
+  }
 }
 
 function summaryCsv(session: Awaited<ReturnType<typeof readResultSession>>): string {
@@ -190,14 +206,17 @@ function summaryCsv(session: Awaited<ReturnType<typeof readResultSession>>): str
 }
 
 async function runSearch(ref: string, text: string, options: SearchOptions): Promise<void> {
-  const session = await readResultSession(ref);
+  const session = await readResultSession(savedRef(ref));
   const length = boundedLength(options.length);
-  const matches = searchResultSession(session, text, {
-    limit: positive("--limit", options.limit, DEFAULT_RESULT_SEARCH_LIMIT),
+  const limit = positive("--limit", options.limit, DEFAULT_RESULT_SEARCH_LIMIT);
+  // One match past the limit tells whether the limit hid anything.
+  const found = searchResultSession(session, text, {
+    limit: limit + 1,
     previewLength: length,
     ...(options.row === undefined ? {} : { row: options.row }),
     ...(options.column === undefined ? {} : { column: options.column }),
   });
+  const matches = found.slice(0, limit);
   const rows = matches.map((match) => ({
     ROW: match.row,
     COLUMN: match.column,
@@ -206,6 +225,9 @@ async function runSearch(ref: string, text: string, options: SearchOptions): Pro
     PREVIEW: match.preview,
   }));
   print(csv(rows, ["ROW", "COLUMN", "OFFSET", "PATH", "PREVIEW"], WHOLE_CELLS));
+  if (found.length > limit) {
+    printNotice(`showing the first ${String(limit)} match(es); raise --limit to see more`);
+  }
 }
 
 function cellExportValue(value: SqlParam, typeName?: string): string | Buffer {
@@ -231,7 +253,7 @@ async function runExport(ref: string, options: ExportOptions): Promise<void> {
   if (options.output === undefined || options.output.trim().length === 0) {
     throw new CfHanaError("CONFIG", "result export requires --output");
   }
-  const session = await readResultSession(ref);
+  const session = await readResultSession(savedRef(ref));
   const selected = selectResultCell(session, options.row, options.column);
   await writeFile(options.output, cellExportValue(selected.value, selected.typeName), {
     mode: 0o600,
@@ -294,7 +316,11 @@ export function registerResultCommands(program: Command): void {
     .description("search saved text and JSON values")
     .option("--row <n>", "one-based result row", integerOption("--row"))
     .option("--column <name>", "exact column name")
-    .option("--limit <n>", "maximum matches to print", integerOption("--limit"))
+    .option(
+      "--limit <n>",
+      `maximum matches to print (default ${String(DEFAULT_RESULT_SEARCH_LIMIT)})`,
+      integerOption("--limit"),
+    )
     .option("--length <n>", "maximum preview characters", integerOption("--length"))
     .action(async (ref: string, text: string, _options: unknown, command: Command) => {
       await runSearch(ref, text, command.opts<SearchOptions>());
