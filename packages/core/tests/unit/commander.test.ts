@@ -152,4 +152,15 @@ describe("pure formatters", () => {
   it("formats an unknown latest without a cause", () => {
     expect(formatSelfUpdateStatus({ ...STATUS, latest: undefined, checkError: undefined })).toContain("latest=unknown");
   });
+
+  it("prints a registry URL and a check error without the userinfo in them", () => {
+    const lines = formatSelfUpdateStatus({
+      ...STATUS,
+      latest: undefined,
+      registryUrl: "https://ci-user:npm_s3cretT0ken@registry.example",
+      checkError: "HTTP 401 from https://ci-user:npm_s3cretT0ken@registry.example/x",
+    });
+    expect(lines.join("\n")).not.toContain("npm_s3cretT0ken");
+    expect(lines).toContain("registry=https://[redacted]@registry.example");
+  });
 });

@@ -89,7 +89,7 @@ describe("errors command", () => {
     logSpy.mockRestore();
   });
 
-  it("handles empty aggregations", async () => {
+  it("refuses an answer without the by_app aggregation instead of printing no rows", async () => {
     searchMock.mockImplementationOnce(async (): Promise<{ totalHits: number; hits: never[]; aggregations: Record<string, unknown> | undefined }> => ({
       totalHits: 0,
       hits: [],
@@ -100,14 +100,29 @@ describe("errors command", () => {
     registerErrorsCommand(program);
     const logSpy = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
 
-    await program.parseAsync(["node", "cf-log-search", "errors", "--format", "json"]);
-
-    const printed = JSON.parse(logSpy.mock.calls.map((call) => String(call[0])).join(""));
-    expect(printed).toEqual([]);
+    await expect(program.parseAsync(["node", "cf-log-search", "errors", "--format", "json"])).rejects.toThrow(/no "by_app" aggregation/);
+    expect(logSpy).not.toHaveBeenCalled();
     logSpy.mockRestore();
   });
 
-  it("handles null aggregations", async () => {
+  it("prints no rows when no router row failed", async () => {
+    searchMock.mockImplementationOnce(async (): Promise<{ totalHits: number; hits: never[]; aggregations: Record<string, unknown> | undefined }> => ({
+      totalHits: 0,
+      hits: [],
+      aggregations: { by_app: { buckets: [] } },
+    }));
+
+    const program = new Command();
+    registerErrorsCommand(program);
+    const logSpy = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+
+    await program.parseAsync(["node", "cf-log-search", "errors", "--format", "json"]);
+
+    expect(JSON.parse(logSpy.mock.calls.map((call) => String(call[0])).join(""))).toEqual([]);
+    logSpy.mockRestore();
+  });
+
+  it("refuses an answer without any aggregations", async () => {
     searchMock.mockImplementationOnce(async (): Promise<{ totalHits: number; hits: never[]; aggregations: Record<string, unknown> | undefined }> => ({
       totalHits: 0,
       hits: [],
@@ -118,10 +133,7 @@ describe("errors command", () => {
     registerErrorsCommand(program);
     const logSpy = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
 
-    await program.parseAsync(["node", "cf-log-search", "errors", "--format", "json"]);
-
-    const printed = JSON.parse(logSpy.mock.calls.map((call) => String(call[0])).join(""));
-    expect(printed).toEqual([]);
+    await expect(program.parseAsync(["node", "cf-log-search", "errors", "--format", "json"])).rejects.toThrow(/no "by_app" aggregation/);
     logSpy.mockRestore();
   });
 

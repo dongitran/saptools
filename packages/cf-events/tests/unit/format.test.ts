@@ -8,11 +8,19 @@ import {
   formatEventLine,
   formatEventsReport,
   formatRelativeTime,
+  formatSpaceEventLine,
+  formatSpaceEventsReport,
   formatSshStatusReport,
   formatStatusReport,
   formatUptime,
 } from "../../src/format.js";
-import type { AppHealth, CrashSummary, SshStatus } from "../../src/types.js";
+import type {
+  AppHealth,
+  CfEntityRef,
+  CrashSummary,
+  SpaceCrashSummary,
+  SshStatus,
+} from "../../src/types.js";
 
 import { makeEvent } from "./factories.js";
 
@@ -95,6 +103,55 @@ describe("formatEventsReport / formatEventLine", () => {
   });
 });
 
+describe("formatSpaceEventsReport / formatSpaceEventLine", () => {
+  it("reports when the space has no events", () => {
+    expect(formatSpaceEventsReport("ap10/demo-org/dev", [], NOW)).toBe(
+      "No audit events found for space ap10/demo-org/dev.",
+    );
+  });
+
+  it("renders a header and one line per event, including the target app", () => {
+    const report = formatSpaceEventsReport(
+      "ap10/demo-org/dev",
+      [
+        makeEvent({ type: "audit.app.crash", createdAt: "2026-05-22T11:00:00.000Z" }),
+        makeEvent({
+          type: "audit.app.stop",
+          createdAt: "2026-05-22T10:00:00.000Z",
+          target: { guid: "t-2", type: "app", name: "billing-srv" },
+        }),
+      ],
+      NOW,
+    );
+    const lines = report.split("\n");
+    expect(lines).toHaveLength(3);
+    expect(lines[0]).toBe("Audit events for space ap10/demo-org/dev (2):");
+    expect(lines[1]).toMatch(
+      /^ {2}2026-05-22T11:00:00\.000Z\s+1h ago\s+App crashed\s+orders-srv\s+user@example\.com$/,
+    );
+    expect(lines[2]).toMatch(
+      /^ {2}2026-05-22T10:00:00\.000Z\s+2h ago\s+App stopped\s+billing-srv\s+user@example\.com$/,
+    );
+  });
+
+  it("labels the target by name, then type, then GUID, and finally as unknown", () => {
+    const lineFor = (target: CfEntityRef) => formatSpaceEventLine(makeEvent({ target }), NOW);
+    expect(lineFor({ guid: "t-1", type: "space", name: "" })).toMatch(
+      /App started\s+space\s+user@example\.com$/,
+    );
+    expect(lineFor({ guid: "t-1", type: "", name: "" })).toMatch(/App started\s+t-1\s+user@example\.com$/);
+    expect(lineFor({ guid: "", type: "", name: "" })).toMatch(
+      /App started\s+\(unknown target\)\s+user@example\.com$/,
+    );
+  });
+
+  it("falls back from the actor name to its type, then to a placeholder", () => {
+    const lineFor = (actor: CfEntityRef) => formatSpaceEventLine(makeEvent({ actor }), NOW);
+    expect(lineFor({ guid: "a-1", type: "system", name: "" })).toMatch(/orders-srv\s+system$/);
+    expect(lineFor({ guid: "", type: "", name: "" })).toMatch(/orders-srv\s+\(unknown actor\)$/);
+  });
+});
+
 describe("formatSshStatusReport", () => {
   it("renders enabled status with sessions and denied attempts", () => {
     const status: SshStatus = {
@@ -127,6 +184,31 @@ describe("formatSshStatusReport", () => {
     expect(report).toContain("SSH enabled:            no");
     expect(report).toContain("Disabled reason:        Disabled for the space");
   });
+
+  it("tags older sessions as past and names an unnamed denied actor by its type", () => {
+    const status: SshStatus = {
+      appName: "orders-srv",
+      sshEnabled: true,
+      sshReason: "",
+      sessions: [
+        { actor: "user@example.com", authorizedAt: "2026-05-20T09:00:00.000Z", likelyActive: false },
+      ],
+      deniedAttempts: [
+        makeEvent({
+          type: "audit.app.ssh-unauthorized",
+          createdAt: "2026-05-22T11:00:00.000Z",
+          actor: { guid: "actor-9", type: "user", name: "" },
+        }),
+      ],
+      activeSessionCount: 0,
+    };
+    const lines = formatSshStatusReport(status, NOW).split("\n");
+    expect(lines).toContain(
+      `    [past]    ${"user@example.com".padEnd(30)}  authorized 2026-05-20T09:00:00.000Z (2d ago)`,
+    );
+    expect(lines).toContain(`    ${"user".padEnd(30)}  2026-05-22T11:00:00.000Z`);
+    expect(lines).toContain("  Likely active sessions: 0");
+  });
 });
 
 describe("formatCrashReport", () => {
@@ -153,6 +235,83 @@ describe("formatCrashReport", () => {
     expect(report).toContain("Crashes: 1");
     expect(report).toContain("Last reason: CRASHED");
     expect(report).toContain("exit 1");
+  });
+
+  it("uses placeholders for a crash without an instance index, reason, or exit status", () => {
+    const summary: CrashSummary = {
+      appName: "orders-srv",
+      crashCount: 1,
+      lastCrashAt: "2026-05-22T11:00:00.000Z",
+      lastCrashReason: undefined,
+      crashes: [
+        { at: "2026-05-22T11:00:00.000Z", index: undefined, reason: undefined, exitStatus: undefined },
+      ],
+    };
+    expect(formatCrashReport(summary, NOW)).toBe(
+      [
+        "Crash report for orders-srv",
+        "",
+        "  Crashes: 1",
+        "  Last crash: 2026-05-22T11:00:00.000Z (1h ago)",
+        "",
+        "  Recent crashes:",
+        "    2026-05-22T11:00:00.000Z  instance -  unknown",
+      ].join("\n"),
+    );
+  });
+
+  it("reports when the space has no crashes", () => {
+    const summary: SpaceCrashSummary = {
+      scope: "space",
+      selector: "ap10/demo-org/dev",
+      crashCount: 0,
+      lastCrashAt: undefined,
+      apps: [],
+    };
+    expect(formatCrashReport(summary, NOW)).toBe("No crashes found for space ap10/demo-org/dev.");
+  });
+
+  it("renders a space crash report grouped by app", () => {
+    const summary: SpaceCrashSummary = {
+      scope: "space",
+      selector: "ap10/demo-org/dev",
+      crashCount: 3,
+      lastCrashAt: "2026-05-22T11:30:00.000Z",
+      apps: [
+        {
+          appName: "billing-srv",
+          crashCount: 1,
+          lastCrashAt: "2026-05-22T11:30:00.000Z",
+          lastCrashReason: "CRASHED",
+          crashes: [{ at: "2026-05-22T11:30:00.000Z", index: 1, reason: "CRASHED", exitStatus: 137 }],
+        },
+        {
+          appName: "orders-srv",
+          crashCount: 2,
+          lastCrashAt: "2026-05-22T10:00:00.000Z",
+          lastCrashReason: undefined,
+          crashes: [
+            { at: "2026-05-22T10:00:00.000Z", index: undefined, reason: undefined, exitStatus: undefined },
+            { at: "2026-05-22T09:00:00.000Z", index: 0, reason: "out of memory", exitStatus: 1 },
+          ],
+        },
+      ],
+    };
+    expect(formatCrashReport(summary, NOW)).toBe(
+      [
+        "Crash report for space ap10/demo-org/dev",
+        "",
+        "  Crashes: 3",
+        "  Apps affected: 2",
+        "  Last crash: 2026-05-22T11:30:00.000Z (30m ago)",
+        "",
+        "  billing-srv (1)",
+        "    2026-05-22T11:30:00.000Z  instance #1  CRASHED  exit 137",
+        "  orders-srv (2)",
+        "    2026-05-22T10:00:00.000Z  instance -  unknown",
+        "    2026-05-22T09:00:00.000Z  instance #0  out of memory  exit 1",
+      ].join("\n"),
+    );
   });
 });
 

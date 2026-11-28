@@ -39,8 +39,12 @@ export function withSaveOption(command: Command): Command {
 
 export function withTimeRangeOptions(command: Command): Command {
   return command
-    .option("--since <time>", "relative (15m, 1h, 2d) or absolute ISO-8601 start time (default: 1h)", once("--since", asGiven))
-    .option("--until <time>", "relative or absolute ISO-8601 end time", once("--until", asGiven));
+    .option(
+      "--since <time>",
+      "start: relative (15m, 1h, 2d) or absolute ISO-8601, read as UTC unless it carries an offset; a date alone is midnight at the start of that day (default: 1h)",
+      once("--since", asGiven),
+    )
+    .option("--until <time>", "end: relative or absolute, read like --since — so --until 2026-09-12 stops where the 12th begins", once("--until", asGiven));
 }
 
 export function withLimitOption(command: Command, defaultValue: number, description = "maximum rows to fetch"): Command {

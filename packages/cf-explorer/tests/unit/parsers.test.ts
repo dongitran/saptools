@@ -116,6 +116,25 @@ describe("output parsers", () => {
     ]);
   });
 
+  it("falls back to legacy grep parsing when a tab-delimited row lacks its preview column", () => {
+    expect(parseGrepOutput("CFX\tGREP\t/workspace/app/odd\tname.js:3:needle\n", 0, true)).toEqual([
+      { instance: 0, path: "/workspace/app/odd\tname.js", line: 3, preview: "needle" },
+    ]);
+    expect(parseGrepOutput("CFX\tGREP\t/workspace/app/src/connect.js\t12\n", 0, true)).toEqual([]);
+  });
+
+  it("skips instance rows with an oversized index, a missing state, or a malformed state", () => {
+    const table = [
+      "instances: 4/4",
+      "#99999999999999999999   running   today",
+      "#1   42%",
+      "#2   running(1)   today",
+      "#3   down",
+    ].join("\n");
+
+    expect(parseCfAppInstances(table)).toEqual([{ index: 3, state: "down" }]);
+  });
+
   it("parses view line rows", () => {
     expect(parseViewOutput("CFX\tLINE\t0\tbad\nCFX\tLINE\t8\tfirst\nCFX\tLINE\t9\tsecond\n")).toEqual([
       { line: 8, text: "first" },

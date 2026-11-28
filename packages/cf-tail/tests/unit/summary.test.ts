@@ -80,4 +80,15 @@ describe("summarizeRows", () => {
     expect(appA?.firstAt).toBe("2026-04-12T09:14:40.00+0700");
     expect(appA?.lastAt).toBe("2026-04-12T09:14:50.00+0700");
   });
+
+  it("keeps the earliest and latest timestamps when rows arrive out of order", () => {
+    const rows = [
+      buildRow({ id: 1, appName: "a", timestampRaw: "2026-04-12T09:14:45.00+0700" }),
+      buildRow({ id: 2, appName: "a", timestampRaw: "2026-04-12T09:14:50.00+0700" }),
+      buildRow({ id: 3, appName: "a", timestampRaw: "2026-04-12T09:14:40.00+0700" }),
+    ];
+    const [appA] = summarizeRows(rows).apps;
+    expect(appA?.firstAt).toBe("2026-04-12T09:14:40.00+0700");
+    expect(appA?.lastAt).toBe("2026-04-12T09:14:50.00+0700");
+  });
 });

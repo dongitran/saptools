@@ -22,7 +22,7 @@ describe("runtime JavaScript function selector", () => {
 
   it("fails closed on ambiguous bare names", () => {
     const source = "class A { run() {} } class B { run() {} }";
-    expect(() => resolveFunctionSelector("runtime.js", source, "run")).toThrowError(expect.objectContaining({
+    expect(() => resolveFunctionSelector("runtime.js", source, "run")).toThrow(expect.objectContaining({
       code: "AMBIGUOUS_FUNCTION",
       candidates: expect.arrayContaining([
         expect.objectContaining({ selector: "A.run" }),
@@ -92,7 +92,7 @@ describe("runtime JavaScript function selector", () => {
   });
 
   it("reports a stable not-found error for unsupported or absent selectors", () => {
-    expect(() => resolveFunctionSelector("runtime.js", SOURCE, "missing")).toThrowError(expect.objectContaining({
+    expect(() => resolveFunctionSelector("runtime.js", SOURCE, "missing")).toThrow(expect.objectContaining({
       code: "FUNCTION_NOT_FOUND",
     }));
   });

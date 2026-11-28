@@ -101,6 +101,71 @@ describe("trace body inspection", () => {
     expect(result.totalRows).toBe(3);
     expect(result.rowsTruncated).toBe(true);
   });
+
+  it("applies the default value and preview limits when none are given", () => {
+    const record = createStoredEvent({
+      responseBodyPreview: JSON.stringify({ note: "x".repeat(4_100) }),
+      responseBodyFormat: "json",
+    });
+
+    expect(inspectTraceBodyResult(record, { body: "response" })).toEqual({
+      rows: [{ path: "/note", type: "string", value: "x".repeat(4_000) }],
+      totalRows: 1,
+      rowsTruncated: false,
+    });
+    expect(searchTraceRecords([record], "xxx", { body: "response", limit: 1 })).toEqual([
+      expect.objectContaining({ path: "/note", preview: "x".repeat(128) }),
+    ]);
+  });
+
+  it("decodes escaped JSON Pointer tokens and rejects invalid escapes", () => {
+    const record = createStoredEvent({
+      responseBodyPreview: JSON.stringify({ "a/b": { "m~n": 1 } }),
+      responseBodyFormat: "json",
+    });
+
+    expect(inspectTraceBody(record, { body: "response", path: "/a~1b/m~0n" })).toEqual([
+      { path: "/a~1b/m~0n", type: "number", value: "1" },
+    ]);
+    expect(inspectTraceBody(record, { body: "response", path: "/a~1b" })).toEqual([
+      { path: "/a~1b/m~0n", type: "number", value: "1" },
+    ]);
+    expect(() => inspectTraceBody(record, { body: "response", path: "/a~2b" }))
+      .toThrow("Invalid JSON Pointer escape");
+    expect(() => inspectTraceBody(record, { body: "response", path: "/a~" }))
+      .toThrow("Invalid JSON Pointer escape");
+  });
+
+  it("reports and searches null and boolean JSON values", () => {
+    const record = createStoredEvent({
+      responseBodyPreview: JSON.stringify({ deleted: null, active: true }),
+      responseBodyFormat: "json",
+    });
+
+    expect(inspectTraceBody(record, { body: "response" })).toEqual([
+      { path: "/deleted", type: "null", value: "null" },
+      { path: "/active", type: "boolean", value: "true" },
+    ]);
+    expect(searchTraceRecords([record], "null", { body: "response", limit: 5 })).toEqual([
+      expect.objectContaining({ path: "/deleted", preview: "null" }),
+    ]);
+    expect(searchTraceRecords([record], "TRUE", { body: "response", limit: 5 })).toEqual([
+      expect.objectContaining({ path: "/active", preview: "true" }),
+    ]);
+  });
+
+  it("rejects non-positive inspection and search limits", () => {
+    const record = createStoredEvent();
+
+    expect(() => inspectTraceBodyResult(record, { body: "response", limit: 0 }))
+      .toThrow("limit must be a positive safe integer");
+    expect(() => inspectTraceBodyResult(record, { body: "response", maxRows: 1.5 }))
+      .toThrow("max rows must be a positive safe integer");
+    expect(() => searchTraceRecords([record], "alpha", { body: "both", limit: 0 }))
+      .toThrow("limit must be a positive safe integer");
+    expect(() => searchTraceRecords([record], "alpha", { body: "both", limit: 1, previewLength: -1 }))
+      .toThrow("preview length must be a positive safe integer");
+  });
 });
 
 function createStoredEvent(overrides: Partial<StoredTraceEvent> & Partial<LiveTraceEvent> = {}): StoredTraceEvent {

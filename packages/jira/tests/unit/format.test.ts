@@ -6,9 +6,12 @@ import {
   formatIssueLinks,
   formatIssueTransitions,
   formatIssues,
+  formatJiraAttachmentEmbed,
+  formatJiraAttachmentsUploaded,
   formatJiraCurrentUserProfile,
   formatJiraIssueCommentAdded,
   formatJiraIssueCommentDeleted,
+  formatJiraIssueCreated,
   formatJiraIssueDescriptionUpdated,
   formatJiraIssueSummaryUpdated,
   formatCustomFieldRows,
@@ -245,3 +248,71 @@ describe("CLI text formatters", () => {
     expect(formatPinnedCustomFieldHint(config)).toContain("Custom text A");
     expect(formatPinnedCustomFieldHint(null)).toBe("");
   });
+
+describe("CLI text formatter fallbacks", () => {
+  it("formats issue creation, upload, and inline embed confirmations", () => {
+    expect(formatJiraIssueCreated({ issueType: "Task", key: "OPS-1" }, null)).toBe("Created OPS-1 (Task).");
+    expect(formatJiraIssueCreated(
+      { issueType: "Bug", key: "OPS-2" },
+      { assignee: { displayName: "Fred Example" } },
+      [{ filename: "notes.txt" }, { filename: "shot.png" }],
+    )).toBe("Created OPS-2 (Bug).\nAssigned to Fred Example.\nAttached: notes.txt, shot.png.");
+    expect(formatJiraAttachmentsUploaded("OPS-1", [
+      { filename: "notes.txt", id: "1", mimeType: "text/plain", size: 5 },
+      { filename: "shot.png", id: "2", mimeType: "image/png", size: 8 },
+    ])).toBe("Uploaded to OPS-1: notes.txt, shot.png");
+    expect(formatJiraAttachmentEmbed({ resolved: false, target: "comment" })).toBe(
+      "Inline embed into the comment was not attempted: could not resolve a Media Services id (undocumented Jira behavior; not guaranteed to work).",
+    );
+    expect(formatJiraAttachmentEmbed({ resolved: false, target: "description", warning: "No attachment was uploaded." }))
+      .toBe("Inline embed into the description was not attempted: No attachment was uploaded.");
+    expect(formatJiraAttachmentEmbed({ resolved: true, target: "comment" })).toBe("Embedded inline in a new comment (id unknown).");
+    expect(formatJiraAttachmentEmbed({ resolved: true, target: "description" })).toBe("Embedded inline, appended to the description.");
+  });
+
+  it("uses placeholders when the status, priority, or attachment details are missing", () => {
+    const status: JiraConnectionStatus = {
+      authMode: "oauth",
+      baseUrl: null,
+      connected: true,
+      cloudId: null,
+      cloudName: null,
+      email: null,
+      siteUrl: null,
+      usable: true,
+    };
+    const detail: JiraIssueDetail = {
+      assigneeDisplayName: null,
+      attachments: [{ filename: "pending.bin", id: "20003", mimeType: "application/octet-stream", size: 1 }],
+      comments: [],
+      descriptionAdf: null,
+      descriptionText: "Pending download",
+      images: [],
+      issueType: "Task",
+      key: "OPS-1",
+      linkedCloneIssues: [],
+      priority: null,
+      status: "Open",
+      statusCategory: "To Do",
+      summary: "Placeholder output",
+      updated: "2026-07-24T00:00:00.000+0000",
+    };
+    const field = { id: "customfield_1", key: "customfield_1", name: "Team", custom: true, orderable: true, navigable: true, searchable: true, clauseNames: [], schema: { type: "string", items: null, custom: null } };
+
+    expect(formatConnectionStatus(status)).toBe("Connected to Unknown Jira (unknown-cloud)");
+    expect(formatConnectionStatus({ ...status, authMode: "api-token" })).toBe(
+      "Connected to Unknown Jira with an Atlassian API token\nBase URL: unknown",
+    );
+    expect(formatIssues([detail])).toBe("OPS-1\t[Open]\tNo priority\tPlaceholder output");
+    expect(formatIssueDetail(detail)).not.toContain("Attachment files:");
+    expect(formatCustomFieldDiscovery({
+      version: 1,
+      cloudId: "cloud-1",
+      cloudName: "Example",
+      discoveredAt: "2026-07-02T00:00:00.000Z",
+      fetched: 1,
+      totalFromApi: 1,
+      fields: [field],
+    }, [field])).toBe("Discovered 1 Jira custom fields for Example (cloud-1).\ncustomfield_1\tTeam\tstring\t");
+  });
+});

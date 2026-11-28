@@ -189,6 +189,12 @@ function matchesClause(source: Record<string, unknown>, clause: Record<string, u
     const value = getField(source, rawField.replace(/\.keyword$/, ""));
     return Array.isArray(values) && values.includes(value);
   }
+  const prefix = firstEntry(clause["prefix"]);
+  if (prefix !== undefined) {
+    const [rawField, value] = prefix;
+    const fieldValue = getField(source, rawField.replace(/\.keyword$/, ""));
+    return typeof fieldValue === "string" && typeof value === "string" && fieldValue.startsWith(value);
+  }
   const match = firstEntry(clause["match"]);
   if (match !== undefined) {
     const [field, spec] = match;
@@ -198,13 +204,18 @@ function matchesClause(source: Record<string, unknown>, clause: Record<string, u
   if (range !== undefined) {
     const [field, spec] = range;
     const value = getField(source, field);
+    // Like OpenSearch, a range never matches a document that lacks the field.
+    if (value === undefined) {
+      return false;
+    }
     if (isRecord(spec)) {
       const gte = spec["gte"];
       const lte = spec["lte"];
-      if (typeof value === "string" && typeof gte === "string" && value < gte) {
+      // Dates compare as instants, as OpenSearch compares them, so an offset or a longer fraction still orders right.
+      if (typeof value === "string" && typeof gte === "string" && Date.parse(value) < Date.parse(gte)) {
         return false;
       }
-      if (typeof value === "string" && typeof lte === "string" && value > lte) {
+      if (typeof value === "string" && typeof lte === "string" && Date.parse(value) > Date.parse(lte)) {
         return false;
       }
       if (typeof value === "number" && typeof gte === "number" && value < gte) {
@@ -383,23 +394,46 @@ function computePercentiles(docs: readonly Doc[], field: string, percents: reado
   return result;
 }
 
+/** OpenSearch's terms order: most documents first, ties by key ascending. */
+function byDocCountThenKey(a: AggBucketGroup, b: AggBucketGroup): number {
+  if (a.docs.length !== b.docs.length) {
+    return b.docs.length - a.docs.length;
+  }
+  return String(a.key).localeCompare(String(b.key), "en", { numeric: true });
+}
+
+/** `size` cuts the ordered buckets, and what it cut is reported as `sum_other_doc_count`, as the real cluster does. */
+function termsAggregation(docs: readonly Doc[], spec: Record<string, unknown>, terms: Record<string, unknown>, keyOf: TermsKey): Record<string, unknown> {
+  const groups = [...groupByTermsKey(docs, keyOf)].sort(byDocCountThenKey);
+  const size = typeof terms["size"] === "number" ? terms["size"] : 10;
+  const kept = groups.slice(0, size);
+  const nestedAggs = isRecord(spec["aggs"]) ? spec["aggs"] : undefined;
+  return {
+    buckets: kept.map((group) => ({
+      key: group.key,
+      doc_count: group.docs.length,
+      ...(nestedAggs === undefined ? {} : buildAggregations(group.docs, nestedAggs)),
+    })),
+    sum_other_doc_count: groups.slice(size).reduce((total, group) => total + group.docs.length, 0),
+  };
+}
+
 function buildAggregations(docs: readonly Doc[], aggs: Record<string, unknown>): Record<string, unknown> {
   const aggregations: Record<string, unknown> = {};
   for (const [name, spec] of Object.entries(aggs)) {
     if (!isRecord(spec)) {
       continue;
     }
-    const keyOf = isRecord(spec["terms"]) ? termsKeyFor(spec["terms"]) : undefined;
-    if (keyOf !== undefined) {
-      const groups = groupByTermsKey(docs, keyOf);
-      const nestedAggs = isRecord(spec["aggs"]) ? spec["aggs"] : undefined;
-      aggregations[name] = {
-        buckets: groups.map((group) => ({
-          key: group.key,
-          doc_count: group.docs.length,
-          ...(nestedAggs === undefined ? {} : buildAggregations(group.docs, nestedAggs)),
-        })),
-      };
+    const terms = isRecord(spec["terms"]) ? spec["terms"] : undefined;
+    const keyOf = terms === undefined ? undefined : termsKeyFor(terms);
+    if (terms !== undefined && keyOf !== undefined) {
+      aggregations[name] = termsAggregation(docs, spec, terms, keyOf);
+      continue;
+    }
+    const missing = isRecord(spec["missing"]) ? spec["missing"]["field"] : undefined;
+    if (typeof missing === "string") {
+      const field = missing.replace(/\.keyword$/, "");
+      aggregations[name] = { doc_count: docs.filter((doc) => getField(doc._source, field) === undefined).length };
       continue;
     }
     if (isRecord(spec["percentiles"])) {

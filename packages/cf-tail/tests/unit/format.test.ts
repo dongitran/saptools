@@ -87,6 +87,34 @@ describe("formatRowText", () => {
     const text = formatRowText(row);
     expect(text).not.toContain("…");
   });
+
+  it("falls back to the raw timestamp, then to a placeholder, when the clock time is missing", () => {
+    expect(formatRowText(buildRow({ timestamp: "", timestampRaw: "N/A", message: "m" }))).toBe(
+      "N/A [demo-app] INFO  m",
+    );
+    expect(formatRowText(buildRow({ timestamp: "", timestampRaw: "", message: "m" }))).toBe(
+      "--:--:-- [demo-app] INFO  m",
+    );
+  });
+
+  it("leaves out request meta fields that are empty", () => {
+    expect(
+      formatRowText(buildRow({ tenant: "tenant-a", message: "m" }), { showRequestMeta: true }),
+    ).toBe("12:14:40 [demo-app] INFO  tenant=tenant-a m");
+    expect(formatRowText(buildRow({ message: "m" }), { showRequestMeta: true })).toBe(
+      "12:14:40 [demo-app] INFO  m",
+    );
+  });
+
+  it("dims the request meta in colored mode", () => {
+    const text = formatRowText(buildRow({ status: "404", message: "missing" }), {
+      color: true,
+      showRequestMeta: true,
+    });
+    const dim = `${ESC}[90m`;
+    const reset = `${ESC}[0m`;
+    expect(text).toContain(`${dim}status=404${reset}`);
+  });
 });
 
 describe("formatRowsText", () => {

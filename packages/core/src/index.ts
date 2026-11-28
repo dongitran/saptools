@@ -1,6 +1,7 @@
 export { findPackageMetadata, readPackageManifest, readPackageMetadata } from "./package-metadata.js";
 export type { PackageMetadata } from "./package-metadata.js";
 export { errorMessage, isRecord, readString } from "./records.js";
+export { redactCredentials } from "./redact.js";
 export {
   ensurePrivateDirectorySync,
   readJsonFileSync,

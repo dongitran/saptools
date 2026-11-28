@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
@@ -14,6 +14,7 @@ import type { JiraIssueAttachment } from "../../src/types.js";
 
 const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const gifBytes = new Uint8Array([0x47, 0x49, 0x46, 0x38, 0x39, 0x61]);
+const jpegBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xdb]);
 const webpBytes = new Uint8Array([0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x57, 0x45, 0x42, 0x50]);
 const authorization = "Bearer secret-access-token";
 const baseUrl = "https://jira-api.example.com/ex/jira/cloud-1";
@@ -244,6 +245,76 @@ describe("Jira issue image files", () => {
     expect(isLikelyJiraImageAttachment(attachment({ filename: "notes.txt", mimeType: "text/plain" }))).toBe(
       false,
     );
+  });
+
+  it("recognizes JPEG and WebP file names when Jira reports a generic MIME type", () => {
+    const generic = "application/octet-stream";
+
+    expect(isLikelyJiraImageAttachment(attachment({ filename: "photo.JPG", mimeType: generic }))).toBe(true);
+    expect(isLikelyJiraImageAttachment(attachment({ filename: "animation.webp", mimeType: generic }))).toBe(true);
+    expect(isLikelyJiraImageAttachment(attachment({ filename: "archive.zip", mimeType: generic }))).toBe(false);
+  });
+
+  it("never creates an empty folder name for an issue key without safe characters", () => {
+    expect(createJiraIssueImageOutputDir("///")).toContain(join(tmpdir(), "saptools-jira", "issue-images", "unknown"));
+  });
+
+  it("rejects an oversized image body even when Jira sends no Content-Length", async () => {
+    const outputDir = await createTempDir();
+    const fetchMock = vi.fn(async () => {
+      return await Promise.resolve(new Response(pngBytes, { headers: { "Content-Type": "image/png" } }));
+    });
+
+    await expect(saveJiraIssueImageFile({
+      authorization,
+      attachment: attachment(),
+      baseUrl,
+      fetchImpl: fetchMock,
+      issueKey: "OPS-123",
+      maxBytes: 4,
+      outputDir,
+      source: "description",
+    })).resolves.toBeNull();
+    await expect(readdir(outputDir)).resolves.toEqual([]);
+  });
+
+  it("sniffs a JPEG without a content type and saves it with a .jpg extension", async () => {
+    const outputDir = await createTempDir();
+    const fetchMock = vi.fn(async () => await Promise.resolve(new Response(jpegBytes)));
+
+    const saved = await saveJiraIssueImageFile({
+      authorization,
+      attachment: attachment({ filename: "photo", mimeType: "application/octet-stream" }),
+      baseUrl,
+      fetchImpl: fetchMock,
+      issueKey: "OPS-123",
+      outputDir,
+      source: "comment",
+    });
+
+    expect(saved).toMatchObject({ filePath: join(outputDir, "10001-photo.jpg"), mimeType: "image/jpeg" });
+    await expect(readFile(join(outputDir, "10001-photo.jpg"))).resolves.toEqual(Buffer.from(jpegBytes));
+  });
+
+  it("returns null when the content, thumbnail, and signed media requests all fail", async () => {
+    const outputDir = await createTempDir();
+    const notFoundFetch = vi.fn(async () => await Promise.resolve(new Response("missing", { status: 404 })));
+    const deniedSignedFetch = vi.fn(async (input: FetchInput, _init?: RequestInit) => {
+      return await Promise.resolve(requestUrl(input).startsWith("https://media.example.test/")
+        ? new Response("expired", { status: 403 })
+        : new Response(null, { headers: { Location: "https://media.example.test/signed" }, status: 302 }));
+    });
+    const options = { authorization, attachment: attachment(), baseUrl, issueKey: "OPS-123", outputDir, source: "description" } as const;
+
+    await expect(saveJiraIssueImageFile({ ...options, fetchImpl: notFoundFetch })).resolves.toBeNull();
+    await expect(saveJiraIssueImageFile({ ...options, fetchImpl: deniedSignedFetch })).resolves.toBeNull();
+    expect(notFoundFetch).toHaveBeenCalledTimes(2);
+    expect(deniedSignedFetch.mock.calls.map(([input]) => requestUrl(input))).toEqual([
+      `${baseUrl}/rest/api/3/attachment/content/10001`,
+      "https://media.example.test/signed",
+      `${baseUrl}/rest/api/3/attachment/thumbnail/10001`,
+      "https://media.example.test/signed",
+    ]);
   });
 });
 

@@ -1,6 +1,6 @@
 import { performance } from "node:perf_hooks";
 
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { GitLabHttpError, createGitLabClient } from "../../src/gitlab.js";
 
@@ -14,6 +14,10 @@ function jsonResponse(body: unknown, init: ResponseInit = {}): Response {
 }
 
 describe("GitLab client", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
   it("fetches MR metadata and validates the response shape", async () => {
     const client = createGitLabClient({
       baseUrl: "https://gitlab.example.com/api/v4",
@@ -297,5 +301,46 @@ describe("GitLab client", () => {
 
     await expect(client.getMergeRequest("repo-a", 1)).rejects.toThrow(GitLabHttpError);
     await expect(client.getMergeRequest("repo-a", 1)).rejects.not.toThrow(/super-token/);
+  });
+
+  it("uses the global fetch when no fetchFn is provided", async () => {
+    const globalFetch = vi.fn<typeof fetch>(async () => jsonResponse({ id: 42, username: "gitport-bot" }));
+    vi.stubGlobal("fetch", globalFetch);
+    const client = createGitLabClient({ baseUrl: "https://gitlab.example.com/api/v4", token: "token-1" });
+
+    await expect(client.getCurrentUser()).resolves.toEqual({ id: 42, username: "gitport-bot" });
+    expect(globalFetch).toHaveBeenCalledTimes(1);
+    expect(globalFetch.mock.calls[0]?.[0]).toBe("https://gitlab.example.com/api/v4/user");
+  });
+
+  it("reports the HTTP status text when a failed response has an empty body", async () => {
+    const client = createGitLabClient({
+      baseUrl: "https://gitlab.example.com/api/v4",
+      token: "token-1",
+      fetchFn: async () => new Response("", { status: 503, statusText: "Service Unavailable" }),
+    });
+
+    await expect(client.getCurrentUser()).rejects.toMatchObject({
+      status: 503,
+      message: "GitLab request failed (503): Service Unavailable",
+    });
+  });
+
+  it("reports the HTTP status text when a failed response body cannot be read", async () => {
+    const brokenBody = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.error(new Error("socket hang up"));
+      },
+    });
+    const client = createGitLabClient({
+      baseUrl: "https://gitlab.example.com/api/v4",
+      token: "token-1",
+      fetchFn: async () => new Response(brokenBody, { status: 502, statusText: "Bad Gateway" }),
+    });
+
+    await expect(client.getMergeRequest("repo-a", 1)).rejects.toMatchObject({
+      status: 502,
+      message: "GitLab request failed (502): Bad Gateway",
+    });
   });
 });

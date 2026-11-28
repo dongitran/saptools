@@ -90,6 +90,15 @@ describe("doctor and garbage collection", () => {
     });
   });
 
+  async function createOrphanAndStrayHomes(): Promise<{ orphanHome: string; strayFile: string }> {
+    const homesRoot = join(toolsDir, CF_DEBUGGER_HOMES_DIRNAME);
+    const orphanHome = join(homesRoot, "orphan-session");
+    const strayFile = join(homesRoot, "stray-session");
+    await mkdir(orphanHome, { recursive: true });
+    await writeFile(strayFile, "metadata", "utf8");
+    return { orphanHome, strayFile };
+  }
+
   afterEach(async (): Promise<void> => {
     vi.restoreAllMocks();
     vi.clearAllMocks();
@@ -477,5 +486,217 @@ describe("doctor and garbage collection", () => {
       reason: "lsof is unavailable",
     }]);
     expect(report.legacy.warning).toBeUndefined();
+  });
+
+  it.each([
+    ["contains invalid JSON", "{not json", "Debugger state contains invalid JSON."],
+    ["has a non-object root", "null", "Debugger state is invalid: root is not an object."],
+    [
+      "has an unsupported version",
+      JSON.stringify({ version: "1", sessions: [] }),
+      "Debugger state is invalid: unsupported or missing version.",
+    ],
+    [
+      "has a non-array session list",
+      JSON.stringify({ version: "2", sessions: {} }),
+      "Debugger state is invalid: sessions is not an array.",
+    ],
+  ])("refuses orphan-home cleanup when the v2 state %s", async (_name, content, warning) => {
+    mocks.isPortListening.mockResolvedValue(false);
+    await writeFile(join(toolsDir, CF_DEBUGGER_STATE_FILENAME), content, "utf8");
+    const { orphanHome, strayFile } = await createOrphanAndStrayHomes();
+
+    const report = await runDoctor({ cleanup: true });
+
+    expect(report.warnings).toEqual(expect.arrayContaining([
+      warning,
+      "Skipped orphan-home and stop-intent cleanup because debugger state was incomplete or invalid.",
+    ]));
+    expect(report.orphanHomes).toEqual([
+      {
+        sessionId: "orphan-session",
+        path: orphanHome,
+        cleanupEligible: true,
+        cleanupStatus: "skipped",
+      },
+      {
+        sessionId: "stray-session",
+        path: strayFile,
+        cleanupEligible: false,
+        cleanupStatus: "not-eligible",
+        reason: "entry is not a directory",
+      },
+    ]);
+    expect(report.cleanedPaths).toEqual([]);
+    await expect(access(orphanHome)).resolves.toBeUndefined();
+  });
+
+  it("refuses orphan-home cleanup when the v2 state file cannot be read", async () => {
+    mocks.isPortListening.mockResolvedValue(false);
+    await mkdir(join(toolsDir, CF_DEBUGGER_STATE_FILENAME));
+    const { orphanHome } = await createOrphanAndStrayHomes();
+
+    const report = await runDoctor({ cleanup: true });
+
+    expect(report.warnings).toContainEqual(
+      expect.stringMatching(/^Could not read debugger state: EISDIR/),
+    );
+    expect(report.orphanHomes).toContainEqual(expect.objectContaining({
+      path: orphanHome,
+      cleanupStatus: "skipped",
+    }));
+    await expect(access(orphanHome)).resolves.toBeUndefined();
+  });
+
+  it("reports reasons and pending cleanup without touching files when cleanup is not requested", async () => {
+    mocks.isPortListening.mockResolvedValue(false);
+    const { orphanHome, strayFile } = await createOrphanAndStrayHomes();
+    const tempArtifact = join(toolsDir, `${CF_DEBUGGER_STATE_FILENAME}.pending.tmp`);
+    await writeFile(tempArtifact, "partial", "utf8");
+    const old = new Date(Date.now() - 48 * 60 * 60 * 1_000);
+    await utimes(tempArtifact, old, old);
+
+    const report = await runDoctor();
+
+    expect(report.orphanHomes).toEqual([
+      {
+        sessionId: "orphan-session",
+        path: orphanHome,
+        cleanupEligible: true,
+        cleanupStatus: "not-requested",
+      },
+      {
+        sessionId: "stray-session",
+        path: strayFile,
+        cleanupEligible: false,
+        cleanupStatus: "not-requested",
+        reason: "entry is not a directory",
+      },
+    ]);
+    expect(report.artifacts).toEqual([expect.objectContaining({
+      kind: "state-temp",
+      path: tempArtifact,
+      cleanupEligible: true,
+      cleanupStatus: "not-requested",
+    })]);
+    expect(report.cleanedPaths).toEqual([]);
+    await expect(access(orphanHome)).resolves.toBeUndefined();
+    await expect(access(tempArtifact)).resolves.toBeUndefined();
+  });
+
+  it("omits a managed-port listener that is gone before its owner is inspected", async () => {
+    mocks.isPortListening.mockImplementation(
+      async (port: number): Promise<boolean> => port === 20_557,
+    );
+    mocks.inspectListeningProcesses.mockResolvedValue({ status: "not-listening", pids: [] });
+
+    const report = await runDoctor();
+
+    expect(mocks.inspectListeningProcesses).toHaveBeenCalledWith(20_557);
+    expect(report.unclaimedPorts).toEqual([]);
+    expect(report.warnings).toEqual([]);
+  });
+
+  it("returns an empty report without creating ~/.saptools when it does not exist", async () => {
+    mocks.isPortListening.mockResolvedValue(false);
+    await rm(toolsDir, { recursive: true, force: true });
+
+    const report = await runDoctor({ cleanup: true });
+
+    expect(report).toEqual({
+      sessions: [],
+      orphanHomes: [],
+      unclaimedPorts: [],
+      artifacts: [],
+      legacy: {
+        statePath: join(toolsDir, "cf-debugger-state.json"),
+        statePresent: false,
+        homesPath: join(toolsDir, "cf-debugger-homes"),
+        homesPresent: false,
+        homeCount: 0,
+      },
+      warnings: [],
+      cleanedPaths: [],
+    });
+    await expectMissing(toolsDir);
+  });
+
+  it("reports incomplete legacy entries, unverifiable PIDs, and a non-directory homes root", async () => {
+    mocks.isPortListening.mockResolvedValue(false);
+    const otherUserPid = 41_005;
+    const killSpy = vi.spyOn(nodeProcess, "kill").mockImplementation((): true => {
+      throw Object.assign(new Error("kill EPERM"), { code: "EPERM" });
+    });
+    const legacyHomes = join(toolsDir, "cf-debugger-homes");
+    await writeFile(legacyHomes, "not a directory", "utf8");
+    await writeFile(join(toolsDir, "cf-debugger-state.json"), JSON.stringify({
+      version: "1",
+      sessions: [
+        { sessionId: "no-pid", hostname: hostname() },
+        { pid: 41_004, localPort: 70_000 },
+        { sessionId: "other-user", pid: otherUserPid, localPort: 29_995, hostname: hostname() },
+      ],
+    }), "utf8");
+
+    const report = await runDoctor({ cleanup: true });
+
+    expect(report.legacy.sessions).toEqual([
+      {
+        index: 0,
+        sessionId: "no-pid",
+        hostname: hostname(),
+        liveness: "unverified",
+        reason: "legacy session has no valid PID",
+      },
+      {
+        index: 1,
+        pid: 41_004,
+        liveness: "unverified",
+        reason: "legacy session has no valid hostname",
+      },
+      {
+        index: 2,
+        sessionId: "other-user",
+        pid: otherUserPid,
+        localPort: 29_995,
+        hostname: hostname(),
+        liveness: "unverified",
+        reason: "PID liveness check failed: kill EPERM",
+      },
+    ]);
+    expect(report.legacy.homesPresent).toBe(true);
+    expect(report.legacy.homeCount).toBeUndefined();
+    expect(report.legacy.inspectionWarnings).toEqual([
+      "Legacy v1 homes root is not a real directory; it was not traversed.",
+    ]);
+    expect(killSpy.mock.calls).toEqual([[otherUserPid, 0]]);
+    await expect(readFile(legacyHomes, "utf8")).resolves.toBe("not a directory");
+  });
+
+  it.each([
+    [
+      "is not an object",
+      async (path: string): Promise<void> => {
+        await writeFile(path, "null", "utf8");
+      },
+      /^Legacy v1 state is not an object\.$/,
+    ],
+    [
+      "cannot be read",
+      async (path: string): Promise<void> => {
+        await mkdir(path);
+      },
+      /^Could not read legacy v1 state: EISDIR/,
+    ],
+  ])("warns when the legacy v1 state %s", async (_name, prepare, warning) => {
+    mocks.isPortListening.mockResolvedValue(false);
+    await prepare(join(toolsDir, "cf-debugger-state.json"));
+
+    const report = await runDoctor();
+
+    expect(report.legacy.statePresent).toBe(true);
+    expect(report.legacy.sessions).toBeUndefined();
+    expect(report.legacy.inspectionWarnings).toEqual([expect.stringMatching(warning)]);
+    expect(report.legacy.warning).toContain("live CF refresh and access tokens");
   });
 });

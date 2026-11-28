@@ -1,4 +1,4 @@
-import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -203,5 +203,82 @@ describe("compact session store", () => {
     // Every store command prunes first, so a throw here would take them all down.
     await expect(listCompactSessions({ sessionsDir })).resolves.toHaveLength(1);
     await expect(pruneExpiredCompactSessions({ sessionsDir })).resolves.toBe(0);
+  });
+});
+
+describe("compact session store failure handling", () => {
+  it("treats a sessions directory that does not exist yet as empty", async () => {
+    const sessionsDir = join(await makeSessionsDir(), "not-created");
+
+    await expect(listCompactSessions({ sessionsDir })).resolves.toEqual([]);
+    await expect(pruneExpiredCompactSessions({ sessionsDir })).resolves.toBe(0);
+    await expect(clearCompactSessions({ sessionsDir })).resolves.toBe(0);
+  });
+
+  it("rejects when the sessions path is not a directory", async () => {
+    const sessionsDir = join(await makeSessionsDir(), "sessions-file");
+    await writeFile(sessionsDir, "not a directory", "utf8");
+
+    await expect(listCompactSessions({ sessionsDir })).rejects.toMatchObject({ code: "ENOTDIR" });
+    await expect(readFile(sessionsDir, "utf8")).resolves.toBe("not a directory");
+  });
+
+  it("surfaces a session file that is not valid JSON instead of deleting it", async () => {
+    const sessionsDir = await makeSessionsDir();
+    const sessionPath = join(sessionsDir, "abc123ef.json");
+    await writeFile(sessionPath, '{"version":1,', "utf8");
+
+    await expect(listCompactSessions({ sessionsDir })).rejects.toThrow(SyntaxError);
+    await expect(readFile(sessionPath, "utf8")).resolves.toBe('{"version":1,');
+  });
+
+  it("prunes session files whose JSON is not an object and ignores other files", async () => {
+    const sessionsDir = await makeSessionsDir();
+    await writeFile(join(sessionsDir, "abc123ef.json"), "[]\n", "utf8");
+    await writeFile(join(sessionsDir, "def456ab.json"), "null\n", "utf8");
+    await writeFile(join(sessionsDir, "notes.txt"), "kept", "utf8");
+
+    await expect(pruneExpiredCompactSessions({ sessionsDir })).resolves.toBe(2);
+    expect(await readdir(sessionsDir)).toEqual(["notes.txt"]);
+  });
+
+  it("rejects appending to a session that has expired", async () => {
+    const sessionsDir = await makeSessionsDir();
+    await createCompactSession({
+      sessionsDir,
+      sessionId: "abc123ef",
+      now: () => new Date(Date.now() - 2 * 60 * 60_000),
+      rows: [createRow(1, "old")],
+    });
+
+    await expect(
+      appendCompactSessionRows({ sessionsDir, sessionId: "abc123ef", rows: [createRow(2, "late")] }),
+    ).rejects.toThrow("Saved log row not found or expired.");
+    expect(await readdir(sessionsDir)).toEqual([]);
+  });
+
+  it("keeps a stored identifier while backfilling only the missing one", async () => {
+    const sessionsDir = await makeSessionsDir();
+    const { vcapRequestId, ...correlationOnly } = { ...createRow(1, "correlation only"), correlationId: "corr-legacy" };
+    const { correlationId, ...vcapOnly } = { ...createRow(2, "vcap only"), vcapRequestId: "vcap-legacy" };
+    await writeFile(
+      join(sessionsDir, "legacy02.json"),
+      JSON.stringify({
+        version: 1,
+        sessionId: "legacy02",
+        createdAt: "2026-04-12T02:00:00.000Z",
+        updatedAt: "2026-04-12T02:00:00.000Z",
+        expiresAt: new Date(Date.now() + 60 * 60_000).toISOString(),
+        ttlMinutes: 60,
+        rows: [correlationOnly, vcapOnly],
+      }),
+      "utf8",
+    );
+
+    const first = await readCompactSessionRef("legacy02:1", { sessionsDir });
+    const second = await readCompactSessionRef("legacy02:2", { sessionsDir });
+
+    expect(first.row).toMatchObject({ correlationId: "corr-legacy", vcapRequestId: "" });
+    expect(second.row).toMatchObject({ correlationId: "", vcapRequestId: "vcap-legacy" });
   });
 });

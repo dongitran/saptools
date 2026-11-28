@@ -78,4 +78,75 @@ describe("payload parsing", () => {
       }),
     );
   });
+
+  it.each([
+    ["null", null],
+    ["an array", [{ url: "/orders" }]],
+    ["a string", "events"],
+  ])("returns an empty drain result for %s", (_name, payload) => {
+    expect(parseDrainResult(payload, { appId: "orders-api", maxBodyBytes: 64 })).toEqual({
+      drainId: null,
+      events: [],
+      droppedCount: 0,
+      queueSize: 0,
+    });
+  });
+
+  it("falls back to normalizedUrl or path and drops events without any URL", () => {
+    const parsed = parseDrainResult(
+      {
+        drainId: "d7",
+        events: [
+          { normalizedUrl: "/orders?$top=1" },
+          { path: "/health" },
+          { method: "post", status: 204 },
+          "not-an-event",
+        ],
+        droppedCount: -1,
+        queueSize: "3",
+      },
+      { appId: "orders-api", maxBodyBytes: 64 },
+    );
+
+    expect(parsed.drainId).toBe("d7");
+    expect(parsed.droppedCount).toBe(0);
+    expect(parsed.queueSize).toBe(0);
+    expect(parsed.events).toEqual([
+      expect.objectContaining({
+        method: "GET",
+        url: "/orders?$top=1",
+        normalizedUrl: "/orders?$top=1",
+        status: null,
+      }),
+      expect.objectContaining({ method: "GET", url: "/health", normalizedUrl: "/health", path: "/health" }),
+    ]);
+  });
+
+  it("stringifies scalar and multi-value headers and drops unsupported header values", () => {
+    const parsed = parseDrainResult(
+      {
+        events: [
+          {
+            url: "/orders",
+            requestHeaders: {
+              "content-length": 42,
+              "x-retry": true,
+              accept: ["application/json", "text/plain"],
+              "x-object": { nested: "value" },
+              "x-null": null,
+            },
+            responseHeaders: "not-a-header-map",
+          },
+        ],
+      },
+      { appId: "orders-api", maxBodyBytes: 64 },
+    );
+
+    expect(parsed.events[0]?.requestHeaders).toEqual({
+      "content-length": "42",
+      "x-retry": "true",
+      accept: "application/json, text/plain",
+    });
+    expect(parsed.events[0]?.responseHeaders).toEqual({});
+  });
 });

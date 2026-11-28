@@ -21,6 +21,10 @@ describe("time window helpers", () => {
     expect(() => parseSinceDurationMs("1.5h")).toThrow("--since");
   });
 
+  it("rejects durations too large to represent as safe milliseconds", () => {
+    expect(() => parseSinceDurationMs("9999999999d")).toThrow("--since duration is too large.");
+  });
+
   it("filters rows by outer CF timestamp and renumbers kept rows", () => {
     const rows = parseRecentLogs(
       [

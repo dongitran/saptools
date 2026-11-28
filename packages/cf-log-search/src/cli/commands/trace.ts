@@ -1,7 +1,9 @@
 import type { OpenSearchClient } from "@saptools/core";
+import { OpenSearchRequestError } from "@saptools/core";
 import type { Command } from "commander";
 
 import { DEFAULT_INDEX_PATTERN, OTEL_SPANS_INDEX_PATTERN } from "../../config.js";
+import { errorMessage } from "../../errors.js";
 import { mapHitToLogRow } from "../../row-mapper.js";
 import type { LogRow } from "../../types.js";
 import { withOpenSearchClient } from "../client-bootstrap.js";
@@ -14,6 +16,8 @@ const TRACE_LOG_LIMIT = 50;
 const SPAN_LIMIT = 200;
 /** Router rows looked up when the row cap hid the one to join on; more than one only matters if the newest lacks a trace id. */
 const RTR_LOOKUP_LIMIT = 5;
+/** Spans were seen arriving minutes after their log rows live; past this, lag no longer explains a missing span. */
+const SPAN_LAG_WINDOW_MS = 15 * 60_000;
 
 function readString(source: Record<string, unknown>, key: string): string {
   const value = source[key];
@@ -61,15 +65,50 @@ async function fetchCorrelatedSpans(
   return { spans: response.hits.map((hit) => mapHitToSpanSummary(hit._source)), totalHits: response.totalHits };
 }
 
+function isPastSpanLag(timestamp: string): boolean {
+  const loggedAt = Date.parse(timestamp);
+  return Number.isFinite(loggedAt) && Date.now() - loggedAt > SPAN_LAG_WINDOW_MS;
+}
+
+function noSpanNotice(joinRow: LogRow): string {
+  if (isPastSpanLag(joinRow.timestamp)) {
+    return `no span found for trace id ${joinRow.traceId} — the request is older than spans take to arrive, so it was most likely not sampled/traced, or its spans are past the span index's retention.`;
+  }
+  return `no span found for trace id ${joinRow.traceId} yet — spans can lag log ingestion for a while (verified live); retry shortly, or this request may not have been sampled/traced.`;
+}
+
 /** Real traces can hold many times more spans than the cap; the first page of them alone must not read as the whole trace. */
-async function correlatedSpanRows(client: OpenSearchClient, traceId: string): Promise<readonly Record<string, unknown>[]> {
-  const { spans, totalHits } = await fetchCorrelatedSpans(client, traceId);
+async function correlatedSpanRows(client: OpenSearchClient, joinRow: LogRow): Promise<readonly Record<string, unknown>[]> {
+  const { spans, totalHits } = await fetchCorrelatedSpans(client, joinRow.traceId);
   if (spans.length === 0) {
-    printNotice(`no span found for trace id ${traceId} yet — spans can lag log ingestion for a while (verified live); retry shortly, or this request may not have been sampled/traced.`);
+    printNotice(noSpanNotice(joinRow));
   } else if (totalHits > spans.length) {
-    printNotice(`showing the first ${String(spans.length)} of ${String(totalHits)} spans of trace id ${traceId} (by start time) — use cf-otel to analyze the whole trace.`);
+    printNotice(`showing the first ${String(spans.length)} of ${String(totalHits)} spans of trace id ${joinRow.traceId} (by start time) — use cf-otel to analyze the whole trace.`);
   }
   return spans.map(spanToOutputRow);
+}
+
+/**
+ * The log rows are already in hand when the span query runs, so a failure there (a timeout, a
+ * span index this credential may not read) reports itself and exits 1 instead of discarding them.
+ * Only a 401 is rethrown, for the client bootstrap to refresh the credential and retry: the same
+ * credential has just read the log index, so a 403 is about the span index, not a stale credential.
+ */
+function isStaleCredential(error: unknown): boolean {
+  return error instanceof OpenSearchRequestError && error.status === 401;
+}
+
+async function spanRowsOrNotice(client: OpenSearchClient, joinRow: LogRow): Promise<readonly Record<string, unknown>[]> {
+  try {
+    return await correlatedSpanRows(client, joinRow);
+  } catch (error) {
+    if (isStaleCredential(error)) {
+      throw error;
+    }
+    printNotice(`could not fetch the spans for trace id ${joinRow.traceId} (${errorMessage(error)}); showing the log rows only.`);
+    process.exitCode = 1;
+    return [];
+  }
 }
 
 function logRowToOutputRow(row: LogRow): Record<string, unknown> {
@@ -103,15 +142,15 @@ function spanToOutputRow(span: SpanSummary): Record<string, unknown> {
 }
 
 /**
- * The trace id to join spans on: an RTR row's among the rows shown or, when
- * the oldest-first row cap cut some rows off, one looked up directly — the
- * router logs a request when it ends, so its row is usually the newest
+ * The row whose trace id spans are joined on: an RTR row among the rows shown
+ * or, when the oldest-first row cap cut some rows off, one looked up directly —
+ * the router logs a request when it ends, so its row is usually the newest
  * sharing the id and the first to fall past the cap.
  */
-async function findJoinTraceId(client: OpenSearchClient, vcapRequestId: string, logRows: readonly LogRow[], totalHits: number): Promise<string | undefined> {
+async function findJoinRow(client: OpenSearchClient, vcapRequestId: string, logRows: readonly LogRow[], totalHits: number): Promise<LogRow | undefined> {
   const shown = logRows.find((row) => row.traceId.length > 0);
   if (shown !== undefined || totalHits <= logRows.length) {
-    return shown?.traceId;
+    return shown;
   }
   const response = await client.search(DEFAULT_INDEX_PATTERN, {
     size: RTR_LOOKUP_LIMIT,
@@ -122,8 +161,7 @@ async function findJoinTraceId(client: OpenSearchClient, vcapRequestId: string, 
     },
     sort: [{ "@timestamp": "desc" }],
   });
-  const joinable = response.hits.map((hit) => mapHitToLogRow({ id: hit._id, source: hit._source })).find((row) => row.traceId.length > 0);
-  return joinable?.traceId;
+  return response.hits.map((hit) => mapHitToLogRow({ id: hit._id, source: hit._source })).find((row) => row.traceId.length > 0);
 }
 
 async function runTrace(vcapRequestId: string, opts: TraceOpts): Promise<void> {
@@ -146,13 +184,13 @@ async function runTrace(vcapRequestId: string, opts: TraceOpts): Promise<void> {
     const outputRows: Record<string, unknown>[] = logRows.map(logRowToOutputRow);
 
     if (opts.withSpan) {
-      const traceId = await findJoinTraceId(client, vcapRequestId, logRows, logResponse.totalHits);
-      if (traceId === undefined) {
+      const joinRow = await findJoinRow(client, vcapRequestId, logRows, logResponse.totalHits);
+      if (joinRow === undefined) {
         if (logRows.length > 0) {
           printNotice("no RTR row with a real trace id was found for this request id — --with-span has nothing to join on (only RTR rows carry a usable trace id; see the SKILL.md's trace_id note).");
         }
       } else {
-        outputRows.push(...(await correlatedSpanRows(client, traceId)));
+        outputRows.push(...(await spanRowsOrNotice(client, joinRow)));
       }
     }
 

@@ -45,3 +45,58 @@ describe("formatResult", () => {
     expect(formatResult([], "table")).toBe("(no rows)");
   });
 });
+
+// Log text is written by applications, not by this CLI: it can carry line breaks, colour codes and
+// other terminal control sequences, and messages can be kilobytes long.
+describe("control characters and long cells", () => {
+  const ESC = String.fromCharCode(0x1b);
+  const BEL = String.fromCharCode(0x07);
+  const CSI8 = String.fromCharCode(0x9b);
+
+  it("keeps a table row on one line and shows its control characters as escapes", () => {
+    const output = formatTable([{ MESSAGE: `first\nsecond\r\tthird ${ESC}[31mred${BEL}` }]);
+    expect(output.split("\n")).toHaveLength(3);
+    expect(output).toContain("first\\nsecond\\r\\tthird \\u001b[31mred\\u0007");
+    expect(output).not.toContain(ESC);
+  });
+
+  it("shortens a very long table cell and marks the cut", () => {
+    const output = formatTable([{ MESSAGE: "x".repeat(5_000) }]);
+    const cell = output.split("\n")[2] ?? "";
+    expect(cell.trimEnd()).toHaveLength(200);
+    expect(cell.trimEnd().endsWith("…")).toBe(true);
+  });
+
+  it("never cuts a table cell inside a surrogate pair", () => {
+    const output = formatTable([{ MESSAGE: `${"x".repeat(198)}😀😀😀` }]);
+    expect(output.split("\n")[2]).toBe(`${"x".repeat(198)}😀…`);
+  });
+
+  it("escapes control characters in CSV but keeps a quoted line break", () => {
+    expect(formatCsv([{ A: `a${ESC}[0mb\nc` }])).toBe('A\r\n"a\\u001b[0mb\nc"');
+  });
+
+  it("shows a bare carriage return in CSV as an escape, since it would overwrite the line on a terminal", () => {
+    expect(formatCsv([{ A: "fake\rreal" }])).toBe("A\r\nfake\\rreal");
+    expect(formatCsv([{ A: "first\r\nsecond" }])).toBe('A\r\n"first\r\nsecond"');
+  });
+
+  it("never cuts a table cell inside an escape", () => {
+    const output = formatTable([{ MESSAGE: `${"x".repeat(197)}${ESC}[0m` }]);
+    expect(output.split("\n")[2]).toBe(`${"x".repeat(197)}…`);
+  });
+
+  it("escapes C1 control characters, which JSON.stringify leaves raw", () => {
+    const output = formatJson([{ A: `x${CSI8}2Jy` }]);
+    expect(output).not.toContain(CSI8);
+    expect(JSON.parse(output)).toEqual([{ A: `x${CSI8}2Jy` }]);
+  });
+
+  it("writes a missing value as null in JSON, so every row has the same keys", () => {
+    expect(JSON.parse(formatJson([{ A: undefined, B: 1 }]))).toEqual([{ A: null, B: 1 }]);
+  });
+
+  it("escapes C1 control characters in compact JSON too", () => {
+    expect(formatJsonCompact([{ A: `x${CSI8}y` }])).not.toContain(CSI8);
+  });
+});

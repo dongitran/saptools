@@ -1,11 +1,12 @@
-import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import {
   appendJiraWorklogHistory,
+  dayKeyForStarted,
   escapeMarkdownCell,
   formatHistoryRow,
   monthKeyForStarted,
@@ -159,5 +160,97 @@ describe("Jira worklog history", () => {
         { saptoolsRoot: blockedRoot },
       ),
     ).rejects.toThrow();
+  });
+});
+
+describe("Jira worklog history edge cases", () => {
+  const tableHeader = [
+    "| Logged At | Started | Issue | Minutes | Hours | Comment |",
+    "| --- | --- | --- | ---: | ---: | --- |",
+  ];
+
+  it("defaults the history folder to ~/.saptools/jira/worklog-history", () => {
+    expect(worklogHistoryDirectory()).toBe(join(homedir(), ".saptools", "jira", "worklog-history"));
+  });
+
+  it("returns an empty summary before any history folder exists", async () => {
+    await expect(summarizeJiraWorklogHistory({}, "issue", { homeDir: rootDir })).resolves.toEqual({
+      entries: [],
+      groupBy: "issue",
+      groups: [],
+      hours: "0.00",
+      minutes: 0,
+    });
+  });
+
+  it("derives month and day keys from parseable non-ISO start times and rejects unparseable days", () => {
+    expect(monthKeyForStarted("Sun, 03 May 2026 10:00:00 GMT")).toBe("202605");
+    expect(dayKeyForStarted("Sun, 03 May 2026 10:00:00 GMT")).toBe("2026-05-03");
+    expect(dayKeyForStarted("not-a-date")).toBeNull();
+  });
+
+  it("filters by issue key and groups unparseable start times under unknown", async () => {
+    const path = worklogHistoryFilePath("202607", { homeDir: rootDir });
+    await mkdir(dirname(path), { recursive: true });
+    await writeFile(path, [
+      "# Jira Worklog History 202607",
+      "",
+      ...tableHeader,
+      "| 2026-07-02T08:00:00.000Z | 2026-07-02T07:00:00.000+0000 | OPS-1 | 30 | 0.50 | |",
+      "| 2026-07-02T09:00:00.000Z | not-a-date | OPS-1 | 15 | 0.25 | |",
+      "| 2026-07-03T08:00:00.000Z | 2026-07-03T07:00:00.000+0000 | OPS-2 | 60 | 1.00 | |",
+      "",
+    ].join("\n"), "utf8");
+
+    await expect(summarizeJiraWorklogHistory({ issueKey: "OPS-1", month: "202607" }, "day", { homeDir: rootDir }))
+      .resolves.toMatchObject({
+        groups: [
+          { hours: "0.50", key: "2026-07-02", minutes: 30 },
+          { hours: "0.25", key: "unknown", minutes: 15 },
+        ],
+        hours: "0.75",
+        minutes: 45,
+      });
+  });
+
+  it("writes the title and table header into an existing empty month file before the first row", async () => {
+    const path = worklogHistoryFilePath("202607", { homeDir: rootDir });
+    await mkdir(dirname(path), { recursive: true });
+    await writeFile(path, "", "utf8");
+
+    await appendJiraWorklogHistory(
+      { issueKey: "OPS-1", minutes: 30, started: "2026-07-02T07:00:00.000+0000" },
+      { homeDir: rootDir, now: new Date("2026-07-02T08:00:00.000Z") },
+    );
+
+    await expect(readFile(path, "utf8")).resolves.toBe([
+      "# Jira Worklog History 202607",
+      "",
+      ...tableHeader,
+      "| 2026-07-02T08:00:00.000Z | 2026-07-02T07:00:00.000+0000 | OPS-1 | 30 | 0.50 |  |",
+      "",
+    ].join("\n"));
+  });
+
+  it("surfaces filesystem errors other than a missing history file instead of reporting zero totals", async () => {
+    const fileAsFolderRoot = join(rootDir, "file-as-folder");
+    await mkdir(join(fileAsFolderRoot, "jira"), { recursive: true });
+    await writeFile(join(fileAsFolderRoot, "jira", "worklog-history"), "not a folder", "utf8");
+    await expect(summarizeJiraWorklogHistory({}, "issue", { saptoolsRoot: fileAsFolderRoot }))
+      .rejects.toMatchObject({ code: "ENOTDIR" });
+
+    const folderAsFileHome = join(rootDir, "folder-as-file");
+    await mkdir(worklogHistoryFilePath("202607", { homeDir: folderAsFileHome }), { recursive: true });
+    await expect(summarizeJiraWorklogHistory({ month: "202607" }, "issue", { homeDir: folderAsFileHome }))
+      .rejects.toMatchObject({ code: "EISDIR" });
+
+    const loopHome = join(rootDir, "symlink-loop");
+    const loopPath = worklogHistoryFilePath("202607", { homeDir: loopHome });
+    await mkdir(dirname(loopPath), { recursive: true });
+    await symlink(loopPath, loopPath);
+    await expect(appendJiraWorklogHistory(
+      { issueKey: "OPS-1", minutes: 30, started: "2026-07-02T07:00:00.000+0000" },
+      { homeDir: loopHome },
+    )).rejects.toMatchObject({ code: "ELOOP" });
   });
 });

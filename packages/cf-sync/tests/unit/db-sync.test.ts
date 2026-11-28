@@ -1,9 +1,11 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import type * as NodeOs from "node:os";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import type { DbSyncTarget, RuntimeDbSyncState } from "../../src/types.js";
 
 let tempHome: string;
 
@@ -17,10 +19,51 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  vi.restoreAllMocks();
   vi.doUnmock("../../src/cf/index.js");
   vi.doUnmock("node:os");
   await rm(tempHome, { recursive: true, force: true });
 });
+
+const ORDERS_TARGET: DbSyncTarget = {
+  selector: "ap10/org-alpha/dev/orders-srv",
+  regionKey: "ap10",
+  apiEndpoint: "https://api.cf.ap10.hana.ondemand.com",
+  orgName: "org-alpha",
+  spaceName: "dev",
+  appName: "orders-srv",
+};
+
+function settledDbRuntimeState(overrides: Partial<RuntimeDbSyncState>): RuntimeDbSyncState {
+  return {
+    syncId: "external-db-sync",
+    status: "completed",
+    startedAt: "2026-04-24T00:00:00.000Z",
+    updatedAt: "2026-04-24T00:00:02.000Z",
+    finishedAt: "2026-04-24T00:00:02.000Z",
+    requestedTargets: [ORDERS_TARGET.selector],
+    completedTargets: [ORDERS_TARGET.selector],
+    snapshot: { version: 1, syncedAt: "2026-04-24T00:00:02.000Z", entries: [] },
+    ...overrides,
+  };
+}
+
+async function holdDbSyncLock(runtimeState: RuntimeDbSyncState): Promise<void> {
+  const { cfDbRuntimeStatePath, cfDbSyncLockPath } = await import("../../src/paths.js");
+  await mkdir(dirname(cfDbRuntimeStatePath()), { recursive: true });
+  await writeFile(cfDbRuntimeStatePath(), `${JSON.stringify(runtimeState, null, 2)}\n`, "utf8");
+  await writeFile(cfDbSyncLockPath(), "locked\n", "utf8");
+}
+
+function mockUnusedCfCli(): void {
+  vi.doMock("../../src/cf/index.js", () => ({
+    cfApi: vi.fn(),
+    cfAuth: vi.fn(),
+    cfTargetOrg: vi.fn(),
+    cfTargetSpace: vi.fn(),
+    cfEnv: vi.fn(),
+  }));
+}
 
 const HANA_ENV_OUTPUT = [
   "Getting env variables for app orders-srv in org org-alpha / space dev as user@example.com...",
@@ -313,6 +356,69 @@ describe("runDbSync", () => {
       }),
     ).rejects.toThrow(/No DB sync targets/);
   });
+
+  it("logs that it waits for another DB sync in verbose mode", async () => {
+    const stdout = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+    mockUnusedCfCli();
+    await holdDbSyncLock(settledDbRuntimeState({}));
+
+    const { runDbSync } = await import("../../src/db-sync.js");
+    await expect(
+      runDbSync({
+        email: "user@example.com",
+        password: "secret-password",
+        targets: [ORDERS_TARGET],
+        verbose: true,
+      }),
+    ).resolves.toMatchObject({ requestedTargets: [ORDERS_TARGET.selector] });
+
+    expect(stdout.mock.calls.map(([chunk]) => String(chunk))).toContain(
+      "[cf-sync/db] Another DB sync is already running, waiting for it to finish...\n",
+    );
+  });
+
+  it("fails with the recorded reason when the DB sync it waited for failed", async () => {
+    mockUnusedCfCli();
+    await holdDbSyncLock(settledDbRuntimeState({ status: "failed", error: "cf env crashed", completedTargets: [] }));
+
+    const { runDbSync } = await import("../../src/db-sync.js");
+    await expect(
+      runDbSync({ email: "user@example.com", password: "secret-password", targets: [ORDERS_TARGET] }),
+    ).rejects.toThrow("The active DB sync failed: cf env crashed");
+  });
+
+  it("fails without a reason when the DB sync it waited for recorded no error", async () => {
+    mockUnusedCfCli();
+    await holdDbSyncLock(settledDbRuntimeState({ status: "failed", completedTargets: [] }));
+
+    const { runDbSync } = await import("../../src/db-sync.js");
+    await expect(
+      runDbSync({ email: "user@example.com", password: "secret-password", targets: [ORDERS_TARGET] }),
+    ).rejects.toThrow(/^The active DB sync failed$/);
+  });
+
+  it("shares one in-flight DB sync between concurrent callers", async () => {
+    const cfApi = vi.fn().mockResolvedValue(void 0);
+    const cfEnv = vi.fn(async (): Promise<string> => HANA_ENV_OUTPUT);
+    vi.doMock("../../src/cf/index.js", () => ({
+      cfApi,
+      cfAuth: vi.fn().mockResolvedValue(void 0),
+      cfTargetOrg: vi.fn().mockResolvedValue(void 0),
+      cfTargetSpace: vi.fn().mockResolvedValue(void 0),
+      cfEnv,
+    }));
+
+    const { runDbSync } = await import("../../src/db-sync.js");
+    const options = { email: "user@example.com", password: "secret-password", targets: [ORDERS_TARGET] };
+    const [firstResult, secondResult] = await Promise.all([runDbSync(options), runDbSync(options)]);
+
+    expect(secondResult).toBe(firstResult);
+    expect(firstResult.snapshot.entries).toEqual([
+      expect.objectContaining({ selector: ORDERS_TARGET.selector, bindings: [expect.objectContaining({ kind: "hana" })] }),
+    ]);
+    expect(cfApi).toHaveBeenCalledTimes(1);
+    expect(cfEnv).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("resolveDbSyncTargetsFromCurrentTopology", () => {
@@ -470,5 +576,45 @@ describe("resolveDbSyncTargetsFromCurrentTopology", () => {
 
     const { resolveDbSyncTargetsFromCurrentTopology } = await import("../../src/db-sync.js");
     await expect(resolveDbSyncTargetsFromCurrentTopology()).rejects.toThrow(/No apps were found/);
+  });
+
+  it("does not resolve DB targets from the structure of a failed topology sync", async () => {
+    const { cfRuntimeStatePath } = await import("../../src/paths.js");
+    await mkdir(dirname(cfRuntimeStatePath()), { recursive: true });
+    await writeFile(
+      cfRuntimeStatePath(),
+      `${JSON.stringify(
+        {
+          syncId: "topology-failed",
+          status: "failed",
+          startedAt: "2026-04-24T00:00:00.000Z",
+          updatedAt: "2026-04-24T00:00:02.000Z",
+          finishedAt: "2026-04-24T00:00:02.000Z",
+          error: "region walk crashed",
+          requestedRegionKeys: ["ap10"],
+          completedRegionKeys: ["ap10"],
+          structure: {
+            syncedAt: "2026-04-24T00:00:02.000Z",
+            regions: [
+              {
+                key: "ap10",
+                label: "ap10",
+                apiEndpoint: "https://api.cf.ap10.hana.ondemand.com",
+                accessible: true,
+                orgs: [{ name: "org-alpha", spaces: [{ name: "dev", apps: [{ name: "orders-srv" }] }] }],
+              },
+            ],
+          },
+        },
+        null,
+        2,
+      )}\n`,
+      "utf8",
+    );
+
+    const { resolveDbSyncTargetsFromCurrentTopology } = await import("../../src/db-sync.js");
+    await expect(resolveDbSyncTargetsFromCurrentTopology()).rejects.toThrow(
+      "Run `cf-sync sync` first to build a topology snapshot before syncing DB bindings.",
+    );
   });
 });

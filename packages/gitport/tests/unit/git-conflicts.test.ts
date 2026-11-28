@@ -1,3 +1,4 @@
+// cspell:words openpgp
 import { execFile } from "node:child_process";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -12,9 +13,10 @@ import {
   isEmptyCherryPickMessage,
   listUnmergedFiles,
 } from "../../src/git-conflicts.js";
-import { runGit } from "../../src/git.js";
+import { GitCommandError, runGit } from "../../src/git.js";
 
 const execFileAsync = promisify(execFile);
+const EXCERPT_MAX_CHARS = 4000;
 
 async function git(cwd: string, args: readonly string[]): Promise<void> {
   await execFileAsync("git", [...args], { cwd });
@@ -39,6 +41,38 @@ async function initCleanRepo(rootPrefix: string): Promise<{ readonly root: strin
 function numberedLines(prefix: string, count: number): string {
   return `${Array.from({ length: count }, (_entry, index) => `${prefix}-${index.toString().padStart(3, "0")}`).join("\n")}\n`;
 }
+
+function wideLines(prefix: string, count: number, width: number): string {
+  return `${Array.from({ length: count }, (_entry, index) => `${prefix}-${index.toString()}-`.padEnd(width, "x")).join("\n")}\n`;
+}
+
+async function createIncomingConflict(
+  repo: string,
+  incoming: string,
+  destination: string,
+): Promise<string> {
+  await git(repo, ["checkout", "-b", "source"]);
+  await writeFile(join(repo, "app.txt"), incoming, "utf8");
+  await git(repo, ["commit", "-am", "incoming"]);
+  const incomingSha = (await execFileAsync("git", ["rev-parse", "HEAD"], { cwd: repo })).stdout.trim();
+  await git(repo, ["checkout", "main"]);
+  await writeFile(join(repo, "app.txt"), destination, "utf8");
+  await git(repo, ["commit", "-am", "destination"]);
+  await expect(runGit(["cherry-pick", incomingSha], { cwd: repo })).rejects.toThrow();
+  return incomingSha;
+}
+
+// Force a signing failure through command-scoped config: it overrides any global gpg.format (for example ssh)
+// and writes nothing to a repository config, even when GIT_DIR is exported by a surrounding hook.
+const FAILING_SIGNATURE_ENV: NodeJS.ProcessEnv = {
+  GIT_CONFIG_COUNT: "3",
+  GIT_CONFIG_KEY_0: "commit.gpgSign",
+  GIT_CONFIG_VALUE_0: "true",
+  GIT_CONFIG_KEY_1: "gpg.format",
+  GIT_CONFIG_VALUE_1: "openpgp",
+  GIT_CONFIG_KEY_2: "gpg.program",
+  GIT_CONFIG_VALUE_2: "false",
+};
 
 describe("Git conflict helpers", () => {
   it("classifies only empty cherry-pick messages as skippable", () => {
@@ -135,6 +169,54 @@ describe("Git conflict helpers", () => {
       expect(conflict.files[0]?.oursExcerpt).toContain("destination-079");
       expect(conflict.files[0]?.oursExcerpt).not.toContain("destination-080");
       expect(conflict.files[0]?.oursExcerpt).toContain("... [truncated]");
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("cuts conflict excerpts at the character budget when a few lines are very wide", async () => {
+    const { root, repo } = await initCleanRepo("gitport-conflict-wide-");
+    try {
+      const destination = wideLines("destination", 10, 600);
+      const incoming = wideLines("incoming", 10, 600);
+      const incomingSha = await createIncomingConflict(repo, incoming, destination);
+
+      const conflict = await captureConflict(repo, { commitSha: incomingSha, commitTitle: "wide incoming" });
+
+      expect(conflict.files).toHaveLength(1);
+      expect(conflict.files[0]?.oursExcerpt).toBe(
+        `${destination.slice(0, EXCERPT_MAX_CHARS)}\n... [truncated]`,
+      );
+      expect(conflict.files[0]?.theirsExcerpt).toBe(
+        `${incoming.slice(0, EXCERPT_MAX_CHARS)}\n... [truncated]`,
+      );
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("propagates a failed cherry-pick --continue instead of skipping the commit", async () => {
+    const { root, repo } = await initCleanRepo("gitport-conflict-continue-");
+    try {
+      const incomingSha = await createIncomingConflict(repo, "value=incoming\n", "value=old-destination\n");
+      const headBefore = (await execFileAsync("git", ["rev-parse", "HEAD"], { cwd: repo })).stdout.trim();
+
+      const resolution = autoResolveIncomingConflict(repo, {
+        commitSha: incomingSha,
+        commitTitle: "incoming",
+        env: FAILING_SIGNATURE_ENV,
+        secrets: [],
+      });
+
+      await expect(resolution).rejects.toBeInstanceOf(GitCommandError);
+      await expect(resolution).rejects.toThrow(
+        /git cherry-pick --continue failed: .*gpg failed to sign the data/s,
+      );
+      const headAfter = (await execFileAsync("git", ["rev-parse", "HEAD"], { cwd: repo })).stdout.trim();
+      expect(headAfter).toBe(headBefore);
+      const pickInProgress = await execFileAsync("git", ["rev-parse", "--verify", "CHERRY_PICK_HEAD"], { cwd: repo });
+      expect(pickInProgress.stdout.trim()).toBe(incomingSha);
+      await expect(readFile(join(repo, "app.txt"), "utf8")).resolves.toBe("value=incoming\n");
     } finally {
       await rm(root, { recursive: true, force: true });
     }

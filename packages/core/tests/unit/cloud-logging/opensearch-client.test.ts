@@ -345,21 +345,48 @@ describe("error handling edge cases", () => {
     }
   });
 
-  it("handles count response with missing count field", async () => {
+  // A body that is not an OpenSearch answer used to read as "0 matches" at exit 0 — a wrong answer
+  // to "did this happen?", not an empty one.
+  it("refuses a count response without a count field instead of reading it as zero", async () => {
     const fetchImpl = vi.fn(async () => new Response(JSON.stringify({ other: "field" }), { status: 200 }));
     const client = createOpenSearchClient({ dashboardsEndpoint: "https://dash.example.com", username: "u", password: "p", fetchImpl });
 
-    const result = await client.count("idx", {});
-    expect(result).toBe(0);
+    await expect(client.count("idx", {})).rejects.toThrow(/unexpected response for idx\/_count/);
   });
 
-  it("handles empty response body", async () => {
+  it("refuses a search response without a hits block instead of reading it as no matches", async () => {
+    const fetchImpl = vi.fn(async () => new Response(JSON.stringify({ statusCode: 200, message: "ok" }), { status: 200 }));
+    const client = createOpenSearchClient({ dashboardsEndpoint: "https://dash.example.com", username: "u", password: "p", fetchImpl });
+
+    await expect(client.search("idx", {})).rejects.toThrow(/unexpected response for idx\/_search/);
+  });
+
+  it("refuses an empty search or count body", async () => {
     const fetchImpl = vi.fn(async () => new Response("", { status: 200 }));
     const client = createOpenSearchClient({ dashboardsEndpoint: "https://dash.example.com", username: "u", password: "p", fetchImpl });
 
-    const result = await client.search("idx", {});
-    expect(result.totalHits).toBe(0);
-    expect(result.hits.length).toBe(0);
+    await expect(client.search("idx", {})).rejects.toThrow(/empty response for idx\/_search/);
+    await expect(client.count("idx", {})).rejects.toThrow(/empty response for idx\/_count/);
+  });
+
+  it("reports how many shards answered, so a pattern matching no index can be told apart", async () => {
+    // A pattern that matches no index is answered from zero shards, without an aggregations block.
+    const fetchImpl = vi.fn(
+      async () => new Response(JSON.stringify({ _shards: { total: 0, successful: 0, skipped: 0, failed: 0 }, hits: { total: { value: 0 }, hits: [] } }), { status: 200 }),
+    );
+    const client = createOpenSearchClient({ dashboardsEndpoint: "https://dash.example.com", username: "u", password: "p", fetchImpl });
+
+    const result = await client.search("logs-none-*", { size: 0, aggs: { by_app: { terms: { field: "app_name.keyword" } } } });
+
+    expect(result.totalShards).toBe(0);
+    expect(result.aggregations).toBeUndefined();
+  });
+
+  it("still returns an empty body from raw(), whose callers parse it themselves", async () => {
+    const fetchImpl = vi.fn(async () => new Response("", { status: 200 }));
+    const client = createOpenSearchClient({ dashboardsEndpoint: "https://dash.example.com", username: "u", password: "p", fetchImpl });
+
+    await expect(client.raw("_search/point_in_time", "DELETE", { pit_id: ["x"] })).resolves.toBeUndefined();
   });
 
   it("handles invalid hit without _id", async () => {
@@ -393,5 +420,85 @@ describe("error handling edge cases", () => {
 
     const result = await client.search("idx", {});
     expect(result.aggregations).toEqual({ my_agg: { buckets: [] } });
+  });
+});
+
+describe("failure messages", () => {
+  it("names the network cause that fetch hides behind 'fetch failed'", async () => {
+    const fetchImpl = vi.fn(async () => {
+      const cause = Object.assign(new Error("getaddrinfo ENOTFOUND dash.example.com"), { code: "ENOTFOUND" });
+      throw new TypeError("fetch failed", { cause });
+    });
+    const client = createOpenSearchClient({ dashboardsEndpoint: "https://dash.example.com", username: "u", password: "p", fetchImpl });
+
+    const error: unknown = await client.search("idx", {}).catch((caught: unknown) => caught);
+
+    expect(error).toBeInstanceOf(OpenSearchRequestError);
+    expect((error as Error).message).toMatch(/failed: fetch failed \(getaddrinfo ENOTFOUND dash\.example\.com\)/);
+    expect((error as Error).cause).toBeInstanceOf(TypeError);
+  });
+
+  it("puts an HTML error page on one line, as its title", async () => {
+    const page = "<html>\n<head><title>502 Bad Gateway</title></head>\n<body>\n<center><h1>502 Bad Gateway</h1></center>\n</body>\n</html>\n";
+    const fetchImpl = vi.fn(async () => new Response(page, { status: 502, headers: { "content-type": "text/html" } }));
+    const client = createOpenSearchClient({ dashboardsEndpoint: "https://dash.example.com", username: "u", password: "p", fetchImpl });
+
+    const error: unknown = await client.search("idx", {}).catch((caught: unknown) => caught);
+
+    expect((error as Error).message).toBe("OpenSearch request to idx/_search failed: HTTP 502 502 Bad Gateway");
+    expect((error as OpenSearchRequestError).status).toBe(502);
+  });
+
+  it("collapses a multi-line JSON error body onto one line", async () => {
+    const body = JSON.stringify({ error: { type: "search_phase_execution_exception", reason: "all shards failed" }, status: 400 }, null, 2);
+    const fetchImpl = vi.fn(async () => new Response(body, { status: 400, headers: { "content-type": "application/json" } }));
+    const client = createOpenSearchClient({ dashboardsEndpoint: "https://dash.example.com", username: "u", password: "p", fetchImpl });
+
+    const error: unknown = await client.search("idx", {}).catch((caught: unknown) => caught);
+
+    expect((error as Error).message).not.toContain("\n");
+    expect((error as Error).message).toContain('"reason": "all shards failed"');
+  });
+
+  it.each([
+    ['Authorization: Basic dXNlcjpwYXNz', "dXNlcjpwYXNz"],
+    ['{"Authorization":"Bearer eyJhbGciOi.payload.sig"}', "eyJhbGciOi.payload.sig"],
+    ['{"password":"s3cret-value","user":"x"}', "s3cret-value"],
+    ["https://user:hunter2@dash.example.com/app", "hunter2"],
+  ])("never echoes a credential found in an error body (%s)", async (body, secret) => {
+    const fetchImpl = vi.fn(async () => new Response(body, { status: 500 }));
+    const client = createOpenSearchClient({ dashboardsEndpoint: "https://dash.example.com", username: "u", password: "p", fetchImpl });
+
+    const error: unknown = await client.search("idx", {}).catch((caught: unknown) => caught);
+
+    expect((error as Error).message).toMatch(/HTTP 500/);
+    expect((error as Error).message).not.toContain(secret);
+    expect((error as Error).message).toContain("[redacted]");
+  });
+
+  it("says what came back when a 200 body is not JSON, such as a sign-in page", async () => {
+    const fetchImpl = vi.fn(async () => new Response("<html><title>Sign in</title></html>", { status: 200, headers: { "content-type": "text/html; charset=utf-8" } }));
+    const client = createOpenSearchClient({ dashboardsEndpoint: "https://dash.example.com", username: "u", password: "p", fetchImpl });
+
+    await expect(client.search("idx", {})).rejects.toThrow(/not valid JSON \(HTTP 200, text\/html; charset=utf-8\)/);
+  });
+
+  it.each(["0", "false", "off", ""])("keeps refusing partial-shard answers when CLOUD_LOGGING_ALLOW_PARTIAL_SHARDS is %j", async (value) => {
+    const originalEnv = process.env["CLOUD_LOGGING_ALLOW_PARTIAL_SHARDS"];
+    process.env["CLOUD_LOGGING_ALLOW_PARTIAL_SHARDS"] = value;
+    try {
+      const fetchImpl = vi.fn(
+        async () => new Response(JSON.stringify({ _shards: { total: 4, successful: 3, failed: 1 }, hits: { total: { value: 3 }, hits: [] } }), { status: 200 }),
+      );
+      const client = createOpenSearchClient({ dashboardsEndpoint: "https://dash.example.com", username: "u", password: "p", fetchImpl });
+
+      await expect(client.search("idx", {})).rejects.toThrow(/only some shards/);
+    } finally {
+      if (originalEnv === undefined) {
+        Reflect.deleteProperty(process.env, "CLOUD_LOGGING_ALLOW_PARTIAL_SHARDS");
+      } else {
+        process.env["CLOUD_LOGGING_ALLOW_PARTIAL_SHARDS"] = originalEnv;
+      }
+    }
   });
 });

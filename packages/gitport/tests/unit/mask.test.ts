@@ -52,6 +52,20 @@ describe("maskGitRemotes", () => {
     );
   });
 
+  it("redacts a password that itself looks like a URL exactly once", () => {
+    expect(maskGitRemotes("fatal: https://user:https://nested@example.test/repo.git")).toBe(
+      "fatal: https://user:[REDACTED]@example.test/repo.git",
+    );
+  });
+
+  it("keeps @ signs that belong to the username outside the redacted password", () => {
+    const remote = "https://dev@corp.example:secret@gitlab.example.com/repo.git";
+    const masked = "https://dev@corp.example:[REDACTED]@gitlab.example.com/repo.git";
+
+    expect(maskGitRemotes(remote)).toBe(masked);
+    expect(maskTokenInUrl(remote)).toBe(masked);
+  });
+
   it("handles malformed remote-like text within a bounded time", () => {
     const input = "http://!:!".repeat(10_000);
     const startedAt = performance.now();

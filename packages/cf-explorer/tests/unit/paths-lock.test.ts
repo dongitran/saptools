@@ -1,8 +1,8 @@
-import { mkdir, rm } from "node:fs/promises";
+import { mkdir, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { withFileLock } from "../../src/session/lock.js";
 import {
@@ -55,5 +55,36 @@ describe("paths and file locks", () => {
       await expect(withFileLock(lockPath, async () => "never", { timeoutMs: 5, pollMs: 1 }))
         .rejects.toThrow(/Timed out/);
     });
+  });
+
+  it.skipIf(process.platform === "win32")(
+    "moves socket paths that would exceed the Unix socket limit into a short per-user directory",
+    () => {
+      const deepHome = join(dir, "nested".repeat(20));
+      const socketPath = sessionSocketPath("session-a", deepHome);
+
+      expect(join(socketsDir(deepHome), "session-a.sock").length).toBeGreaterThanOrEqual(100);
+      expect(socketPath).toMatch(/^\/tmp\/saptools-cf-explorer(?:-\d+)?\/session-a\.sock$/);
+      expect(socketPath.length).toBeLessThan(100);
+    },
+  );
+
+  it("surfaces lock errors other than contention without running the work", async () => {
+    const work = vi.fn(async () => "never");
+
+    await expect(withFileLock(join(dir, `${"x".repeat(300)}.lock`), work))
+      .rejects.toMatchObject({ code: "ENAMETOOLONG" });
+    expect(work).not.toHaveBeenCalled();
+  });
+
+  it("releases cleanly when the lock file was already removed during the work", async () => {
+    const lockPath = join(dir, "removed.lock");
+
+    await expect(withFileLock(lockPath, async () => {
+      await rm(lockPath);
+      return "done";
+    })).resolves.toBe("done");
+    await expect(stat(lockPath)).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(withFileLock(lockPath, async () => "again", { timeoutMs: 5, pollMs: 1 })).resolves.toBe("again");
   });
 });

@@ -1,17 +1,24 @@
 import type { Command } from "commander";
 
+import type { AggregationAnswer } from "../../aggregations.js";
+import { requireAggregation } from "../../aggregations.js";
 import { DEFAULT_INDEX_PATTERN } from "../../config.js";
 import { CfLogSearchError } from "../../errors.js";
 import { buildRtrFilterClauses, routeTermsSource } from "../../rtr-analytics.js";
 import { withOpenSearchClient } from "../client-bootstrap.js";
 import type { LatencyOpts } from "../commandTypes.js";
-import { emitRows, parseFormat, parseNonNegativeIntOption } from "../output.js";
+import { asGiven, emitRows, MAX_BUCKETS, once, parseBucketLimitOption, parseFormat } from "../output.js";
 import { withRouteScriptHint } from "../route-script-hint.js";
 import { withCredentialOptions, withFormatOption, withSaveOption, withTargetOptions, withTimeRangeOptions } from "../shared-options.js";
 
-const ALL_BUCKETS_TERMS_SIZE = 10_000;
 const DEFAULT_LATENCY_LIMIT = 20;
 const PERCENTS = [50, 95, 99];
+/**
+ * A WebSocket upgrade's router row records how long the connection then stayed
+ * open — often minutes — not how long a request took, and a handful of them
+ * drag p95/p99 far up.
+ */
+const UPGRADE_EXCLUSION = [{ term: { response_status: 101 } }];
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -42,13 +49,9 @@ function readPercentile(values: Record<string, unknown>, key: string): number | 
   return typeof value === "number" ? Math.round(value * 10) / 10 : null;
 }
 
-function parseLatencyBuckets(aggregations: Record<string, unknown> | undefined): readonly LatencyRow[] {
-  const byBucket = aggregations?.["by_bucket"];
-  if (!isRecord(byBucket) || !Array.isArray(byBucket["buckets"])) {
-    return [];
-  }
+function parseLatencyBuckets(answer: AggregationAnswer): readonly LatencyRow[] {
   const rows: LatencyRow[] = [];
-  for (const bucket of byBucket["buckets"]) {
+  for (const bucket of requireAggregation(answer, "by_bucket").buckets) {
     if (!isRecord(bucket) || typeof bucket["key"] !== "string" || typeof bucket["doc_count"] !== "number") {
       continue;
     }
@@ -70,22 +73,22 @@ async function runLatency(opts: LatencyOpts): Promise<void> {
   if (opts.withQueryString && opts.by !== "route") {
     throw new CfLogSearchError("CONFIG", "--with-query-string only applies to --by route");
   }
+  const clauses = buildRtrFilterClauses({
+    ...(opts.app === undefined ? {} : { app: opts.app }),
+    ...(opts.since === undefined ? {} : { since: opts.since }),
+    ...(opts.until === undefined ? {} : { until: opts.until }),
+  });
   await withOpenSearchClient(opts, async (client) => {
-    const clauses = buildRtrFilterClauses({
-      ...(opts.app === undefined ? {} : { app: opts.app }),
-      ...(opts.since === undefined ? {} : { since: opts.since }),
-      ...(opts.until === undefined ? {} : { until: opts.until }),
-    });
-    const size = opts.limit === 0 ? ALL_BUCKETS_TERMS_SIZE : Math.min(opts.limit, ALL_BUCKETS_TERMS_SIZE);
+    const size = opts.limit === 0 ? MAX_BUCKETS : opts.limit;
     const usesRouteScript = opts.by === "route" && !opts.withQueryString;
     const response = await withRouteScriptHint(usesRouteScript, async () =>
       await client.search(DEFAULT_INDEX_PATTERN, {
         size: 0,
-        query: { bool: { filter: clauses } },
+        query: { bool: { filter: clauses, ...(opts.includeUpgrades ? {} : { must_not: UPGRADE_EXCLUSION }) } },
         aggs: { by_bucket: { terms: { ...bucketSource(opts), size }, aggs: { latency_percentiles: { percentiles: { field: "response_time_ms", percents: PERCENTS } } } } },
       }),
     );
-    const rows = parseLatencyBuckets(response.aggregations);
+    const rows = parseLatencyBuckets(response);
     await emitRows({ command: "latency", format, save: opts.save, rows: rows as unknown as Record<string, unknown>[] });
   });
 }
@@ -94,10 +97,11 @@ export function registerLatencyCommand(program: Command): void {
   const command = program
     .command("latency")
     .description(`RTR-only: p50/p95/p99 response_time_ms, bucketed by app or route, over a time window (${DEFAULT_INDEX_PATTERN})`)
-    .option("--app <name>", "restrict to one CF app name")
+    .option("--app <name>", "restrict to one CF app name", once("--app", asGiven))
     .option("--by <bucket>", 'bucket by "app" or "route" (the request path, query string removed)', parseByOption, "app")
     .option("--with-query-string", "with --by route: bucket each distinct full request (path and query string) separately", false)
-    .option("--limit <n>", "maximum buckets to return, 0 for no limit", parseNonNegativeIntOption, DEFAULT_LATENCY_LIMIT);
+    .option("--include-upgrades", "keep HTTP 101 upgrade rows (WebSockets), whose recorded time is how long the connection stayed open", false)
+    .option("--limit <n>", `maximum buckets to return, 0 for up to ${String(MAX_BUCKETS)}`, parseBucketLimitOption, DEFAULT_LATENCY_LIMIT);
   withTimeRangeOptions(command);
   withFormatOption(command);
   withSaveOption(command);

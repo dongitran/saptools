@@ -87,14 +87,15 @@ describe("trace command", () => {
     errSpy.mockRestore();
   });
 
-  it("--with-span prints a lag/no-match notice, not an error, when zero spans are found", async () => {
+  it("--with-span prints a lag notice, not an error, when zero spans are found for a recent request", async () => {
     vi.resetModules();
+    const recent = new Date(Date.now() - 60_000).toISOString();
     vi.doMock("../../src/cli/client-bootstrap.js", () => ({
       withOpenSearchClient: vi.fn(async (_opts: unknown, work: (client: unknown) => Promise<void>) => {
         await work({
           search: vi.fn(async (index: string) => {
             if (index === "logs-cfsyslog-*") {
-              return { totalHits: 1, hits: [fakeLogHit("rtr-1", "RTR", { trace_id: "deaddeaddeaddeaddeaddeaddeaddead" })] };
+              return { totalHits: 1, hits: [fakeLogHit("rtr-1", "RTR", { "@timestamp": recent, trace_id: "deaddeaddeaddeaddeaddeaddeaddead" })] };
             }
             return { totalHits: 0, hits: [] };
           }),
@@ -109,9 +110,170 @@ describe("trace command", () => {
 
     await program.parseAsync(["node", "cf-log-search", "trace", "11111111-1111-4111-8111-111111111111", "--with-span"]);
 
-    expect(errSpy.mock.calls.map((call) => String(call[0])).join("")).toMatch(/lag log ingestion/);
+    expect(errSpy.mock.calls.map((call) => String(call[0])).join("")).toMatch(/lag log ingestion.*retry shortly/);
     logSpy.mockRestore();
     errSpy.mockRestore();
+  });
+
+  it("--with-span does not blame ingestion lag when the router row is older than spans take to arrive", async () => {
+    // Retrying never helps for an old request: its spans were not sampled, or have aged out.
+    vi.resetModules();
+    const old = new Date(Date.now() - 3 * 60 * 60_000).toISOString();
+    vi.doMock("../../src/cli/client-bootstrap.js", () => ({
+      withOpenSearchClient: vi.fn(async (_opts: unknown, work: (client: unknown) => Promise<void>) => {
+        await work({
+          search: vi.fn(async (index: string) => {
+            if (index === "logs-cfsyslog-*") {
+              return { totalHits: 1, hits: [fakeLogHit("rtr-1", "RTR", { "@timestamp": old, trace_id: "deaddeaddeaddeaddeaddeaddeaddead" })] };
+            }
+            return { totalHits: 0, hits: [] };
+          }),
+        });
+      }),
+    }));
+    const { registerTraceCommand } = await import("../../src/cli/commands/trace.js");
+    const program = new Command();
+    registerTraceCommand(program);
+    const logSpy = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+    const errSpy = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+
+    await program.parseAsync(["node", "cf-log-search", "trace", "11111111-1111-4111-8111-111111111111", "--with-span"]);
+
+    const stderr = errSpy.mock.calls.map((call) => String(call[0])).join("");
+    expect(stderr).toMatch(/no span found for trace id deaddeaddeaddeaddeaddeaddeaddead/);
+    expect(stderr).not.toMatch(/retry shortly/);
+    expect(stderr).toMatch(/not sampled|retention/);
+    logSpy.mockRestore();
+    errSpy.mockRestore();
+  });
+
+  it("--with-span never joins on, or prints, a router trace id that is not a W3C trace id", async () => {
+    // Router rows copy whatever the client sent; an e-mail address was seen in the field live.
+    vi.resetModules();
+    const searchCalls: string[] = [];
+    vi.doMock("../../src/cli/client-bootstrap.js", () => ({
+      withOpenSearchClient: vi.fn(async (_opts: unknown, work: (client: unknown) => Promise<void>) => {
+        await work({
+          search: vi.fn(async (index: string) => {
+            searchCalls.push(index);
+            return { totalHits: 1, hits: [fakeLogHit("rtr-1", "RTR", { trace_id: "user@example.com", method: "GET", request: "/x", response_status: 200 })] };
+          }),
+        });
+      }),
+    }));
+    const { registerTraceCommand } = await import("../../src/cli/commands/trace.js");
+    const program = new Command();
+    registerTraceCommand(program);
+    const logSpy = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+    const errSpy = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+
+    await program.parseAsync(["node", "cf-log-search", "trace", "11111111-1111-4111-8111-111111111111", "--with-span", "--format", "json"]);
+
+    const stdout = logSpy.mock.calls.map((call) => String(call[0])).join("");
+    expect(JSON.parse(stdout)).toEqual([expect.objectContaining({ KIND: "log", TRACE_ID: "" })]);
+    expect(stdout).not.toContain("user@example.com");
+    expect(errSpy.mock.calls.map((call) => String(call[0])).join("")).toMatch(/nothing to join on/);
+    expect(searchCalls).toEqual(["logs-cfsyslog-*"]);
+    logSpy.mockRestore();
+    errSpy.mockRestore();
+  });
+
+  it("--with-span still prints the log rows, and exits 1, when the span query fails", async () => {
+    vi.resetModules();
+    vi.doMock("../../src/cli/client-bootstrap.js", () => ({
+      withOpenSearchClient: vi.fn(async (_opts: unknown, work: (client: unknown) => Promise<void>) => {
+        await work({
+          search: vi.fn(async (index: string) => {
+            if (index === "logs-cfsyslog-*") {
+              return { totalHits: 1, hits: [fakeLogHit("rtr-1", "RTR", { trace_id: "deaddeaddeaddeaddeaddeaddeaddead", method: "GET", request: "/x", response_status: 200 })] };
+            }
+            throw new Error("OpenSearch request failed with HTTP 503");
+          }),
+        });
+      }),
+    }));
+    const { registerTraceCommand } = await import("../../src/cli/commands/trace.js");
+    const program = new Command();
+    registerTraceCommand(program);
+    const logSpy = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+    const errSpy = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    const exitCodeBefore = process.exitCode;
+
+    try {
+      await program.parseAsync(["node", "cf-log-search", "trace", "11111111-1111-4111-8111-111111111111", "--with-span", "--format", "json"]);
+
+      expect(JSON.parse(logSpy.mock.calls.map((call) => String(call[0])).join(""))).toEqual([expect.objectContaining({ KIND: "log", SOURCE_TYPE: "RTR" })]);
+      expect(errSpy.mock.calls.map((call) => String(call[0])).join("")).toMatch(/could not fetch the spans.*HTTP 503.*log rows only/);
+      expect(process.exitCode).toBe(1);
+    } finally {
+      process.exitCode = exitCodeBefore;
+      logSpy.mockRestore();
+      errSpy.mockRestore();
+    }
+  });
+
+  it("--with-span keeps the log rows when the span index is refused (403) to a credential the log index accepted", async () => {
+    // The same credential just read the log rows, so a 403 here is about the span index, not a stale credential:
+    // treating it as one would drop the rows, the cached credential and a second discovery for nothing.
+    vi.resetModules();
+    const { OpenSearchRequestError } = await import("@saptools/core");
+    vi.doMock("../../src/cli/client-bootstrap.js", () => ({
+      withOpenSearchClient: vi.fn(async (_opts: unknown, work: (client: unknown) => Promise<void>) => {
+        await work({
+          search: vi.fn(async (index: string) => {
+            if (index === "logs-cfsyslog-*") {
+              return { totalHits: 1, hits: [fakeLogHit("rtr-1", "RTR", { trace_id: "deaddeaddeaddeaddeaddeaddeaddead" })] };
+            }
+            throw new OpenSearchRequestError("OpenSearch request to otel-v1-apm-span-*/_search failed: HTTP 403 security_exception", { status: 403 });
+          }),
+        });
+      }),
+    }));
+    const { registerTraceCommand } = await import("../../src/cli/commands/trace.js");
+    const program = new Command();
+    registerTraceCommand(program);
+    const logSpy = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+    const errSpy = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    const exitCodeBefore = process.exitCode;
+
+    try {
+      await program.parseAsync(["node", "cf-log-search", "trace", "11111111-1111-4111-8111-111111111111", "--with-span", "--format", "json"]);
+
+      expect(JSON.parse(logSpy.mock.calls.map((call) => String(call[0])).join(""))).toEqual([expect.objectContaining({ KIND: "log" })]);
+      expect(errSpy.mock.calls.map((call) => String(call[0])).join("")).toMatch(/could not fetch the spans.*HTTP 403/);
+      expect(process.exitCode).toBe(1);
+    } finally {
+      process.exitCode = exitCodeBefore;
+      logSpy.mockRestore();
+      errSpy.mockRestore();
+    }
+  });
+
+  it("--with-span lets an auth rejection from the span query through, so the credential can be refreshed", async () => {
+    vi.resetModules();
+    const { OpenSearchRequestError } = await import("@saptools/core");
+    vi.doMock("../../src/cli/client-bootstrap.js", () => ({
+      withOpenSearchClient: vi.fn(async (_opts: unknown, work: (client: unknown) => Promise<void>) => {
+        await work({
+          search: vi.fn(async (index: string) => {
+            if (index === "logs-cfsyslog-*") {
+              return { totalHits: 1, hits: [fakeLogHit("rtr-1", "RTR", { trace_id: "deaddeaddeaddeaddeaddeaddeaddead" })] };
+            }
+            throw new OpenSearchRequestError("OpenSearch rejected the credential (HTTP 401)", { status: 401 });
+          }),
+        });
+      }),
+    }));
+    const { registerTraceCommand } = await import("../../src/cli/commands/trace.js");
+    const program = new Command();
+    registerTraceCommand(program);
+    const logSpy = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+
+    await expect(
+      program.parseAsync(["node", "cf-log-search", "trace", "11111111-1111-4111-8111-111111111111", "--with-span", "--format", "json"]),
+    ).rejects.toThrow(/HTTP 401/);
+    expect(logSpy).not.toHaveBeenCalled();
+    logSpy.mockRestore();
   });
 
   it("--with-span says how many spans were left out when the trace is bigger than the span cap", async () => {

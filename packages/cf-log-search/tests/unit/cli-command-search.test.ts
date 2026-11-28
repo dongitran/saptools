@@ -167,6 +167,33 @@ describe("search command", () => {
     errorSpy.mockRestore();
   });
 
+  it("turns --method, --path-prefix and --min-response-ms into router-row filters", async () => {
+    await runSearch(["--method", "post", "--path-prefix", "/odata/v4/", "--min-response-ms", "1500.5", "--format", "json"]);
+
+    const query = searchBodies()[0]?.["query"] as { bool: { filter: unknown[] } };
+    expect(query.bool.filter).toEqual(
+      expect.arrayContaining([
+        { term: { "method.keyword": "POST" } },
+        { prefix: { "request.keyword": "/odata/v4/" } },
+        { range: { response_time_ms: { gte: 1500.5 } } },
+      ]),
+    );
+  });
+
+  it.each([
+    ["--method", "GET /x", /--method "GET \/x" is not an HTTP method/],
+    ["--path-prefix", "odata/v4", /--path-prefix "odata\/v4" must start with \//],
+    ["--min-response-ms", "-5", /--min-response-ms "-5" is not a number of milliseconds/],
+    ["--min-response-ms", "1e3", /--min-response-ms "1e3" is not a number of milliseconds/],
+    ["--min-response-ms", "fast", /--min-response-ms "fast" is not a number of milliseconds/],
+  ])("rejects %s %j before any network call", async (flag, value, message) => {
+    const program = new Command();
+    registerSearchCommand(program);
+
+    await expect(program.parseAsync(["node", "cf-log-search", "search", flag, value])).rejects.toThrow(message);
+    expect(rawMock).not.toHaveBeenCalled();
+  });
+
   it.each(["100", "599"])("accepts the boundary --status %s", async (status) => {
     await runSearch(["--status", status, "--format", "json"]);
 
@@ -175,19 +202,20 @@ describe("search command", () => {
   });
 
   it.each([
-    ["--query", "timeout OR refused", /are not operators here/],
-    ["--query", "refused AND db", /are not operators here/],
-    ["--query", "NOT found", /are not operators here/],
-    ["--exclude-query", "health OR ping", /are not operators here/],
-    ["--query", "error -timeout", /are not operators here/],
-    ["--query", "+refused db", /are not operators here/],
-    ["--query", "!refused", /are not operators here/],
-    ["--query", "refused && db", /are not operators here/],
-    ["--query", "refused || db", /are not operators here/],
+    ["--query", "timeout OR refused", /: OR is not an operator here/],
+    ["--query", "refused AND db", /: AND is not an operator here/],
+    ["--query", "NOT found", /: NOT is not an operator here/],
+    ["--exclude-query", "health OR ping", /: OR is not an operator here/],
+    ["--query", "error -timeout", /: -timeout is not an operator here/],
+    ["--query", "+refused db", /: \+refused is not an operator here/],
+    ["--query", "!refused", /: !refused is not an operator here/],
+    ["--query", "refused && db", /: && is not an operator here/],
+    ["--query", "refused || db", /: \|\| is not an operator here/],
     ["--exclude-query", "health OR ping", /repeat --exclude-query/],
-    ["--query", 'metrics -"deadline"', /are not operators here/],
-    ["--query", "-(deadline)", /are not operators here/],
-    ["--query", "NOT(deadline)", /are not operators here/],
+    ["--query", 'metrics -"deadline"', /: -"deadline" is not an operator here/],
+    ["--query", "-(deadline)", /: -\(deadline\) is not an operator here/],
+    ["--query", "NOT(deadline)", /: NOT\(deadline\) is not an operator here/],
+    ["--query", "x(OR y", /: x\(OR is not an operator here/],
     ["--query", "conn*", /wildcard/],
     ["--query", '"conn*"', /wildcard/],
     ["--query", "conn*, retry", /wildcard/],
@@ -250,6 +278,9 @@ describe("search command", () => {
     ["--correlation-id", "a", "--correlation-id=b", undefined],
     ["--since", "24h", "--since", "1h"],
     ["--until", "1h", "--until", "2h"],
+    ["--method", "GET", "--method", "POST"],
+    ["--path-prefix", "/a", "--path-prefix", "/b"],
+    ["--min-response-ms", "100", "--min-response-ms", "200"],
   ])("rejects %s given twice instead of silently keeping only the last value", async (flag, first, again, second) => {
     const program = new Command();
     registerSearchCommand(program);
@@ -280,6 +311,81 @@ describe("search command", () => {
     expect(rawMock).not.toHaveBeenCalled();
 
     errorSpy.mockRestore();
+  });
+
+  it.each(["1e3", "0x10", "5.0", "ten", "-3"])("rejects the --limit %j, which is not a plain positive integer, before any network call", async (limit) => {
+    const program = new Command();
+    registerSearchCommand(program);
+
+    await expect(program.parseAsync(["node", "cf-log-search", "search", "--limit", limit])).rejects.toThrow(/integer/);
+    expect(rawMock).not.toHaveBeenCalled();
+  });
+
+  it("rejects a --limit above search's row ceiling, naming the ceiling, before any network call", async () => {
+    // Asking for more than search ever fetches used to be capped silently.
+    const program = new Command();
+    registerSearchCommand(program);
+
+    await expect(program.parseAsync(["node", "cf-log-search", "search", "--limit", "5001"])).rejects.toThrow(/--limit 5001 is above search's ceiling of 5000 rows/);
+    expect(rawMock).not.toHaveBeenCalled();
+  });
+
+  it("accepts a --limit exactly at the ceiling", async () => {
+    await runSearch(["--limit", "5000", "--format", "json"]);
+
+    expect(rawCalls.some((call) => call.path.includes("point_in_time"))).toBe(true);
+  });
+
+  it("suggests raising --limit only while it is below the ceiling", async () => {
+    rawMock.mockImplementationOnce(async (path: string, method: string, body?: Record<string, unknown>) => {
+      rawCalls.push({ path, method, body });
+      return { hits: { total: { value: 3 }, hits: [{ _id: "a", _source: { source_type: "APP/PROC/WEB", msg: "one" } }] } };
+    });
+    const errSpy = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    const program = new Command();
+    registerSearchCommand(program);
+    const logSpy = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+    try {
+      await program.parseAsync(["node", "cf-log-search", "search", "--limit", "1", "--format", "json"]);
+      expect(errSpy.mock.calls.map((call) => String(call[0])).join("")).toMatch(/showing 1 of 3 matching rows — raise --limit \(up to 5000\)/);
+    } finally {
+      errSpy.mockRestore();
+      logSpy.mockRestore();
+    }
+  });
+
+  it("does not suggest raising --limit when it is already at the ceiling", async () => {
+    const original = rawMock.getMockImplementation();
+    let served = 0;
+    rawMock.mockImplementation(async (path: string, method: string, body?: Record<string, unknown>) => {
+      rawCalls.push({ path, method, body });
+      if (path.includes("/_search/point_in_time")) {
+        return { pit_id: "pit-1" };
+      }
+      if (method === "DELETE") {
+        return { pits: [{ successful: true }] };
+      }
+      const size = typeof body?.["size"] === "number" ? body["size"] : 0;
+      const hits = Array.from({ length: size }, (_unused, index) => ({ _id: `h${String(served + index)}`, _source: { msg: "m" }, sort: [served + index, 0] }));
+      served += size;
+      return { pit_id: "pit-1", hits: { total: { value: 9_999 }, hits } };
+    });
+    const errSpy = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    const logSpy = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+    const program = new Command();
+    registerSearchCommand(program);
+    try {
+      await program.parseAsync(["node", "cf-log-search", "search", "--limit", "5000", "--format", "json"]);
+      const stderr = errSpy.mock.calls.map((call) => String(call[0])).join("");
+      expect(stderr).toContain("showing 5000 of 9999 matching rows — narrow --since/--until or add filters");
+      expect(stderr).not.toContain("raise --limit");
+    } finally {
+      errSpy.mockRestore();
+      logSpy.mockRestore();
+      if (original !== undefined) {
+        rawMock.mockImplementation(original);
+      }
+    }
   });
 
   it("rejects a zero or negative --limit", async () => {

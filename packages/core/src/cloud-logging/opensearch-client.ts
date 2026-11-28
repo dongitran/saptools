@@ -1,3 +1,5 @@
+import { redactCredentials } from "../redact.js";
+
 /**
  * Encode a raw OpenSearch path for the Dashboards console-proxy `path` query
  * parameter: `/` -> `%2F` and, since `encodeURIComponent` leaves `*`
@@ -27,6 +29,8 @@ export interface SearchResponse {
   readonly totalHits: number;
   readonly hits: readonly SearchHit[];
   readonly aggregations?: Readonly<Record<string, unknown>>;
+  /** How many shards the search ran on (`_shards.total`): 0 when the index pattern matched no index, and then no aggregations come back. */
+  readonly totalShards?: number;
 }
 
 export class OpenSearchRequestError extends Error {
@@ -81,19 +85,35 @@ function parseHits(hitsBlock: unknown): SearchHit[] {
   return result;
 }
 
-function parseSearchResponse(value: unknown): SearchResponse {
-  if (!isRecord(value)) {return { totalHits: 0, hits: [] };}
+/**
+ * A 200 whose body is not an OpenSearch answer — empty, or JSON from
+ * something in front of the cluster — must not read as "no matches": a count
+ * of 0 at exit 0 is a wrong answer to "did this happen?", not an empty one.
+ */
+function unexpectedResponse(path: string, value: unknown, expected: string): OpenSearchRequestError {
+  if (value === undefined) {
+    return new OpenSearchRequestError(`OpenSearch returned an empty response for ${path}`);
+  }
+  return new OpenSearchRequestError(`OpenSearch returned an unexpected response for ${path}: no ${expected} in it`);
+}
+
+function parseSearchResponse(path: string, value: unknown): SearchResponse {
+  if (!isRecord(value) || !isRecord(value["hits"])) {throw unexpectedResponse(path, value, "hits block");}
   const hitsBlock = value["hits"];
   const aggregations = value["aggregations"];
+  const shards = value["_shards"];
+  const totalShards = isRecord(shards) && typeof shards["total"] === "number" ? shards["total"] : undefined;
   return {
-    totalHits: isRecord(hitsBlock) ? parseTotal(hitsBlock["total"]) : 0,
+    totalHits: parseTotal(hitsBlock["total"]),
     hits: parseHits(hitsBlock),
     ...(isRecord(aggregations) ? { aggregations } : {}),
+    ...(totalShards === undefined ? {} : { totalShards }),
   };
 }
 
-function parseCountResponse(value: unknown): number {
-  return isRecord(value) && typeof value["count"] === "number" ? value["count"] : 0;
+function parseCountResponse(path: string, value: unknown): number {
+  if (!isRecord(value) || typeof value["count"] !== "number") {throw unexpectedResponse(path, value, "count");}
+  return value["count"];
 }
 
 function firstShardFailureReason(shards: Record<string, unknown>): string {
@@ -108,6 +128,11 @@ function firstShardFailureReason(shards: Record<string, unknown>): string {
 
 const ALLOW_PARTIAL_SHARDS_ENV = "CLOUD_LOGGING_ALLOW_PARTIAL_SHARDS";
 
+/** Only an explicit yes turns the guard off: `0`, `false` or an empty value used to disable it too. */
+function partialShardsAllowed(): boolean {
+  return /^(?:1|true|yes|on)$/i.test(process.env[ALLOW_PARTIAL_SHARDS_ENV]?.trim() ?? "");
+}
+
 /**
  * A query answered by only *some* shards is HTTP 200 with the count in
  * `_shards.failed` and whatever the surviving shards found — reading only
@@ -116,7 +141,7 @@ const ALLOW_PARTIAL_SHARDS_ENV = "CLOUD_LOGGING_ALLOW_PARTIAL_SHARDS";
  */
 function assertNoShardFailures(path: string, value: unknown): void {
   if (!isRecord(value)) {return;}
-  if (process.env[ALLOW_PARTIAL_SHARDS_ENV] !== undefined) {return;}
+  if (partialShardsAllowed()) {return;}
   if (value["timed_out"] === true) {
     throw new OpenSearchRequestError(
       `OpenSearch timed out serving ${path} and returned a partial result. Narrow the query, or raise the cluster-side search timeout.`,
@@ -154,12 +179,45 @@ function isTimeout(error: unknown): boolean {
   return error instanceof Error && error.name === "TimeoutError";
 }
 
+/** `fetch` reports every network failure as a bare "fetch failed"; the reason (DNS, refused, TLS) is on its cause. */
+function causeDetail(error: Error): string {
+  const cause: unknown = error.cause;
+  if (!(cause instanceof Error)) {return "";}
+  const code = "code" in cause && typeof cause.code === "string" ? cause.code : "";
+  const detail = cause.message.length > 0 ? cause.message : code;
+  return detail.length === 0 || detail === error.message ? "" : ` (${detail})`;
+}
+
 function requestFailure(path: string, timeoutMs: number, error: unknown): OpenSearchRequestError {
   if (isTimeout(error)) {
     return new OpenSearchRequestError(`OpenSearch request to ${path} timed out after ${String(timeoutMs)}ms.`, { cause: error });
   }
-  const message = error instanceof Error ? error.message : String(error);
-  return new OpenSearchRequestError(`OpenSearch request to ${path} failed: ${message}`, { cause: error });
+  const message = error instanceof Error ? `${error.message}${causeDetail(error)}` : String(error);
+  return new OpenSearchRequestError(redactCredentials(`OpenSearch request to ${path} failed: ${message}`), { cause: error });
+}
+
+const ERROR_BODY_SCAN_CHARS = 8_000;
+const ERROR_BODY_SHOWN_CHARS = 500;
+const HTML_TITLE = /<title[^>]*>([^<]*)<\/title>/i;
+
+/** An error page's title, or the body itself, on one line and without credentials. */
+function errorBodySummary(text: string): string {
+  const scanned = text.slice(0, ERROR_BODY_SCAN_CHARS);
+  const title = HTML_TITLE.exec(scanned)?.[1]?.trim() ?? "";
+  const summary = (title.length > 0 ? title : scanned).replace(/\s+/g, " ").trim();
+  return redactCredentials(summary).slice(0, ERROR_BODY_SHOWN_CHARS);
+}
+
+function httpFailure(path: string, response: Response, text: string): OpenSearchRequestError {
+  const summary = errorBodySummary(text);
+  return new OpenSearchRequestError(`OpenSearch request to ${path} failed: HTTP ${String(response.status)}${summary.length === 0 ? "" : ` ${summary}`}`, {
+    status: response.status,
+  });
+}
+
+function invalidJson(path: string, response: Response, error: unknown): OpenSearchRequestError {
+  const contentType = response.headers.get("content-type") ?? "no content type";
+  return new OpenSearchRequestError(`OpenSearch response for ${path} was not valid JSON (HTTP ${String(response.status)}, ${contentType})`, { cause: error });
 }
 
 function requestSignal(caller: AbortSignal | undefined, timeoutMs: number): AbortSignal {
@@ -194,16 +252,14 @@ export function createOpenSearchClient(opts: OpenSearchClientOptions): OpenSearc
       throw requestFailure(path, timeoutMs, error);
     }
     if (!response.ok) {
-      throw new OpenSearchRequestError(`OpenSearch request to ${path} failed: HTTP ${String(response.status)} ${text.slice(0, 500)}`, {
-        status: response.status,
-      });
+      throw httpFailure(path, response, text);
     }
     if (text.length === 0) {return undefined;}
     let parsed: unknown;
     try {
       parsed = JSON.parse(text);
     } catch (error) {
-      throw new OpenSearchRequestError(`OpenSearch response for ${path} was not valid JSON`, { cause: error });
+      throw invalidJson(path, response, error);
     }
     assertNoShardFailures(path, parsed);
     return parsed;
@@ -221,10 +277,12 @@ export function createOpenSearchClient(opts: OpenSearchClientOptions): OpenSearc
 
   return {
     async search(index, body, signal) {
-      return parseSearchResponse(await proxyRequest(`${index}/_search`, "GET", body, signal));
+      const path = `${index}/_search`;
+      return parseSearchResponse(path, await proxyRequest(path, "GET", body, signal));
     },
     async count(index, body, signal) {
-      return parseCountResponse(await proxyRequest(`${index}/_count`, "GET", body, signal));
+      const path = `${index}/_count`;
+      return parseCountResponse(path, await proxyRequest(path, "GET", body, signal));
     },
     async getMapping(index, signal) {
       const cached = mappingCache.get(index);

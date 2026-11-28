@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { mkdir, readdir, readFile, rename, rm, stat, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
-import { resolveSaptoolsRoot } from "../saptools-paths.js";
+import { ensurePrivateDirectorySync, resolveSaptoolsRoot } from "../saptools-paths.js";
 
 const RESULT_REF_PATTERN = /^[0-9a-f]{8}$/;
 const TEMP_REF_PATTERN = /^([0-9a-f]{8})\.tmp-(\d+)$/;
@@ -230,7 +230,7 @@ export async function createResultSession<TRow>(input: CreateResultSessionInput<
   const root = resultsRoot(fullOptions);
   const finalDirectory = sessionDirectory(ref, fullOptions);
   const tempDirectory = `${finalDirectory}.tmp-${process.pid.toString()}`;
-  await mkdir(root, { recursive: true, mode: 0o700 });
+  ensurePrivateDirectorySync(root);
   await rm(tempDirectory, { recursive: true, force: true });
   await mkdir(tempDirectory, { mode: 0o700 });
   try {

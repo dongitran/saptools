@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   appendParsedLines,
+  appendRawLogText,
   DEFAULT_LOG_LIMIT,
   filterRows,
   parseRecentLogs,
@@ -227,5 +228,135 @@ describe("parser", () => {
     );
 
     expect(rows[0]).toMatchObject({ correlationId: "", vcapRequestId: "" });
+  });
+});
+
+describe("parser edge cases", () => {
+  it("classifies text rows by fatal and warning keywords, then by the ERR stream", () => {
+    const rows = parseRecentLogs(
+      [
+        "2026-04-12T09:14:40.00+0700 [APP/PROC/WEB/0] OUT FATAL heap limit reached",
+        "2026-04-12T09:14:41.00+0700 [APP/PROC/WEB/0] OUT Warning: option is deprecated",
+        "2026-04-12T09:14:42.00+0700 [APP/PROC/WEB/0] ERR npm notice new version available",
+        "2026-04-12T09:14:43.00+0700 [APP/PROC/WEB/0] OUT listening on port 8080",
+      ].join("\n"),
+    );
+
+    expect(rows.map((row) => row.level)).toEqual(["fatal", "warn", "error", "info"]);
+  });
+
+  it("keeps an explicit json level when a continuation line mentions an error", () => {
+    const rows = parseRecentLogs(
+      [
+        '2026-04-12T09:14:45.25+0700 [APP/PROC/WEB/0] OUT {"level":"info","logger":"jobs","msg":"retry scheduled"}',
+        "Error: upstream timeout",
+      ].join("\n"),
+    );
+
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      format: "json",
+      level: "info",
+      message: "retry scheduled\nError: upstream timeout",
+      request: "retry scheduled\nError: upstream timeout",
+    });
+  });
+
+  it("falls back to the raw body and a source-derived logger for json without msg or logger", () => {
+    const body = '{"level":"debug","component_name":"demo-app"}';
+
+    const rows = parseRecentLogs(`2026-04-12T09:14:45.25+0700 [APP/PROC/WEB/0] OUT ${body}`);
+
+    expect(rows[0]).toMatchObject({
+      format: "json",
+      level: "debug",
+      message: body,
+      request: body,
+      logger: "app",
+      component: "demo-app",
+    });
+  });
+
+  it("marks a CF line without a body as (empty)", () => {
+    const rows = parseRecentLogs("2026-04-12T09:14:40.00+0700 [APP/PROC/WEB/0] OUT");
+
+    expect(rows[0]).toMatchObject({ timestamp: "09:14:40", message: "(empty)", rawBody: "", level: "info" });
+  });
+
+  it("keeps the text of a CF line whose json-looking body is malformed", () => {
+    // Assert only that nothing is lost: today such a line is merged into the previous row instead of
+    // becoming its own text row, and fixing that should not require changing this test.
+    const malformed = '2026-04-12T09:14:41.00+0700 [APP/PROC/WEB/0] OUT {"level": info}';
+
+    const continued = parseRecentLogs(
+      ["2026-04-12T09:14:40.00+0700 [APP/PROC/WEB/0] OUT before", malformed].join("\n"),
+    );
+    const leading = parseRecentLogs(malformed);
+
+    expect(continued[0]?.message.startsWith("before")).toBe(true);
+    expect(continued.map((row) => row.message).join("\n")).toContain('{"level": info}');
+    expect(leading).toHaveLength(1);
+    expect(leading[0]?.message).toContain('{"level": info}');
+  });
+
+  it("keeps a router row's request summary when a continuation line is appended", () => {
+    const rows = parseRecentLogs([routerLine, "upstream detail"].join("\n"));
+
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ method: "GET", request: "GET /health", status: "200", level: "info" });
+    expect(rows[0]?.message.endsWith("\nupstream detail")).toBe(true);
+  });
+
+  it("treats router lines without a numeric status or a request line as info", () => {
+    const rows = parseRecentLogs(
+      [
+        '2026-04-12T09:14:41.00+0700 [RTR/0] OUT app.example.test - [2026-04-12T02:14:41.000Z] "GET /pending HTTP/1.1" - 0 0 "-" "probe/1.0" response_time:-',
+        "2026-04-12T09:14:42.00+0700 [RTR/1] OUT app.example.test - [2026-04-12T02:14:42.000Z] upstream connection reset",
+      ].join("\n"),
+    );
+
+    expect(rows[0]).toMatchObject({ method: "GET", request: "GET /pending", status: "", latency: "", level: "info" });
+    expect(rows[1]).toMatchObject({ host: "app.example.test", method: "", request: "", status: "", level: "info" });
+  });
+
+  it("truncates long router request targets to a bounded summary", () => {
+    const target = `/v1/items/${"a".repeat(200)}`;
+
+    const rows = parseRecentLogs(
+      `2026-04-12T09:14:41.00+0700 [RTR/0] OUT app.example.test - [2026-04-12T02:14:41.000Z] "GET ${target} HTTP/1.1" 200 0 5 "-" "probe/1.0" response_time:0.002`,
+    );
+
+    expect(rows[0]?.request).toBe(`GET ${target.slice(0, 111)}...`);
+    expect(rows[0]?.request).toHaveLength(118);
+  });
+
+  it("falls back to the default row limit for a non-positive or fractional log limit", () => {
+    const text = Array.from(
+      { length: DEFAULT_LOG_LIMIT + 1 },
+      (_, index) => `2026-04-12T09:14:40.00+0700 [APP/PROC/WEB/0] OUT line-${String(index + 1)}`,
+    ).join("\n");
+
+    for (const logLimit of [0, -5, 2.5]) {
+      const rows = parseRecentLogs(text, { logLimit });
+
+      expect(rows).toHaveLength(DEFAULT_LOG_LIMIT);
+      expect(rows[0]?.message).toBe("line-2");
+    }
+  });
+
+  it("appends raw text after existing text and keeps only the newest characters past the cap", () => {
+    expect(appendRawLogText("first", "second")).toBe("first\nsecond");
+    expect(appendRawLogText("", "only")).toBe("only");
+
+    const capped = appendRawLogText("a".repeat(120_000), "tail", { logLimit: 1 });
+
+    expect(capped).toHaveLength(120_000);
+    expect(capped.endsWith("a\ntail")).toBe(true);
+  });
+
+  it("uses a generic logger and host for a source without a family segment", () => {
+    const rows = parseRecentLogs("2026-04-12T09:14:40.00+0700 [/0] OUT orphan entry");
+
+    expect(rows[0]).toMatchObject({ source: "/0", logger: "source", host: "source", message: "orphan entry" });
   });
 });

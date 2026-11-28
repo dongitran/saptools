@@ -84,6 +84,45 @@ describe("Git helpers", () => {
     }
   });
 
+  it("orders commits across the whole source history when it shares no merge base", async () => {
+    const root = await mkdtemp(join(tmpdir(), "gitport-order-unrelated-"));
+    try {
+      const repo = join(root, "repo");
+      await execFileAsync("git", ["init", "-b", "main", repo]);
+      await configureCleanRepo(repo);
+      await git(repo, ["checkout", "--orphan", "source"]);
+      await git(repo, ["rm", "-rf", "--quiet", "."]);
+      await writeFile(join(repo, "other.txt"), "one\n", "utf8");
+      await git(repo, ["add", "other.txt"]);
+      await git(repo, ["commit", "-m", "unrelated first"]);
+      const firstSha = (await execFileAsync("git", ["rev-parse", "HEAD"], { cwd: repo })).stdout.trim();
+      await writeFile(join(repo, "other.txt"), "one\ntwo\n", "utf8");
+      await git(repo, ["commit", "-am", "unrelated second"]);
+      const secondSha = (await execFileAsync("git", ["rev-parse", "HEAD"], { cwd: repo })).stdout.trim();
+      await git(repo, ["checkout", "main"]);
+
+      await expect(runGit(["merge-base", "main", "source"], { cwd: repo })).rejects.toThrow(
+        /^git merge-base main source failed: Command failed: git merge-base main source/,
+      );
+      await expect(
+        orderCommitsBySourceHistory(
+          repo,
+          [
+            { sha: secondSha, title: "unrelated second", message: "second\n" },
+            { sha: firstSha, title: "unrelated first", message: "first\n" },
+          ],
+          "main",
+          "source",
+        ),
+      ).resolves.toEqual([
+        { sha: firstSha, title: "unrelated first", message: "first\n" },
+        { sha: secondSha, title: "unrelated second", message: "second\n" },
+      ]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it("keeps empty commit lists empty when ordering by source history", async () => {
     await expect(orderCommitsBySourceHistory(process.cwd(), [], "HEAD", "HEAD")).resolves.toEqual([]);
   });

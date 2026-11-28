@@ -77,4 +77,22 @@ describe('eventMeshBindings', () => {
     };
     expect(extractEventMeshBindings(vcap)).toEqual([]);
   });
+
+  it('should skip a service whose first management entry is not an object', () => {
+    const oa2 = { clientid: 'c', clientsecret: 's', tokenendpoint: 'https://token.example.com' };
+    const messaging = [
+      { protocol: ['httprest'], uri: 'https://msg.example.com', oa2 },
+      { protocol: ['amqp10ws'], uri: 'wss://amqp.example.com', oa2 },
+    ];
+    const vcap = {
+      'enterprise-messaging': [
+        { name: 'broken-em', credentials: { namespace: 'ns', management: ['https://manage.example.com'], messaging } },
+        { name: 'valid-em', credentials: { namespace: 'ns', management: [{ uri: 'https://manage.example.com', oa2 }], messaging } },
+      ],
+    };
+
+    const bindings = extractEventMeshBindings(vcap);
+
+    expect(bindings.map((binding) => [binding.index, binding.name])).toEqual([[1, 'valid-em']]);
+  });
 });

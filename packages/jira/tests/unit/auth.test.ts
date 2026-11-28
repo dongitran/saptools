@@ -16,7 +16,7 @@ import {
   resolveJiraCredential,
 } from "../../src/auth.js";
 import { readJiraTokens, writeJiraTokens } from "../../src/token-store.js";
-import type { JiraOAuthClientLike, JiraTokens } from "../../src/types.js";
+import type { JiraOAuthClientLike, JiraOAuthClientOptions, JiraTokens } from "../../src/types.js";
 
 function createTokens(overrides: Partial<JiraTokens> = {}): JiraTokens {
   return {
@@ -122,6 +122,40 @@ describe("Jira auth", () => {
       getStoredOrRefreshJiraTokens({ tokenStorePath, clientFactory: () => client }),
     ).resolves.toEqual(refreshed);
     expect(client.refresh).toHaveBeenCalledWith("refresh-token");
+  });
+
+  it("hands every OAuth app setting to the client factory and stores the refreshed token", async () => {
+    const expired = createTokens({ issuedAt: 1_000, expiresIn: 1 });
+    const refreshed = createTokens({ accessToken: "fresh-access-token", issuedAt: Date.now() });
+    const tokenStorePath = await writeTempTokenStore(expired);
+    const client = createClient({ refreshed });
+    const clientFactory = vi.fn((_options: JiraOAuthClientOptions) => client);
+    const openBrowser = vi.fn();
+    const scopes = ["read:jira-work", "offline_access"];
+    const urls = { authUrl: "https://auth.example.test/authorize", tokenUrl: "https://auth.example.test/token" };
+
+    await expect(getStoredOrRefreshJiraTokens({
+      clientFactory,
+      clientId: "app-client",
+      clientSecret: "app-secret",
+      openBrowser,
+      port: 8123,
+      scopes,
+      tokenStorePath,
+      urls,
+    })).resolves.toEqual(refreshed);
+
+    expect(clientFactory).toHaveBeenCalledWith({
+      clientId: "app-client",
+      clientSecret: "app-secret",
+      openBrowser,
+      port: 8123,
+      scopes,
+      tokenStorePath,
+      urls,
+    });
+    expect(clientFactory.mock.calls[0]?.[0].scopes).not.toBe(scopes);
+    await expect(readJiraTokens(tokenStorePath)).resolves.toEqual(refreshed);
   });
 
   it("connects through OAuth and disconnects by deleting the shared token store", async () => {

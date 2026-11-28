@@ -213,4 +213,10 @@ describe("remote command builders", () => {
     const script = buildFindScript({ root: "/workspace/app", name: "*.js" });
     expect(script.script).toContain("CFX_NAME='*.js'");
   });
+
+  it("keeps explicit inspect name globs instead of wrapping them in wildcards", () => {
+    const script = buildInspectCandidatesScript({ text: "needle-api", name: "*.service.js", includeFiles: true });
+    expect(script.script).toContain("CFX_NAME='*.service.js'");
+    expect(script.script).not.toContain("CFX_NAME='**.service.js*'");
+  });
 });

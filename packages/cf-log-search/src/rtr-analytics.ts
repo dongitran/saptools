@@ -48,10 +48,7 @@ export function routeTermsSource(withQueryString: boolean): Record<string, unkno
  */
 export function buildRtrFilterClauses(filters: RtrAnalyticsFilters, now: () => Date = () => new Date()): Record<string, unknown>[] {
   const clauses: Record<string, unknown>[] = [{ term: { "source_type.keyword": "RTR" } }];
-  const range = resolveTimeRange(filters.since, filters.until, now);
-  if (range !== undefined) {
-    clauses.push({ range: { "@timestamp": range } });
-  }
+  clauses.push({ range: { "@timestamp": resolveTimeRange(filters.since, filters.until, now) } });
   if (filters.app !== undefined) {
     clauses.push({ term: { "app_name.keyword": filters.app } });
   }

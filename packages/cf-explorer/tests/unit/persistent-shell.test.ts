@@ -1,4 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 
 import { afterEach, describe, expect, it } from "vitest";
@@ -44,6 +46,12 @@ const RESPONDER_SCRIPT = [
   "  respond(id, `ok:${count}\\n`);",
   "});",
   "setInterval(() => {}, 1000);",
+].join("\n");
+
+const BANNER_SCRIPT = [
+  "process.stdout.write('Welcome to the app container\\n');",
+  "process.stderr.write('warning: remote host identification changed\\n');",
+  RESPONDER_SCRIPT,
 ].join("\n");
 
 const IDLE_SCRIPT = "process.stdin.resume(); setInterval(() => {}, 1000);";
@@ -171,8 +179,59 @@ describe("persistent shell", () => {
     await expect(shell.execute("printf ok")).rejects.toMatchObject({ code: "SESSION_STALE" });
   });
 
+  it("ignores login banners and unrelated stderr noise emitted before any command", async () => {
+    const child = spawnChild(BANNER_SCRIPT);
+    const shell = new PersistentShell(child);
+    await Promise.all([
+      waitForOutput(child.stdout, "Welcome to the app container"),
+      waitForOutput(child.stderr, "remote host identification changed"),
+    ]);
+
+    expect(shell.isAlive).toBe(true);
+    await expect(shell.execute("printf ok")).resolves.toMatchObject({ stdout: "ok:1\n" });
+  });
+
+  it("reports a spawn failure once and rejects later commands as stale", async () => {
+    const child = spawn(join(tmpdir(), `cf-explorer-missing-cf-${process.pid.toString()}`), ["ssh"]);
+    children.push(child);
+    const closed = new Promise<void>((resolve) => {
+      child.once("close", () => {
+        resolve();
+      });
+    });
+    const reasons: string[] = [];
+    const shell = new PersistentShell(child, (reason) => {
+      reasons.push(reason);
+    });
+
+    await closed;
+
+    expect(reasons).toEqual([
+      expect.stringMatching(/^Persistent SSH shell failed: spawn .*cf-explorer-missing-cf-\d+ ENOENT$/),
+    ]);
+    expect(shell.isAlive).toBe(false);
+    await expect(shell.execute("printf ok")).rejects.toMatchObject({
+      code: "SESSION_STALE",
+      message: "Persistent SSH shell has exited.",
+    });
+  });
+
   function createShell(script: string, onExit?: (reason: string) => void): PersistentShell {
     return new PersistentShell(spawnChild(script), onExit);
+  }
+
+  async function waitForOutput(stream: NodeJS.ReadableStream, text: string): Promise<void> {
+    await new Promise<void>((resolve) => {
+      let seen = "";
+      const onData = (chunk: Buffer | string): void => {
+        seen += chunk.toString();
+        if (seen.includes(text)) {
+          stream.off("data", onData);
+          resolve();
+        }
+      };
+      stream.on("data", onData);
+    });
   }
 
   function spawnChild(script: string): ChildProcessWithoutNullStreams {

@@ -9,6 +9,7 @@ import {
   formatMutationResult,
   formatProfile,
   formatTestResult,
+  formatWorkbookRead,
   formatWorkbookSheets,
 } from "../../src/output/format.js";
 import type { RemoteMutationResult, RemoteWorkbookResult } from "../../src/workbook/service.js";
@@ -176,5 +177,27 @@ describe("site and format helpers", () => {
       mutation: { bytes: new Uint8Array([1]), sheetName: "Orders", rowCount: 2, columnCount: 2 },
     };
     expect(formatMutationResult("Updated", mutated)).toContain("2 row(s)");
+  });
+
+  it("formats a profile without a stored secret or drive, and a remote read summary", () => {
+    const formatted = formatProfile({
+      name: "ops",
+      tenantId: "tenant",
+      clientId: "ops-...-123",
+      site: "demo",
+      secretStore: "file",
+      updatedAt: "now",
+      hasClientSecret: false,
+    });
+
+    expect(formatted).toContain("Drive: (first available)");
+    expect(formatted).toContain("Client secret: missing");
+    expect(formatWorkbookRead({
+      driveId: "drive",
+      driveName: "Documents",
+      path: "Reports/book.xlsx",
+      item: { id: "item", name: "book.xlsx", isFolder: false, size: 1 },
+      workbook: { sheets: [{ name: "Orders", rowCount: 2, columnCount: 3, rows: [] }, { name: "Audit", rowCount: 1, columnCount: 2, rows: [] }] },
+    })).toBe("Orders: 2 row(s), 3 column(s)\nAudit: 1 row(s), 2 column(s)");
   });
 });

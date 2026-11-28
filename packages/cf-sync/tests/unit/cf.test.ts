@@ -206,6 +206,28 @@ describe("parseCfTargetOutput", () => {
     expect(parseCfTargetOutput("API endpoint: https://api.cf.ap10.hana.ondemand.com\norg: demo\n")).toBeUndefined();
   });
 
+  it("ignores target fields that have no value", () => {
+    const stdout = [
+      "API endpoint:   https://api.cf.ap10.hana.ondemand.com",
+      "org:            demo-org",
+      "space:",
+      "",
+    ].join("\n");
+
+    expect(parseCfTargetOutput(stdout)).toBeUndefined();
+  });
+
+  it("rejects a blank app name when formatting a current-target selector", () => {
+    const target = {
+      apiEndpoint: "https://api.cf.ap10.hana.ondemand.com",
+      regionKey: "ap10" as const,
+      orgName: "demo-org",
+      spaceName: "dev",
+    };
+
+    expect(() => formatCurrentCfAppSelector(target, "   ")).toThrow("App name is required.");
+  });
+
   it("formats full app selectors from a current target", () => {
     const target = {
       apiEndpoint: "https://api.cf.ap10.hana.ondemand.com",

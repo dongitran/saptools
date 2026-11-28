@@ -7,44 +7,119 @@ import {
   readRequiredOption,
 } from "../../src/cli-input.js";
 
-describe("CLI option parsing", () => {
-  it("names the flag and the range when an integer option is out of range", () => {
+describe("readRequiredOption", () => {
+  it("returns a provided value unchanged", () => {
+    expect(readRequiredOption(" demo-app ", "--app or selector")).toBe(" demo-app ");
+  });
+
+  it.each([
+    ["an omitted", undefined],
+    ["an empty", ""],
+    ["a whitespace-only", "  \t "],
+  ])("rejects %s value with the flag name", (_name, value) => {
+    expect(() => readRequiredOption(value, "--app or selector")).toThrow(
+      expect.objectContaining({
+        code: "UNSAFE_INPUT",
+        message: "Missing required option --app or selector.",
+      }),
+    );
+  });
+});
+
+describe("parseOptionalInteger", () => {
+  it("leaves an omitted option undefined", () => {
     expect(parseOptionalInteger(undefined, "--port", 1, 65_535)).toBeUndefined();
-    expect(parseOptionalInteger("8080", "--port", 1, 65_535)).toBe(8080);
-    expect(() => parseOptionalInteger("70000", "--port", 1, 65_535)).toThrowError(
-      "--port must be from 1 to 65535.",
-    );
-    expect(() => parseOptionalInteger("1.5", "--instance", 0)).toThrowError("--instance must be an integer.");
   });
 
-  it("converts seconds and reports limits in seconds", () => {
+  it("accepts integers on both inclusive bounds", () => {
+    expect(parseOptionalInteger("1", "--port", 1, 65_535)).toBe(1);
+    expect(parseOptionalInteger("65535", "--port", 1, 65_535)).toBe(65_535);
+    expect(parseOptionalInteger("0", "--instance", 0)).toBe(0);
+  });
+
+  it.each(["", "-1", "1.5", "1e3", " 7", "0x10", "seven"])(
+    "rejects the non-integer text %j",
+    (raw) => {
+      expect(() => parseOptionalInteger(raw, "--port", 1, 65_535)).toThrow(
+        expect.objectContaining({ code: "UNSAFE_INPUT", message: "--port must be an integer." }),
+      );
+    },
+  );
+
+  it("rejects values outside the inclusive range with both bounds in the message", () => {
+    expect(() => parseOptionalInteger("0", "--port", 1, 65_535)).toThrow(
+      expect.objectContaining({
+        code: "UNSAFE_INPUT",
+        message: "--port must be from 1 to 65535.",
+      }),
+    );
+    expect(() => parseOptionalInteger("65536", "--port", 1, 65_535)).toThrow(
+      expect.objectContaining({ message: "--port must be from 1 to 65535." }),
+    );
+  });
+
+  it("rejects digit strings beyond the safe integer range when no maximum is given", () => {
+    expect(() => parseOptionalInteger("9007199254740993", "--node-pid", 1)).toThrow(
+      expect.objectContaining({
+        code: "UNSAFE_INPUT",
+        message: `--node-pid must be from 1 to ${Number.MAX_SAFE_INTEGER.toString()}.`,
+      }),
+    );
+  });
+});
+
+describe("parseSeconds", () => {
+  it("converts whole seconds to milliseconds", () => {
+    expect(parseSeconds("30", "--timeout")).toBe(30_000);
+  });
+
+  it("keeps an omitted duration undefined", () => {
     expect(parseSeconds(undefined, "--timeout")).toBeUndefined();
-    expect(parseSeconds("5", "--timeout")).toBe(5_000);
-    expect(() => parseSeconds("0", "--timeout")).toThrowError(
-      "--timeout must be a positive whole number of seconds.",
-    );
-    expect(() => parseSeconds("1801", "--startup-timeout", 1_800)).toThrowError(
-      "--startup-timeout must be a whole number of seconds from 1 to 1800.",
+  });
+
+  it("rejects a zero duration in seconds, naming the flag", () => {
+    expect(() => parseSeconds("0", "--timeout")).toThrow(
+      expect.objectContaining({
+        code: "UNSAFE_INPUT",
+        message: "--timeout must be a positive whole number of seconds.",
+      }),
     );
   });
 
-  it("keeps an omitted scope option omitted and rejects an empty or padded one", () => {
+  it("reports an explicit upper bound in seconds", () => {
+    expect(() => parseSeconds("1801", "--startup-timeout", 1_800)).toThrow(
+      expect.objectContaining({
+        code: "UNSAFE_INPUT",
+        message: "--startup-timeout must be a whole number of seconds from 1 to 1800.",
+      }),
+    );
+  });
+});
+
+describe("readOptionalScopeOption", () => {
+  it("keeps an omitted scope option omitted so the current cf target can supply it", () => {
     expect(readOptionalScopeOption(undefined, "--org")).toBeUndefined();
     expect(readOptionalScopeOption("org-a", "--org")).toBe("org-a");
-    expect(() => readOptionalScopeOption("", "--org")).toThrowError(
+  });
+
+  it.each([
+    ["an empty", ""],
+    ["a whitespace-only", "  "],
+  ])("rejects %s value instead of filling it from the current target", (_name, value) => {
+    expect(() => readOptionalScopeOption(value, "--org")).toThrow(
       expect.objectContaining({
         code: "UNSAFE_INPUT",
         message: "--org must not be empty; omit it to use the current cf target.",
       }),
     );
-    expect(() => readOptionalScopeOption("  ", "--space")).toThrowError("--space must not be empty");
-    expect(() => readOptionalScopeOption(" dev", "--space")).toThrowError(
-      "--space must not contain surrounding whitespace.",
-    );
   });
 
-  it("requires a non-blank required option", () => {
-    expect(readRequiredOption("demo-app", "--app")).toBe("demo-app");
-    expect(() => readRequiredOption(" ", "--app")).toThrowError("Missing required option --app.");
+  it("rejects surrounding whitespace instead of trimming it", () => {
+    expect(() => readOptionalScopeOption(" dev", "--space")).toThrow(
+      expect.objectContaining({
+        code: "UNSAFE_INPUT",
+        message: "--space must not contain surrounding whitespace.",
+      }),
+    );
   });
 });

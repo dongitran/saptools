@@ -176,3 +176,49 @@ describe("compact logs", () => {
     });
   });
 });
+
+describe("compact log edge cases", () => {
+  it("summarizes an empty document as a header-only line", () => {
+    const document = buildCompactLogDocument({ rows: [] });
+
+    expect(document).toEqual({
+      truncated: false,
+      rowCount: 0,
+      summary: { firstTimestamp: "", lastTimestamp: "", levels: {}, sources: {}, formats: {} },
+      rows: [],
+    });
+    expect(formatCompactLogDocument(document)).toBe("summary rows=0 truncated=false levels= sources=");
+  });
+
+  it("links refs to their rows, preferring refs passed with the input", () => {
+    const rows = parseRecentLogs(
+      ["2026-04-12T09:00:00.00+0700 [APP/PROC/WEB/0] OUT first line", routerLine].join("\n"),
+    );
+    const optionRefs = [{ rowId: 2, ref: "abc123ef:2" }];
+
+    const fromOptions = buildCompactLogDocument({ rows }, { refs: optionRefs });
+    const fromInput = buildCompactLogDocument({ rows, refs: [{ rowId: 1, ref: "def456ab:1" }] }, { refs: optionRefs });
+
+    expect(fromOptions.rows.map((row) => row.ref)).toEqual([undefined, "abc123ef:2"]);
+    expect(fromInput.rows.map((row) => row.ref)).toEqual(["def456ab:1", undefined]);
+    expect(formatCompactRows(fromOptions.rows).split("\n")).toEqual([
+      "#1 09:00:00 info APP logger=app message=first line",
+      "#2 09:00:01 info RTR ref=abc123ef:2 logger=rtr request=GET /health status=200 latency=2 ms " +
+        "tenant=tenant-001 clientIp=203.0.113.7 requestId=corr-001",
+    ]);
+  });
+
+  it("omits the logger and message of rows that carry neither and names a blank source", () => {
+    const rows = parseRecentLogs("2026-04-12T09:00:00.00+0700 [APP/PROC/WEB/0] OUT placeholder").map((row) => ({
+      ...row,
+      source: "",
+      logger: "",
+      message: "",
+    }));
+
+    const compact = compactLogRows(rows);
+
+    expect(compact).toEqual([{ id: 1, time: "09:00:00", level: "info", source: "source" }]);
+    expect(formatCompactRows(compact)).toBe("#1 09:00:00 info source");
+  });
+});

@@ -121,6 +121,9 @@ test("rows keep every mapped field through the _source restriction search sends"
       spanId: "",
       method: "",
       path: "",
+      // Written as null rather than dropped, so router and application rows carry the same keys.
+      responseStatus: null,
+      responseTimeMs: null,
     },
   ]);
 });
@@ -133,3 +136,44 @@ test("a result cut by --limit says so, and an exact fit does not", async () => {
   expect(exact.stderr).not.toContain("matching rows");
   expect(JSON.parse(exact.stdout)).toHaveLength(2);
 });
+
+test("router-row filters narrow search and count to the matching requests", async () => {
+  const objects = await runCli(["search", ...targetArgs(), "--path-prefix", "/ObjectService/", "--format", "json"], env());
+  expect((JSON.parse(objects.stdout) as { id: string }[]).map((row) => row.id).sort()).toEqual(["obj-1", "obj-2"]);
+
+  const slow = await runCli(["search", ...targetArgs(), "--min-response-ms", "100", "--format", "json"], env());
+  expect((JSON.parse(slow.stdout) as { id: string }[]).map((row) => row.id)).toEqual(["rtr-4"]);
+
+  expect((await runCli(["count", ...targetArgs(), "--method", "get"], env())).stdout.trim()).toBe("6");
+  expect((await runCli(["count", ...targetArgs(), "--method", "POST"], env())).stdout.trim()).toBe("0");
+});
+
+test("count --by breaks the plain count down, rows without the field included, and adds up to it", async () => {
+  const total = Number((await runCli(["count", ...targetArgs()], env())).stdout.trim());
+
+  const byApp = JSON.parse((await runCli(["count", ...targetArgs(), "--by", "app", "--format", "json"], env())).stdout) as { APP: string; DOC_COUNT: number }[];
+  expect(byApp).toEqual([
+    { APP: "acme-svc-config", DOC_COUNT: 4 },
+    { APP: "acme-svc-user", DOC_COUNT: 3 },
+    { APP: "acme-svc-object", DOC_COUNT: 2 },
+  ]);
+  expect(byApp.reduce((sum, row) => sum + row.DOC_COUNT, 0)).toBe(total);
+
+  const byLevel = JSON.parse((await runCli(["count", ...targetArgs(), "--by", "level", "--format", "json"], env())).stdout) as unknown[];
+  expect(byLevel).toEqual([
+    { LEVEL: "(none)", DOC_COUNT: 6 },
+    { LEVEL: "error", DOC_COUNT: 2 },
+    { LEVEL: "debug", DOC_COUNT: 1 },
+  ]);
+
+  const byStatus = JSON.parse((await runCli(["count", ...targetArgs(), "--by", "status", "--format", "json"], env())).stdout) as unknown[];
+  expect(byStatus).toEqual([
+    { STATUS: "200", DOC_COUNT: 3 },
+    { STATUS: "500", DOC_COUNT: 3 },
+    { STATUS: "(none)", DOC_COUNT: 3 },
+  ]);
+
+  const cut = await runCli(["count", ...targetArgs(), "--by", "app", "--limit", "1"], env());
+  expect(cut.stderr).toContain("5 more matching rows have other app values");
+});
+
