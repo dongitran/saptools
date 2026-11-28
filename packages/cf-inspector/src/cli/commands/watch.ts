@@ -72,6 +72,10 @@ export async function handleWatch(opts: WatchCommandOptions): Promise<void> {
         commandAbort.abort();
       };
       signal.addEventListener("abort", onSignal, { once: true });
+      if (signal.aborted) {
+        // The signal arrived while the lock, tunnel, or connection was set up.
+        commandAbort.abort();
+      }
       let keepaliveError: unknown;
       void keepalive.failure.catch((error: unknown) => {
         keepaliveError = error;

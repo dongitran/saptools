@@ -352,7 +352,7 @@ test("exception switches pause-on-exceptions off before resuming a line that kee
   }
 });
 
-test("log rejects a --expr that is not a single expression before arming", async () => {
+test("log rejects a --expr that is not a single expression", async () => {
   ensureCliBuilt();
   const fixture = await spawnFrameFixture();
   try {

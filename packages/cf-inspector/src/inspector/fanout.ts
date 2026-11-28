@@ -55,6 +55,7 @@ export class BreakpointFanout {
   private pauseReasons: readonly string[] = [];
   private pendingSetupError: Error | undefined;
   private preserveReadinessErrors = false;
+  private disarmed = false;
 
   public constructor(
     group: InspectorSessionGroup,
@@ -66,6 +67,10 @@ export class BreakpointFanout {
   ) {
     this.pauseReasons = pauseReasons;
     this.detach = group.onSession((session) => {
+      if (this.disarmed) {
+        // The command is finishing; a worker attaching now must not be armed.
+        return;
+      }
       const record: SessionRecord = {
         session,
         handles: [],
@@ -217,6 +222,7 @@ export class BreakpointFanout {
    * the target again in between. `cleanup` reuses these removals.
    */
   public async disarm(): Promise<void> {
+    this.disarmed = true;
     const records = [...this.records.values()];
     for (const record of records) {
       this.startRemovals(record);
@@ -242,12 +248,13 @@ export class BreakpointFanout {
       const counters = clearHitCounters(record.session, hitCountKeys(record.handles));
       return [...record.removals.values(), counters];
     });
-    // Queued right behind the removals rather than after their responses: V8
-    // handles them in order, so a paused isolate resumes a round trip sooner
-    // and cannot stop on a removed breakpoint again.
+    // An isolate already paused is resumed right behind the removals, a round
+    // trip sooner. V8 handles both in order, so it cannot stop on a removed
+    // breakpoint again. A second pass after the removals have settled resumes
+    // an isolate that hit a breakpoint while its removal was still in flight.
     const resuming = this.resumePausedLosers(preservePaused, remaining(deadline));
     await settleWithin(Promise.all(work), remaining(deadline));
-    const resumed = await resuming;
+    const resumed = await resuming + await this.resumePausedLosers(preservePaused, remaining(deadline));
     const attempted = records.reduce((total, record) => total + record.handles.length, 0);
     const cleared = records.reduce((total, record) => total + record.cleared.size, 0);
     return { attempted, cleared, resumed };

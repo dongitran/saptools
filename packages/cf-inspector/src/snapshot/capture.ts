@@ -65,6 +65,41 @@ interface CaptureRun {
   readonly objectGroup: string;
 }
 
+interface CapturePhases {
+  readonly scopes: () => Promise<CapturedScopes | undefined>;
+  readonly captures: () => Promise<readonly CapturedExpression[]>;
+  readonly stack: () => Promise<readonly FrameSnapshot[]>;
+  readonly exception: () => Promise<ExceptionSnapshot | undefined>;
+}
+
+function capturePhases(
+  session: InspectorSession,
+  pause: PauseEvent,
+  top: CallFrameInfo,
+  options: CaptureSnapshotOptions,
+  run: CaptureRun,
+): CapturePhases {
+  const { maxValueLength, objectGroup } = run;
+  const throwOnSideEffect = options.throwOnSideEffect;
+  return {
+    scopes: async () =>
+      options.includeScopes === true ? await captureScopes(session, top, maxValueLength) : undefined,
+    captures: async () => await captureExpressions(session, top.callFrameId, options.captures, {
+      maxValueLength,
+      throwOnSideEffect,
+      objectGroup,
+    }),
+    stack: async () => await walkStack(session, pause.callFrames, {
+      stackDepth: options.stackDepth ?? DEFAULT_STACK_DEPTH,
+      stackCaptures: options.stackCaptures ?? [],
+      maxValueLength,
+      objectGroup,
+      ...(throwOnSideEffect === undefined ? {} : { throwOnSideEffect }),
+    }),
+    exception: async () => await captureException(session, pause, maxValueLength),
+  };
+}
+
 /**
  * Captures scopes, expressions, the stack walk, and the exception. With the
  * V8 side-effect guard on, these reads are independent, so they run
@@ -79,49 +114,20 @@ async function capturePausedFrame(
   options: CaptureSnapshotOptions,
   run: CaptureRun,
 ): Promise<PausedFrameParts> {
-  const { maxValueLength, objectGroup } = run;
-  const scopes = async (): Promise<CapturedScopes | undefined> =>
-    options.includeScopes === true ? await captureScopes(session, top, maxValueLength) : undefined;
-  const captures = async (): Promise<readonly CapturedExpression[]> => await captureExpressions(
-    session,
-    top.callFrameId,
-    options.captures,
-    { maxValueLength, throwOnSideEffect: options.throwOnSideEffect, objectGroup },
-  );
-  const stack = async (): Promise<readonly FrameSnapshot[]> => await walkStack(session, pause.callFrames, {
-    stackDepth: options.stackDepth ?? DEFAULT_STACK_DEPTH,
-    stackCaptures: options.stackCaptures ?? [],
-    maxValueLength,
-    objectGroup,
-    ...(options.throwOnSideEffect === undefined
-      ? {}
-      : { throwOnSideEffect: options.throwOnSideEffect }),
-  });
-  const exception = async (): Promise<ExceptionSnapshot | undefined> =>
-    await captureException(session, pause, maxValueLength);
+  const phases = capturePhases(session, pause, top, options, run);
   if (options.throwOnSideEffect === true) {
-    const [scopeResult, captureResult, stackResult, exceptionResult] = await Promise.all([
-      scopes(),
-      captures(),
-      stack(),
-      exception(),
+    const [scopes, captures, stack, exception] = await Promise.all([
+      phases.scopes(),
+      phases.captures(),
+      phases.stack(),
+      phases.exception(),
     ]);
-    return {
-      topFrame: frameWithScopes(top, scopeResult),
-      captures: captureResult,
-      stack: stackResult,
-      exception: exceptionResult,
-    };
+    return { topFrame: frameWithScopes(top, scopes), captures, stack, exception };
   }
-  const scopeResult = await scopes();
-  const captureResult = await captures();
-  const stackResult = await stack();
-  return {
-    topFrame: frameWithScopes(top, scopeResult),
-    captures: captureResult,
-    stack: stackResult,
-    exception: await exception(),
-  };
+  const scopes = await phases.scopes();
+  const captures = await phases.captures();
+  const stack = await phases.stack();
+  return { topFrame: frameWithScopes(top, scopes), captures, stack, exception: await phases.exception() };
 }
 
 function frameWithScopes(top: CallFrameInfo, scopes: CapturedScopes | undefined): FrameSnapshot {

@@ -495,20 +495,75 @@ describe("BreakpointFanout", () => {
     expect(worker.calls.filter((method) => method === "Debugger.removeBreakpoint")).toHaveLength(1);
   });
 
-  it("still clears breakpoints that were registered after an earlier disarm", async () => {
+  it("does not arm a session that attaches after the fan-out was disarmed", async () => {
     const group = new FakeGroup();
     const main = fakeSession({ kind: "main" }, "bp-main");
     group.add(main.session);
-    const fanout = new BreakpointFanout(group, async (session) => ({
+    const setup = vi.fn(async (session: InspectorSession) => ({
       handles: [breakpoint(session.target.id)],
     }));
+    const fanout = new BreakpointFanout(group, setup);
     await fanout.ready();
     await fanout.disarm();
     const late = fakeSession({ kind: "worker", workerId: "14" }, "bp-late");
     group.add(late.session);
     const cleanup = await fanout.cleanup();
-    expect(cleanup).toMatchObject({ attempted: 2, cleared: 2 });
-    expect(late.calls).toContain("Debugger.removeBreakpoint");
+    expect(setup).toHaveBeenCalledTimes(1);
+    expect(cleanup).toMatchObject({ attempted: 1, cleared: 1 });
+    expect(late.calls).toEqual([]);
+  });
+
+  it("resumes an isolate that paused while the breakpoint removals were still in flight", async () => {
+    const group = new FakeGroup();
+    const main = fakeSession({ kind: "main" }, "bp-main");
+    const send = main.session.client.send.bind(main.session.client);
+    main.session.client.send = async <TResult = unknown>(
+      method: string,
+      params?: Record<string, unknown>,
+    ): Promise<TResult> => {
+      const answer = await send<TResult>(method, params);
+      if (method === "Debugger.removeBreakpoint") {
+        // The line was hit once more before V8 handled the removal.
+        main.pause();
+      }
+      return answer;
+    };
+    group.add(main.session);
+    const fanout = new BreakpointFanout(group, async () => ({ handles: [breakpoint("bp-main")] }));
+    await fanout.ready();
+    const cleanup = await fanout.cleanup();
+    expect(cleanup).toMatchObject({ attempted: 1, cleared: 1, resumed: 1 });
+    expect(main.calls).toEqual(["Debugger.removeBreakpoint", "Debugger.resume"]);
+    expect(main.session.debuggerState.paused).toBe(false);
+  });
+
+  it("sends the resume of an already paused isolate before the removal answers arrive", async () => {
+    const group = new FakeGroup();
+    const main = fakeSession({ kind: "main" }, "bp-main");
+    let answerRemoval: () => void = (): void => undefined;
+    const send = main.session.client.send.bind(main.session.client);
+    main.session.client.send = async <TResult = unknown>(
+      method: string,
+      params?: Record<string, unknown>,
+    ): Promise<TResult> => {
+      const answer = send<TResult>(method, params);
+      if (method === "Debugger.removeBreakpoint") {
+        await new Promise<void>((resolveRemoval) => {
+          answerRemoval = resolveRemoval;
+        });
+      }
+      return await answer;
+    };
+    group.add(main.session);
+    const fanout = new BreakpointFanout(group, async () => ({ handles: [breakpoint("bp-main")] }));
+    await fanout.ready();
+    main.pause();
+    const cleanup = fanout.cleanup();
+    await vi.waitFor(() => {
+      expect(main.calls).toEqual(["Debugger.removeBreakpoint", "Debugger.resume"]);
+    });
+    answerRemoval();
+    await expect(cleanup).resolves.toMatchObject({ cleared: 1, resumed: 1 });
   });
 
   it("removes hit counters for breakpoints that used one", async () => {

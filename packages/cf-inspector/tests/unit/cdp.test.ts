@@ -58,11 +58,11 @@ describe("CdpClient", () => {
     client.dispose();
   });
 
-  it("reports when the next response of any request arrives", async () => {
+  it("reports when the first answer to a request sent after the wait started arrives", async () => {
     const { client, transport } = await connect();
+    const nextResponse = client.nextResponseAt();
     const first = client.send("Debugger.removeBreakpoint");
     const second = client.send("Debugger.resume");
-    const nextResponse = client.nextResponseAt();
     const [firstSent, secondSent] = transport.sent.map((raw) => JSON.parse(raw) as { id: number });
     const before = performance.now();
     transport.receive({ id: firstSent?.id, result: {} });
@@ -74,14 +74,35 @@ describe("CdpClient", () => {
     client.dispose();
   });
 
-  it("ignores events and answers to unknown ids when waiting for the next response", async () => {
+  it("ignores answers to requests that were sent before the wait started", async () => {
     const { client, transport } = await connect();
-    const pending = client.send("Debugger.resume");
+    const earlier = client.send("NodeWorker.sendMessageToWorker");
     let settled = false;
     const nextResponse = client.nextResponseAt().then((at) => {
       settled = true;
       return at;
     });
+    const later = client.send("Debugger.resume");
+    const [earlierSent, laterSent] = transport.sent.map((raw) => JSON.parse(raw) as { id: number });
+    transport.receive({ id: earlierSent?.id, result: {} });
+    await earlier;
+    await Promise.resolve();
+    expect(settled).toBe(false);
+    const before = performance.now();
+    transport.receive({ id: laterSent?.id, result: {} });
+    await later;
+    expect(await nextResponse).toBeGreaterThanOrEqual(before);
+    client.dispose();
+  });
+
+  it("ignores events and answers to unknown ids when waiting for the next response", async () => {
+    const { client, transport } = await connect();
+    let settled = false;
+    const nextResponse = client.nextResponseAt().then((at) => {
+      settled = true;
+      return at;
+    });
+    const pending = client.send("Debugger.resume");
     transport.receive({ method: "Debugger.resumed", params: {} });
     transport.receive({ id: 999, result: {} });
     await Promise.resolve();

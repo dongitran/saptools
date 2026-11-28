@@ -179,20 +179,27 @@ test("A breakpoint bound by one isolate is not reported as unbound by the others
   }
 });
 
-test("watch and log report a location that no isolate binds exactly once", async () => {
+test("snapshot, watch, and log report a location that no isolate binds exactly once", async () => {
   ensureCliBuilt();
   const fixture = await spawnFixture({ fixturePath: HOST_FIXTURE, readyText: "thread-host ready" });
   const port = fixture.port.toString();
   const missing = "fixtures/no-such-file.mjs:3";
   try {
     const runs = [
-      ["watch", "--port", port, "--bp", missing, "--capture", "1", "--duration", "1", "--timeout", "1"],
-      ["log", "--port", port, "--at", missing, "--expr", "1", "--duration", "1"],
+      { args: ["snapshot", "--port", port, "--bp", missing, "--capture", "1", "--timeout", "1"], exits: "BREAKPOINT_NOT_HIT" },
+      { args: ["watch", "--port", port, "--bp", missing, "--capture", "1", "--duration", "1", "--timeout", "1"], exits: "cleanly" },
+      { args: ["log", "--port", port, "--at", missing, "--expr", "1", "--duration", "1"], exits: "cleanly" },
     ];
-    for (const args of runs) {
+    for (const { args, exits } of runs) {
+      const label = args[0] ?? "";
       const result = await runCli(args, 45_000);
-      expect(result.exitCode, `${args[0] ?? ""} stderr: ${result.stderr}`).toBe(0);
-      expect(result.stderr.match(/no-such-file\.mjs:3 did not bind/g), `${args[0] ?? ""} stderr`).toHaveLength(1);
+      if (exits === "cleanly") {
+        expect(result.exitCode, `${label} stderr: ${result.stderr}`).toBe(0);
+      } else {
+        expect(result.exitCode, `${label} stderr: ${result.stderr}`).not.toBe(0);
+        expect(result.stderr, `${label} stderr`).toContain(exits);
+      }
+      expect(result.stderr.match(/no-such-file\.mjs:3 did not bind/g), `${label} stderr`).toHaveLength(1);
     }
   } finally {
     await fixture.close();

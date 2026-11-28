@@ -348,13 +348,27 @@ describe("initial arming warnings", () => {
   const bound: BreakpointHandle = { ...unbound, breakpointId: "bp-b", resolvedLocations: [{ scriptId: "s", lineNumber: 3 }] };
 
   it("reports only after every session attached at start has armed", () => {
+    const outputs: string[] = [];
     const output = captureStderr(() => {
       const warnings = new InitialArmingWarnings();
       warnings.expect(sessionA);
       warnings.expect(sessionB);
       warnings.completeRegistration();
       warnings.settle(sessionA, unbound);
-      expect(writeErrorSpy).not.toHaveBeenCalled();
+      outputs.push(writeErrorSpy.mock.calls.flat().join(""));
+      warnings.settle(sessionB, { ...unbound, breakpointId: "bp-b" });
+    });
+    expect(outputs[0]).toBe("");
+    expect(output.match(/src\/worker\.js:4 did not bind/g)).toHaveLength(1);
+  });
+
+  it("stays silent when the last initial session binds the location", () => {
+    const output = captureStderr(() => {
+      const warnings = new InitialArmingWarnings();
+      warnings.expect(sessionA);
+      warnings.expect(sessionB);
+      warnings.completeRegistration();
+      warnings.settle(sessionA, unbound);
       warnings.settle(sessionB, bound);
     });
     expect(output).toBe("");

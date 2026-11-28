@@ -6,7 +6,11 @@ import {
   resume,
   setPauseOnExceptions,
 } from "../../inspector/index.js";
-import type { InspectorSession, PauseOnExceptionsState } from "../../inspector/index.js";
+import type {
+  InspectorSession,
+  InspectorSessionGroup,
+  PauseOnExceptionsState,
+} from "../../inspector/index.js";
 import { parseRemoteRoot } from "../../pathMapper.js";
 import { captureSnapshot } from "../../snapshot/capture.js";
 import { DEFAULT_MAX_VALUE_LENGTH } from "../../snapshot/values.js";
@@ -85,16 +89,7 @@ async function runExceptionCommand(
       await setPauseOnExceptions(session, command.state);
       return { handles: [] };
     }, ["exception", "promiseRejection"]);
-    const disarmed = new Set<InspectorSession>();
-    // Sends `none` to every session not handled yet, without waiting first,
-    // so a caller can queue it ahead of Debugger.resume.
-    const disarm = async (): Promise<void> => {
-      const pending = group.list().filter((session) => !disarmed.has(session));
-      for (const session of pending) {
-        disarmed.add(session);
-      }
-      await Promise.all(pending.map(disablePauseOnExceptionsBestEffort));
-    };
+    const disarm = pauseOnExceptionsDisarmer(group);
     let winner: InspectorSession | undefined;
     let preserveWinner = false;
     try {
@@ -162,6 +157,22 @@ async function resumeAfterException(
     );
     return withPausedDuration(snapshot, null);
   }
+}
+
+/**
+ * Returns a function that switches pause-on-exceptions off on every session
+ * of the group not handled yet. The requests are written before anything is
+ * awaited, so a caller can queue them ahead of Debugger.resume.
+ */
+function pauseOnExceptionsDisarmer(group: InspectorSessionGroup): () => Promise<void> {
+  const disarmed = new Set<InspectorSession>();
+  return async (): Promise<void> => {
+    const pending = group.list().filter((session) => !disarmed.has(session));
+    for (const session of pending) {
+      disarmed.add(session);
+    }
+    await Promise.all(pending.map(disablePauseOnExceptionsBestEffort));
+  };
 }
 
 async function disablePauseOnExceptionsBestEffort(session: InspectorSession): Promise<void> {

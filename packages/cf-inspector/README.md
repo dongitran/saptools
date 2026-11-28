@@ -307,7 +307,7 @@ best effort, and a counter created inside a `vm` context stays there.
 `--hit-count`: `this`, `arguments`, and locals refer to the frame. With
 `--hit-count`, the condition is embedded in generated code and must be a single
 expression, so a statement or a trailing `;` is rejected with
-`INVALID_EXPRESSION` before anything is armed.
+`INVALID_EXPRESSION` before any breakpoint is set.
 
 If the target pauses somewhere else first, for example another debugger's
 breakpoint or a `debugger;` statement, `snapshot` does not resume it by default.
@@ -637,8 +637,8 @@ object previews, which keeps responses for arrays of objects two to three times 
 breakpoint, pass it to `clearHitCounters(session, [key])` to delete the counter from the inspectee.
 `buildLogpointCondition` reports through the binding named by `LOGPOINT_BINDING_NAME`: register it
 with `Runtime.addBinding` and read `Runtime.bindingCalled`, or let `streamLogpoint` do both. Its
-payload is JSON, `{ "s": tag, "t": epochMs, "v": text }`, or `{ "s", "t", "e": message }` when the
-expression threw.
+payload is JSON, `{ "s": tag, "t": epochMs, "v": text }`, where `v` is left out when the value has
+no JSON form (such as `undefined`), or `{ "s", "t", "e": message }` when the expression threw.
 
 Programmatic Cloud Foundry tunnels can select the same process instance and Node PID used for both
 the remote signal and SSH forwarding:

@@ -168,8 +168,12 @@ test("SIGTERM cleanup releases the target lock", async () => {
   ], env);
   try {
     await waitForLock(stateRoot);
+    const signalledAt = Date.now();
     first.child.kill("SIGTERM");
     await first.result;
+    // The signal lands before watch is connected; it must still stop the
+    // command instead of being lost until --duration runs out.
+    expect(Date.now() - signalledAt).toBeLessThan(10_000);
     const replacement = await runCli(
       ["eval", "--port", fixture.port.toString(), "--expr", "process.pid"],
       10_000,

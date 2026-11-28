@@ -24,8 +24,9 @@
 - User code that is embedded in generated code is validated as the single
   expression it must be. A statement such as `m;` used to pass validation and
   then silently disable the logpoint or hit-count condition; it is now rejected
-  with `INVALID_EXPRESSION` before anything is armed. An object-literal `--expr`
-  such as `{ id: user.id }` used to be rejected and now works.
+  with `INVALID_EXPRESSION` before any breakpoint is set. A multi-property
+  object literal such as `--expr '{ id: user.id, name: user.name }'` used to be
+  rejected and now works.
 - `snapshot` and `watch` `--hit-count` counters use a key that is new for every
   run. Before, a second run on the same `file:line` reused the first run's
   counter and paused too early. All hit counters, including those of `log`, are
@@ -46,6 +47,9 @@
     the request times out a minute later.
   - `eval` no longer streams every loaded script and the console history
     before it evaluates.
+- `watch` no longer ignores a SIGINT or SIGTERM that arrives while it is still
+  connecting. Before, the signal was lost and `watch` ran until `--duration`
+  ran out.
 - The "did not bind to any loaded script" warning is printed once per location,
   and only when no isolate attached at start bound it. Before, it was printed
   for every worker that does not load the file.
@@ -57,7 +61,8 @@
   of `console.log`.
   - Register the binding with `Runtime.addBinding` and read
     `Runtime.bindingCalled`; `streamLogpoint` does both.
-  - The payload is JSON: `{ "s": tag, "t": epochMs, "v": text }`, or
+  - The payload is JSON: `{ "s": tag, "t": epochMs, "v": text }`, where `v`
+    is left out when the value has no JSON form (such as `undefined`), or
     `{ "s", "t", "e": message }` when the expression threw.
   - Without the binding, every evaluation throws and nothing is reported.
 - Captures, stack captures, scopes, and the exception value are read
@@ -75,7 +80,10 @@
   binding is registered in the same round trip as its breakpoint. The worker
   sessions of a fan-out close in parallel instead of one after another.
 - Breakpoint cleanup sends the resume of a paused isolate right behind the
-  breakpoint removals instead of waiting for their answers.
+  breakpoint removals instead of waiting for their answers. Once the removals
+  are answered, it checks again, so an isolate that hit a breakpoint while its
+  removal was in flight is resumed too. A worker that attaches after the
+  breakpoints were removed is no longer armed.
 - Cleanup also sends one `Runtime.evaluate` per isolate that used
   `--hit-count`, to remove the counters. This is best effort: a counter created
   inside a `vm` context stays there.
