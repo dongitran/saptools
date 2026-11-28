@@ -29,21 +29,25 @@ async function loadSuggestionCatalogObjects(
   }
 }
 
+// 266/274 carry the older "LOB type is not allowed in ORDER BY clause" wording;
+// HANA Cloud raises 264 `invalid datatype: "C" LOB type in ORDER BY clause`
+// (also GROUP BY and "distinct select").
+const LOB_SORT_OR_GROUP_CODES = new Set([264, 266, 274]);
+const LOB_SORT_OR_GROUP_PATTERN =
+  /LOB type (?:is not allowed )?in (?:ORDER BY|GROUP BY|distinct select) clause/i;
+
 function isLobSortOrGroupError(error: unknown): boolean {
   const code = databaseCode(error);
-  if (code !== 266 && code !== 274) {
+  if (code === undefined || !LOB_SORT_OR_GROUP_CODES.has(code)) {
     return false;
   }
-  return (
-    error instanceof QueryError &&
-    /LOB type is not allowed in (?:ORDER BY|GROUP BY) clause/i.test(error.message)
-  );
+  return error instanceof QueryError && LOB_SORT_OR_GROUP_PATTERN.test(error.message);
 }
 
 function printLobSortOrGroupHint(): void {
   const lines = [
-    `${CLI_NAME}: HANA cannot ORDER BY or GROUP BY NCLOB/CLOB/BLOB columns directly.`,
-    `${CLI_NAME}: Remove the LOB column from ORDER BY/GROUP BY or wrap it as TO_VARCHAR(<column>).`,
+    `${CLI_NAME}: HANA cannot ORDER BY or GROUP BY NCLOB/CLOB/BLOB columns directly, or use them in SELECT DISTINCT.`,
+    `${CLI_NAME}: Remove the LOB column from ORDER BY/GROUP BY/DISTINCT or wrap it as TO_VARCHAR(<column>).`,
   ];
   process.stderr.write(`${lines.join("\n")}\n`);
 }

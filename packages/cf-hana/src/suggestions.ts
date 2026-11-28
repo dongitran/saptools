@@ -201,12 +201,46 @@ function firstNameFromText(text: string): MissingObjectName | undefined {
   return undefined;
 }
 
+const CLOUD_MISSING_OBJECT_PATTERN = /could\s+not\s+find\s+(?:table\/view|table|view|object)\s/i;
+const CLOUD_SCHEMA_MARKER = " in schema ";
+const CLOUD_POSITION_SUFFIX_PATTERN = /:\s*line\s+\d/i;
+
+/**
+ * HANA Cloud reports error 259 as `invalid table name:  Could not find
+ * table/view <name> in schema <schema>: line 1 col 15 (at pos 14)`, printing
+ * both names raw (unquoted, case preserved, spaces kept). Plain string slicing
+ * keeps this linear on any input.
+ */
+function missingObjectFromCloudWording(message: string): MissingObjectName | undefined {
+  const prefix = CLOUD_MISSING_OBJECT_PATTERN.exec(message);
+  if (prefix === null) {
+    return undefined;
+  }
+  const rest = message.slice(prefix.index + prefix[0].length);
+  const markerIndex = rest.lastIndexOf(CLOUD_SCHEMA_MARKER);
+  if (markerIndex === -1) {
+    return undefined;
+  }
+  const name = rest.slice(0, markerIndex).trim();
+  const afterMarker = rest.slice(markerIndex + CLOUD_SCHEMA_MARKER.length);
+  const suffixIndex = afterMarker.search(CLOUD_POSITION_SUFFIX_PATTERN);
+  const schema = (suffixIndex === -1 ? afterMarker : afterMarker.slice(0, suffixIndex)).trim();
+  if (name.length === 0 || schema.length === 0) {
+    return undefined;
+  }
+  return { schema, name };
+}
+
 export function extractMissingObjectNameFromError(error: unknown): MissingObjectName | undefined {
   if (!(error instanceof QueryError)) {
     return undefined;
   }
 
   const message = error.message;
+  const cloudWording = missingObjectFromCloudWording(message);
+  if (cloudWording !== undefined) {
+    return cloudWording;
+  }
   const invalidName = /invalid\s+(?:table|view|object)\s+name\s*:?\s*(.+)$/i.exec(message);
   if (invalidName?.[1] !== undefined) {
     return firstNameFromText(invalidName[1]);

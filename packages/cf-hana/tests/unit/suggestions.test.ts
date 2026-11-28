@@ -43,6 +43,42 @@ describe("invalid catalog object suggestions", () => {
   });
 
   it.each([
+    [
+      "invalid table name:  Could not find table/view ORDER_ITEM in schema APP_SCHEMA: line 1 col 15 (at pos 14)",
+      { schema: "APP_SCHEMA", name: "ORDER_ITEM" },
+    ],
+    [
+      "invalid table name:  Could not find table/view order_items in schema APP_SCHEMA: line 1 col 15 (at pos 14)",
+      { schema: "APP_SCHEMA", name: "order_items" },
+    ],
+    [
+      "invalid table name:  Could not find table/view Order Items in schema App Schema: line 1 col 15 (at pos 14)",
+      { schema: "App Schema", name: "Order Items" },
+    ],
+    [
+      "invalid table name: Could not find table/view ORDER_ITEM in schema APP_SCHEMA",
+      { schema: "APP_SCHEMA", name: "ORDER_ITEM" },
+    ],
+  ])("extracts the object and schema from HANA Cloud wording: %s", (message, expected) => {
+    const error = new QueryError(message, { sqlState: "HY000", databaseCode: 259 });
+
+    expect(isInvalidCatalogObjectError(error)).toBe(true);
+    expect(extractMissingObjectNameFromError(error)).toEqual(expected);
+  });
+
+  it("ranks the intended object first for a HANA Cloud missing-object error", () => {
+    const requested = extractMissingObjectNameFromError(
+      new QueryError(
+        "invalid table name:  Could not find table/view STATUS_ITEMS_ARCHIVE in schema APP_SCHEMA: line 1 col 15 (at pos 14)",
+        { sqlState: "HY000", databaseCode: 259 },
+      ),
+    );
+
+    expect(requested).toBeDefined();
+    expect(rankCatalogSuggestions(requested ?? { name: "" }, candidates)[0]?.name).toBe("STATUS_ITEM");
+  });
+
+  it.each([
     ["select *\n\n\n From \n\n MISSING_TABLE\n where ID = ?", "MISSING_TABLE", undefined],
     ["SELECT t.ID FROM /* leading table comment */ APP_SCHEMA.MISSING_TABLE t WHERE t.STATUS = 'FROM nope'", "MISSING_TABLE", "APP_SCHEMA"],
     ["UPDATE\n APP_SCHEMA\n .\n MISSING_TABLE\nSET STATUS = ? WHERE ID = ?", "MISSING_TABLE", "APP_SCHEMA"],

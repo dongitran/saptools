@@ -81,7 +81,11 @@ export async function listCatalogObjects(
   }));
 }
 
-/** List the columns of a table, ordered by position. */
+/**
+ * List the columns of a table or view, ordered by position. HANA describes a
+ * view's columns only in `SYS.VIEW_COLUMNS`; a table and a view cannot share a
+ * name inside one schema, so the union never returns both.
+ */
 export async function listColumns(
   connection: Connection,
   schema: string,
@@ -89,8 +93,10 @@ export async function listColumns(
 ): Promise<readonly ColumnInfo[]> {
   const result = await connection.query<ColumnRow>(
     "SELECT COLUMN_NAME, DATA_TYPE_NAME, LENGTH, SCALE, IS_NULLABLE, POSITION " +
-      "FROM SYS.TABLE_COLUMNS WHERE SCHEMA_NAME = ? AND TABLE_NAME = ? ORDER BY POSITION",
-    [schema, table],
+      "FROM SYS.TABLE_COLUMNS WHERE SCHEMA_NAME = ? AND TABLE_NAME = ? UNION ALL " +
+      "SELECT COLUMN_NAME, DATA_TYPE_NAME, LENGTH, SCALE, IS_NULLABLE, POSITION " +
+      "FROM SYS.VIEW_COLUMNS WHERE SCHEMA_NAME = ? AND VIEW_NAME = ? ORDER BY POSITION",
+    [schema, table, schema, table],
     { autoLimit: false },
   );
   return result.rows.map((row) => ({
