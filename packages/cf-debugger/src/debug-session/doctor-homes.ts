@@ -1,3 +1,4 @@
+import type { Dirent } from "node:fs";
 import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 
@@ -48,7 +49,14 @@ export async function discoverOrphanHomes(
     return { candidates: [], warnings: [] };
   }
   const claimed = new Set(sessions.map((session) => session.sessionId));
-  const entries = await readdir(root, { withFileTypes: true });
+  let entries: Dirent[];
+  try {
+    entries = await readdir(root, { withFileTypes: true });
+  } catch (error: unknown) {
+    // Unreadable homes are reported rather than thrown, so doctor still covers everything else.
+    const detail = error instanceof Error ? error.message : String(error);
+    return { candidates: [], warnings: [`Could not read CF homes at ${root}: ${detail}`] };
+  }
   const candidates = entries
     .filter((entry) => !entry.isDirectory() || !claimed.has(entry.name))
     .sort((left, right) => left.name.localeCompare(right.name))

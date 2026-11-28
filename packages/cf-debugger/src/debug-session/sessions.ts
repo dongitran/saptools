@@ -37,6 +37,8 @@ export interface StopDebuggerResult extends ActiveSession {
   readonly pending: boolean;
   readonly forced: boolean;
   readonly warning?: string;
+  /** True when the record was removed but its owned, credential-bearing CF home could not be. */
+  readonly homeRetained?: boolean;
 }
 
 export interface StopAllOutcome {
@@ -215,6 +217,7 @@ async function removeOwnedSession(
     pending: false,
     forced,
     ...(resultWarning === undefined ? {} : { warning: resultWarning }),
+    ...(cleanup.homeStatus === "retained" ? { homeRetained: true } : {}),
   };
 }
 

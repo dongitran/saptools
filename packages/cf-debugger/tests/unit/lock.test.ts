@@ -1,9 +1,12 @@
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { chmod, mkdtemp, readdir, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
+import { readProcessIdentity } from "../../src/debug-session/process-identity.js";
 import { withFileLock } from "../../src/lock.js";
 
 describe("withFileLock", () => {
@@ -91,7 +94,9 @@ describe("withFileLock", () => {
       ),
     ).rejects.toMatchObject({
       code: "STATE_LOCK_TIMEOUT",
-      message: expect.stringContaining("local filesystem"),
+      message: expect.stringMatching(
+        new RegExp(`held by PID ${process.pid.toString()} on ${hostname()}.*local filesystem`),
+      ),
     });
 
     releaseLock();
@@ -135,6 +140,46 @@ describe("withFileLock", () => {
       timeoutMs: 500,
     })).resolves.toBe("recovered");
   });
+
+  it.runIf(process.platform === "linux")(
+    "reclaims a lock whose owner exited but was never reaped",
+    async () => {
+      // `setsid` exits at once and its parent has exec'd into `sleep`, so it stays a zombie: its PID
+      // and start-time identity still answer, yet it can never release the lock.
+      const parent = spawn("sh", ["-c", "setsid sleep 0 & echo $!; exec sleep 5"], {
+        stdio: ["ignore", "pipe", "ignore"],
+      });
+      try {
+        const [chunk] = (await once(parent.stdout, "data")) as [Buffer];
+        const zombiePid = Number.parseInt(chunk.toString("utf8").trim(), 10);
+        for (let attempt = 0; attempt < 40; attempt += 1) {
+          const procStat = await readFile(`/proc/${zombiePid.toString()}/stat`, "utf8").catch(() => "");
+          if (procStat.slice(procStat.lastIndexOf(")") + 2).startsWith("Z")) {
+            break;
+          }
+          await new Promise<void>((resolve) => {
+            setTimeout(resolve, 50);
+          });
+        }
+        const lockPath = join(tempDir, "zombie-owner.lock");
+        const processIdentity = await readProcessIdentity(zombiePid);
+        await writeFile(lockPath, JSON.stringify({
+          hostname: hostname(),
+          pid: zombiePid,
+          ...(processIdentity === undefined ? {} : { processIdentity }),
+          token: "zombie-owner",
+          version: "1",
+        }), "utf8");
+
+        await expect(withFileLock(lockPath, async (): Promise<string> => "recovered", {
+          pollMs: 5,
+          timeoutMs: 1_000,
+        })).resolves.toBe("recovered");
+      } finally {
+        parent.kill("SIGKILL");
+      }
+    },
+  );
 
   it("recovers when a killed writer left both the lock and its recovery lock empty", async () => {
     const lockPath = join(tempDir, "empty-pair.lock");

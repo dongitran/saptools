@@ -162,7 +162,8 @@ Run live CF tunnel/debug commands directly when the task needs current runtime e
 ### SSH errors in Mode 1
 
 The auto-tunnel needs SSH to the app. `cf-inspector` never enables SSH or restarts an app, and it
-has no `--allow-ssh-enable-restart` flag.
+has no `--allow-ssh-enable-restart` flag. cf-inspector 0.9.3 prints these cf-debugger failures as
+`Error: <message>` without the code, so recognize them by the message text shown in parentheses.
 
 - `SSH_NOT_ENABLED` (`SSH is disabled for <app>`): the app's own SSH flag is off while the space
   still allows SSH. Enabling it needs a restart, which interrupts the app for everyone using it, so
@@ -176,12 +177,28 @@ has no `--allow-ssh-enable-restart` flag.
   `cf login` prompts for credentials. Without a terminal, run `cf api <api>`, then `cf auth` with
   `CF_USERNAME` and `CF_PASSWORD` set in its environment, then `cf target -o <org> -s <space>`,
   and then the two commands.
-- `SSH_POLICY_DISABLED`: a space or platform policy blocks SSH. Do not enable or restart anything;
-  a space or org manager has to allow SSH for the space.
+- `SSH_POLICY_DISABLED` (`SSH is disabled for space <space>` or `… for the whole Cloud Foundry
+  platform`): a space or platform policy blocks SSH. Do not enable or restart anything; a space or
+  org manager has to allow SSH for the space.
 - `SSH_PERMISSION_DENIED` (`CF SSH permission was denied`): `cf ssh-enabled` already reports SSH
   as enabled (or could not verify it), so enabling it again does not help. Check that the user has
   the Space Developer role and that the space allows SSH. Suggest a restart only if SSH was
   enabled after the app last started, and only with the user's approval.
+- `SSH_STATE_UNKNOWN` (`cf ssh-enabled reported SSH as disabled for <app> without naming …` or
+  `Could not verify whether SSH is enabled for <app>`): nothing was changed, because the CLI could
+  not tell whether the app, its space, or the platform disables SSH (CF CLI v6 never says). Check
+  the space with the `cf space-ssh-allowed` command the message prints, or use CF CLI v7 or newer,
+  and ask the user before enabling SSH or restarting the app.
+
+### Tunnels left behind by Mode 1
+
+In cf-inspector 0.9.3, a Mode 1 command that a signal ends cleans up nothing. That happens when its
+terminal closes (`SIGHUP`) or on a second `Ctrl+C`, for any command, and already on the first
+`Ctrl+C` or a `SIGTERM` for `attach`, `check-breakpoint`, `eval`, `list-scripts`, and
+`list-targets`. Its cf-debugger tunnel keeps running, and its session record
+and credential-bearing `CF_HOME` stay on disk. The next Mode 1 run for the same app reuses that
+tunnel and does not remove it either. Find it with `cf-debugger list` and remove it with
+`cf-debugger stop --session-id <id>` once the debugging is done.
 
 ## Breakpoints And Mapping
 

@@ -4,7 +4,7 @@ import { existsSync } from "node:fs";
 import { expect, test } from "@playwright/test";
 
 import { readState, startCli, stopCli, waitForCliExit } from "./cli-helpers.js";
-import { discoverDebugTarget } from "./discovery.js";
+import { LIVE_TARGETS_NOT_CHOSEN, discoverDebugTarget, liveTargetsChosen } from "./discovery.js";
 import { CLI_PATH, buildEnv, canConnect, cleanupHome, createIsolatedHome, readLiveCreds } from "./helpers.js";
 
 async function runCliCommand(
@@ -30,6 +30,7 @@ test("refuses a duplicate start for the same app while one is running", async ()
   expect(existsSync(CLI_PATH)).toBe(true);
   const creds = readLiveCreds();
   test.skip(!creds, "SAP_EMAIL / SAP_PASSWORD not set — skipping");
+  test.skip(!liveTargetsChosen(), LIVE_TARGETS_NOT_CHOSEN);
   if (!creds) {
     return;
   }
@@ -105,6 +106,7 @@ test("stop CLI can terminate one active session by session id", async () => {
   expect(existsSync(CLI_PATH)).toBe(true);
   const creds = readLiveCreds();
   test.skip(!creds, "SAP_EMAIL / SAP_PASSWORD not set — skipping");
+  test.skip(!liveTargetsChosen(), LIVE_TARGETS_NOT_CHOSEN);
   if (!creds) {
     return;
   }
@@ -175,6 +177,7 @@ test("list and status CLI commands report active sessions", async () => {
   expect(existsSync(CLI_PATH)).toBe(true);
   const creds = readLiveCreds();
   test.skip(!creds, "SAP_EMAIL / SAP_PASSWORD not set — skipping");
+  test.skip(!liveTargetsChosen(), LIVE_TARGETS_NOT_CHOSEN);
   if (!creds) {
     return;
   }

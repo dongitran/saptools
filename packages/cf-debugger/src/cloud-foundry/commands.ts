@@ -1,4 +1,9 @@
-import { listKnownRegionKeys, resolveApiEndpoint } from "../regions.js";
+import {
+  canonicalApiEndpoint,
+  listKnownRegionKeys,
+  redactApiEndpoint,
+  resolveApiEndpoint,
+} from "../regions.js";
 import { CfDebuggerError } from "../types.js";
 
 import {
@@ -261,7 +266,9 @@ export function requireCurrentCfRegion(
   }
   throw new CfDebuggerError(
     "CF_TARGET_FAILED",
-    `Current CF API endpoint "${target.apiEndpoint}" does not match a known SAP region. ${instruction}`,
+    // `cf target` prints the endpoint as it was configured, which may carry credentials.
+    `Current CF API endpoint ${JSON.stringify(redactApiEndpoint(target.apiEndpoint))} does not match ` +
+      `a known SAP region. ${instruction}`,
   );
 }
 
@@ -284,16 +291,13 @@ function parseTargetFields(stdout: string): Map<string, string> {
 }
 
 export function regionKeyForApiEndpoint(apiEndpoint: string): string | undefined {
-  const normalized = normalizeApiEndpoint(apiEndpoint);
-  const known = listKnownRegionKeys().find((key) => normalizeApiEndpoint(resolveApiEndpoint(key)) === normalized);
+  const canonical = canonicalApiEndpoint(apiEndpoint);
+  const known = listKnownRegionKeys()
+    .find((key) => canonicalApiEndpoint(resolveApiEndpoint(key)) === canonical);
   if (known !== undefined) {
     return known;
   }
-  return regionKeyFromSapApiEndpoint(normalized);
-}
-
-function normalizeApiEndpoint(apiEndpoint: string): string {
-  return apiEndpoint.trim().replace(/\/+$/, "").toLowerCase();
+  return regionKeyFromSapApiEndpoint(canonical);
 }
 
 export function regionKeyFromSapApiEndpoint(apiEndpoint: string): string | undefined {

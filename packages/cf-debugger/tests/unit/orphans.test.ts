@@ -3,6 +3,7 @@ import {
   mkdir,
   mkdtemp,
   rm,
+  symlink,
   utimes,
   writeFile,
 } from "node:fs/promises";
@@ -14,12 +15,20 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ActiveSession } from "../../src/types.js";
 
 const mocks = vi.hoisted(() => ({
+  cleanupOrphanHome: vi.fn(),
   isOwnedSessionCfHomeDir: vi.fn(),
   readAndPruneActiveSessions: vi.fn(),
+  readSessionSnapshot: vi.fn(),
   saptoolsDir: vi.fn(),
 }));
 
+// doctor's own tests cover how it rechecks a home under the state lock before removing it.
+vi.mock("../../src/debug-session/doctor.js", () => ({
+  cleanupOrphanHome: mocks.cleanupOrphanHome,
+}));
+
 vi.mock("../../src/paths.js", () => ({
+  CF_DEBUGGER_HOMES_DIRNAME: "cf-debugger-homes-v2",
   CF_DEBUGGER_LOCK_FILENAME: "cf-debugger-state-v2.lock",
   CF_DEBUGGER_STATE_FILENAME: "cf-debugger-state-v2.json",
   isOwnedSessionCfHomeDir: mocks.isOwnedSessionCfHomeDir,
@@ -28,6 +37,7 @@ vi.mock("../../src/paths.js", () => ({
 
 vi.mock("../../src/state.js", () => ({
   readAndPruneActiveSessions: mocks.readAndPruneActiveSessions,
+  readSessionSnapshot: mocks.readSessionSnapshot,
 }));
 
 const { pruneAndCleanupOrphans } = await import("../../src/debug-session/orphans.js");
@@ -61,6 +71,100 @@ describe("orphan CF home cleanup", () => {
   beforeEach(async (): Promise<void> => {
     tempDir = await mkdtemp(join(tmpdir(), "cf-debugger-orphans-"));
     mocks.saptoolsDir.mockReturnValue(tempDir);
+    mocks.readSessionSnapshot.mockResolvedValue([]);
+  });
+
+  it("removes an owned home that no record claims once it is no longer new", async (): Promise<void> => {
+    // A prune killed between its state rewrite and its home deletion leaves such a home behind.
+    const homesRoot = join(tempDir, "cf-debugger-homes-v2");
+    const unclaimedOld = join(homesRoot, "unclaimed-old");
+    const unclaimedFresh = join(homesRoot, "unclaimed-fresh");
+    // A record of another host sharing ~/.saptools still claims its home: the full snapshot decides.
+    const claimed = createSession(tempDir, {
+      sessionId: "claimed-old",
+      hostname: "another-host",
+      cfHomeDir: join(homesRoot, "claimed-old"),
+    });
+    for (const home of [unclaimedOld, unclaimedFresh, claimed.cfHomeDir]) {
+      await mkdir(join(home, ".cf"), { recursive: true });
+    }
+    const elevenMinutesAgo = new Date(Date.now() - 11 * 60 * 1_000);
+    // Entries named like a session but not a real directory are never removed, however old.
+    const symlinked = join(homesRoot, "symlinked-old");
+    const plainFile = join(homesRoot, "file-old");
+    await symlink(unclaimedOld, symlinked);
+    await writeFile(plainFile, "not a home", "utf8");
+    await utimes(plainFile, elevenMinutesAgo, elevenMinutesAgo);
+    await utimes(unclaimedOld, elevenMinutesAgo, elevenMinutesAgo);
+    await utimes(claimed.cfHomeDir, elevenMinutesAgo, elevenMinutesAgo);
+    mocks.isOwnedSessionCfHomeDir.mockReturnValue(true);
+    // The pruned view lists local sessions only; the foreign record appears in the snapshot alone.
+    mocks.readAndPruneActiveSessions.mockResolvedValue({ sessions: [], removed: [] });
+    mocks.readSessionSnapshot.mockResolvedValue([claimed]);
+
+    await pruneAndCleanupOrphans();
+
+    // Only the old unclaimed home goes to doctor's locked recheck; a session writes its record
+    // before its home, but a new unclaimed home may still be registering.
+    expect(mocks.cleanupOrphanHome.mock.calls).toEqual([["unclaimed-old", unclaimedOld, undefined]]);
+  });
+
+  it("gives each locked recheck the caller's deadline and stops once it is aborted", async (): Promise<void> => {
+    // start passes its startup deadline; a lock held elsewhere must not outlast it once per home.
+    const homesRoot = join(tempDir, "cf-debugger-homes-v2");
+    const elevenMinutesAgo = new Date(Date.now() - 11 * 60 * 1_000);
+    for (const name of ["unclaimed-a", "unclaimed-b"]) {
+      await mkdir(join(homesRoot, name, ".cf"), { recursive: true });
+      await utimes(join(homesRoot, name), elevenMinutesAgo, elevenMinutesAgo);
+    }
+    mocks.isOwnedSessionCfHomeDir.mockReturnValue(true);
+    mocks.readAndPruneActiveSessions.mockResolvedValue({ sessions: [], removed: [] });
+    const deadline = new AbortController();
+    const stateAccess = { signal: deadline.signal, timeoutMs: 1_234 };
+    mocks.cleanupOrphanHome.mockImplementation(async (): Promise<string> => {
+      deadline.abort();
+      return "skipped";
+    });
+
+    await pruneAndCleanupOrphans(stateAccess);
+
+    expect(mocks.cleanupOrphanHome.mock.calls).toEqual([
+      ["unclaimed-a", join(homesRoot, "unclaimed-a"), stateAccess],
+    ]);
+  });
+
+  it("leaves unclaimed homes to doctor while a backup of an invalid state remains", async (): Promise<void> => {
+    // A repair dropped records it could not read; a restored backup would claim their homes again.
+    const homesRoot = join(tempDir, "cf-debugger-homes-v2");
+    const unclaimedOld = join(homesRoot, "unclaimed-old");
+    await mkdir(join(unclaimedOld, ".cf"), { recursive: true });
+    const elevenMinutesAgo = new Date(Date.now() - 11 * 60 * 1_000);
+    await utimes(unclaimedOld, elevenMinutesAgo, elevenMinutesAgo);
+    await writeFile(
+      join(tempDir, "cf-debugger-state-v2.json.corrupt-2026-01-01T00-00-00.000Z-backup"),
+      "{",
+      "utf8",
+    );
+    mocks.isOwnedSessionCfHomeDir.mockReturnValue(true);
+    mocks.readAndPruneActiveSessions.mockResolvedValue({ sessions: [], removed: [] });
+
+    await pruneAndCleanupOrphans();
+
+    expect(mocks.cleanupOrphanHome).not.toHaveBeenCalled();
+  });
+
+  it("keeps the prune result when the unclaimed-home sweep fails", async (): Promise<void> => {
+    // The sweep is opportunistic: a lock timeout or unreadable homes root must not fail list.
+    const staleTemp = join(tempDir, "cf-debugger-state-v2.json.dead.tmp");
+    await writeFile(staleTemp, "stale", "utf8");
+    const oldTime = new Date(Date.now() - 25 * 60 * 60 * 1_000);
+    await utimes(staleTemp, oldTime, oldTime);
+    mocks.readAndPruneActiveSessions.mockResolvedValue({ sessions: [], removed: [] });
+    mocks.readSessionSnapshot.mockRejectedValue(new Error("Timed out acquiring debugger state lock"));
+
+    await expect(pruneAndCleanupOrphans()).resolves.toEqual({ sessions: [], removed: [] });
+
+    await expect(access(staleTemp)).rejects.toMatchObject({ code: "ENOENT" });
   });
 
   afterEach(async (): Promise<void> => {

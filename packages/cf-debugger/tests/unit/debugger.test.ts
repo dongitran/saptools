@@ -1,5 +1,5 @@
 import { ChildProcess } from "node:child_process";
-import { access, chmod, mkdir, mkdtemp, rm, stat } from "node:fs/promises";
+import { access, chmod, mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -71,6 +71,7 @@ vi.mock("../../src/cf.js", () => ({
 }));
 
 vi.mock("../../src/paths.js", () => ({
+  CF_DEBUGGER_HOMES_DIRNAME: "cf-debugger-homes-v2",
   CF_DEBUGGER_LOCK_FILENAME: "cf-debugger-state-v2.lock",
   CF_DEBUGGER_STATE_FILENAME: "cf-debugger-state-v2.json",
   isOwnedSessionCfHomeDir: (sessionId: string, candidate: string): boolean =>
@@ -2227,6 +2228,29 @@ describe("stopDebugger", () => {
     await expect(access(session.cfHomeDir)).rejects.toMatchObject({ code: "ENOENT" });
   });
 
+  it("flags a stop result whose canonical CF home could not be deleted", async () => {
+    if (process.getuid?.() === 0) {
+      return;
+    }
+    session = { ...session, cfHomeDir: join(tempDir, session.sessionId) };
+    const locked = join(session.cfHomeDir, "locked");
+    await mkdir(locked, { recursive: true });
+    await writeFile(join(locked, "config.json"), "{}", "utf8");
+    await chmod(locked, 0o000);
+    mocks.readAndPruneActiveSessions.mockResolvedValue({ sessions: [session], removed: [] });
+    mocks.inspectPortOwnership.mockResolvedValue({ status: "not-listening", pids: [] });
+
+    try {
+      const result = await stopDebugger({ sessionId: session.sessionId });
+
+      // The CLI turns this flag into exit 70; the warning tells a reader what remains.
+      expect(result?.homeRetained).toBe(true);
+      expect(result?.warning).toContain("could not be deleted");
+    } finally {
+      await chmod(locked, 0o700);
+    }
+  });
+
   it("removes a provably stale session by session id", async () => {
     mocks.isPortListening.mockReset().mockResolvedValue(false);
     mocks.inspectPortOwnership.mockResolvedValue({
@@ -2335,8 +2359,8 @@ describe("session readers", () => {
 
     await expect(listSessions()).resolves.toEqual([session]);
 
+    // The full snapshot is read only to tell claimed CF homes from orphans, never to answer.
     expect(mocks.readAndPruneActiveSessions).toHaveBeenCalledTimes(1);
-    expect(mocks.readSessionSnapshot).not.toHaveBeenCalled();
   });
 
   it("gets a session through the same pruned state view as list", async () => {
@@ -2345,7 +2369,6 @@ describe("session readers", () => {
     await expect(getSession(key)).resolves.toEqual(session);
 
     expect(mocks.readAndPruneActiveSessions).toHaveBeenCalledTimes(1);
-    expect(mocks.readSessionSnapshot).not.toHaveBeenCalled();
   });
 
   it.each(["list", "status"] as const)(

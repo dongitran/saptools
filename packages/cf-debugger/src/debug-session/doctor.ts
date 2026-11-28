@@ -23,7 +23,7 @@ import {
   stateLockPath,
 } from "../paths.js";
 import { decodeStateFileDetailed } from "../session-state/decoder.js";
-import type { SessionHealthVerdict } from "../session-state/store.js";
+import type { SessionHealthVerdict, StateAccessOptions } from "../session-state/store.js";
 import { shellQuoteForCommand } from "../shell-quote.js";
 import type {
   ActiveSession,
@@ -252,9 +252,10 @@ async function findOrphanHomes(
   return { findings, warnings: discovery.warnings };
 }
 
-async function cleanupOrphanHome(
+export async function cleanupOrphanHome(
   sessionId: string,
   path: string,
+  stateAccess?: StateAccessOptions,
 ): Promise<DoctorCleanupStatus> {
   try {
     return await withFileLock(
@@ -271,6 +272,7 @@ async function cleanupOrphanHome(
           ? "removed"
           : "failed";
       },
+      stateAccess,
     );
   } catch {
     return "failed";

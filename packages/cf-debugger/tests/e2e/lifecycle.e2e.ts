@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import { expect, test } from "@playwright/test";
 
 import { readStateFile, startCli, stopCli } from "./cli-helpers.js";
-import { discoverDebugTarget } from "./discovery.js";
+import { LIVE_TARGETS_NOT_CHOSEN, discoverDebugTarget, liveTargetsChosen } from "./discovery.js";
 import { CLI_PATH, buildEnv, canConnect, cleanupHome, createIsolatedHome, readLiveCreds } from "./helpers.js";
 
 test("start opens a real SSH debug tunnel and stop cleans it up", async () => {
@@ -16,6 +16,7 @@ test("start opens a real SSH debug tunnel and stop cleans it up", async () => {
 
   const creds = readLiveCreds();
   test.skip(!creds, "SAP_EMAIL / SAP_PASSWORD not set — live debugger test skipped");
+  test.skip(!liveTargetsChosen(), LIVE_TARGETS_NOT_CHOSEN);
   if (!creds) {
     return;
   }

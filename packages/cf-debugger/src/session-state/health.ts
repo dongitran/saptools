@@ -1,4 +1,3 @@
-import { readdirSync, readFileSync } from "node:fs";
 import { hostname as getHostname } from "node:os";
 import nodeProcess from "node:process";
 
@@ -7,6 +6,7 @@ import {
   startupExpired,
 } from "../debug-session/session-process.js";
 import { inspectPortOwnership } from "../port.js";
+import { hasLiveGroupMember, isUnreapedExit } from "../process-state.js";
 import type { ActiveSession } from "../types.js";
 
 function errorCode(error: unknown): string | undefined {
@@ -17,58 +17,15 @@ function errorCode(error: unknown): string | undefined {
   return typeof code === "string" ? code : undefined;
 }
 
-// Linux process state from /proc/<pid>/stat, read after the parenthesised command name.
-function linuxProcessStat(pid: number): readonly string[] | undefined {
-  if (nodeProcess.platform !== "linux") {
-    return undefined;
-  }
-  try {
-    const stat = readFileSync(`/proc/${pid.toString()}/stat`, "utf8");
-    return stat.slice(stat.lastIndexOf(")") + 2).split(" ");
-  } catch {
-    return undefined;
-  }
-}
-
-function hasExited(state: string | undefined): boolean {
-  return state === "Z" || state === "X";
-}
-
 // An exited process holds no port, but kill(pid, 0) succeeds until its parent reaps it, which a
-// suspended controller never does; on Linux the recorded process state decides. A process whose
-// main thread exited also shows "Z" while its other threads still run, so it must have one thread.
-function isZombie(pid: number): boolean {
-  if (!hasExited(linuxProcessStat(pid)?.[0])) {
-    return false;
-  }
-  try {
-    const threads = /^Threads:\s*(\d+)$/m.exec(readFileSync(`/proc/${pid.toString()}/status`, "utf8"));
-    return threads === null || Number(threads[1]) <= 1;
-  } catch {
-    return true;
-  }
-}
-
-function hasLiveGroupMember(pgid: number): boolean {
-  for (const entry of readdirSync("/proc")) {
-    if (!/^\d+$/.test(entry)) {
-      continue;
-    }
-    const fields = linuxProcessStat(Number(entry));
-    if (fields?.[2] === pgid.toString() && !hasExited(fields[0])) {
-      return true;
-    }
-  }
-  return false;
-}
-
+// suspended controller never does.
 export function isPidAlive(pid: number): boolean {
   try {
     nodeProcess.kill(pid, 0);
   } catch (error: unknown) {
     return errorCode(error) !== "ESRCH";
   }
-  return pid < 0 || !isZombie(pid);
+  return pid < 0 || !isUnreapedExit(pid);
 }
 
 export function isProcessGroupAlive(pid: number): boolean {
@@ -76,7 +33,7 @@ export function isProcessGroupAlive(pid: number): boolean {
     return false;
   }
   // kill(-pgid, 0) also succeeds for a group whose only member is its unreaped, exited leader.
-  return !isZombie(pid) || hasLiveGroupMember(pid);
+  return !isUnreapedExit(pid) || hasLiveGroupMember(pid);
 }
 
 export function isPidOrGroupAlive(pid: number): boolean {

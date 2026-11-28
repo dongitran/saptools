@@ -19,7 +19,7 @@ If `cf-debugger` is missing, install it: `npm install -g @saptools/cf-debugger`.
 
 1. Identify the app the user wants to debug. The app must be running Node.js.
 2. An app selector (either `<app>` or `<region>/<org>/<space>/<app>`) can be used as a positional argument. If the bare app name is used, the CLI will try to infer the region, org, and space from the current `cf target`. If that fails, ask the user for the full target or pass them explicitly.
-3. `cf-debugger start` stays in the foreground and keeps the tunnel open until it is stopped with `Ctrl+C`, `cf-debugger stop`, or by closing its terminal; each removes the tunnel and its credential-bearing `CF_HOME`. Run it in the background or in its own terminal, and stop it when the debugging is done.
+3. `cf-debugger start` stays in the foreground and keeps the tunnel open until it is stopped with `Ctrl+C`, `cf-debugger stop`, or by closing its terminal; each removes the tunnel and its credential-bearing `CF_HOME`. A plain `&` or `nohup` job also stops when its terminal closes, because that sends `SIGHUP`. To keep a session open, run it in its own terminal, in `tmux` or `screen`, or detached with `setsid cf-debugger start app-demo > cf-debugger.log 2>&1 < /dev/null &` (an agent can also use its tool's own background mode), then confirm it is still `ready` and read the port with `cf-debugger list` or `cf-debugger status app-demo`. Stop it when the debugging is done.
 4. Pass `--region`, `--org`, and `--space` with real values or leave them out. An empty value (for example from an unset shell variable) fails with `UNSAFE_INPUT` instead of falling back to the current `cf target`. The current target's org and space are borrowed only for a session on its own API endpoint; with a `--region` or `--api-endpoint` for another landscape, pass `--org` and `--space` too.
 5. Ensure the credentials (`SAP_EMAIL` and `SAP_PASSWORD`) are available in the environment to perform `cf auth` if needed.
 
@@ -31,7 +31,7 @@ cf-debugger start app-demo
 # Or using the full selector if no current target is set:
 cf-debugger start eu10/my-org/dev/app-demo
 ```
-This will output the local port (e.g., `20142`) that the debugger is forwarded to. The user can then attach their IDE to `localhost:20142`.
+This will output the local port (e.g., `20142`) that the debugger is forwarded to. The user can then attach their IDE to `127.0.0.1:20142` (a client that resolves `localhost` to `::1` may not reach the forward).
 
 List active sessions:
 ```bash
@@ -77,7 +77,7 @@ home deletion fails, warn that it may retain a refresh token and use
 - **Error: "INSPECTOR_NOT_READY" with `--remote-port`**: `SIGUSR1` opens the app's own `--inspect-port` (default 9229), never the `--remote-port` value. When the message says the process listens on 9229 instead, re-run without `--remote-port`.
 - **Error: "CF_MUTATION_TIMEOUT"**: A permitted enable/restart was issued once and may still be completing on the platform. Check app state before retrying; cf-debugger deliberately does not repeat mutating commands.
 - **Error: "UNSAFE_INPUT" for `--api-endpoint`**: Only an absolute HTTPS endpoint without userinfo, query, fragment, or non-root path is accepted. Do not bypass this guard for a plaintext landscape because CF credentials are sent to the selected endpoint.
-- **Error: "TUNNEL_NOT_READY"**: The spawned local forward never bound. Use the retained/redacted CF SSH stderr to diagnose transport/authentication.
+- **Error: "TUNNEL_NOT_READY"**: The spawned local forward did not bind within the budget the message names, or its process exited first (the message gives its exit code). Use the retained/redacted CF SSH stderr to diagnose transport/authentication.
 - **Error: "INSPECTOR_UNREACHABLE"**: The local forward bound, but `/json/list` did not prove an attachable remote inspector. The app/container may have restarted, the inspector may not have opened, or a different Node PID may own it.
 - **Error: "TUNNEL_OWNERSHIP_UNVERIFIED"**: Do not kill the PID or port owner by guess. Use `cf-debugger doctor`, then `stop --force --session-id <id>` only to clear unrecoverable state.
 

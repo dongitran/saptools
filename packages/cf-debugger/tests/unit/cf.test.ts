@@ -103,4 +103,17 @@ describe("parseCurrentCfTarget", () => {
     expect(() => requireCurrentCfRegion(target ?? { apiEndpoint: "https://api.example.test" }))
       .toThrow(/does not match/);
   });
+
+  it("never echoes credentials in the current target's API endpoint", () => {
+    let message = "";
+    try {
+      requireCurrentCfRegion({
+        apiEndpoint: "https://alice:S3CRET-PW@private-cf.example.com/tenant-x?token=TOK123#FRAG",
+      });
+    } catch (error: unknown) {
+      message = error instanceof Error ? error.message : String(error);
+    }
+    expect(message).toContain("Current CF API endpoint \"https://<redacted>\" does not match");
+    expect(message).not.toMatch(/alice|S3CRET|tenant-x|TOK123|FRAG/);
+  });
 });

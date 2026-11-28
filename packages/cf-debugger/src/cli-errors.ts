@@ -48,10 +48,11 @@ function cleanupSteps(error: unknown): readonly unknown[] {
 /** The text the CLI prints when stopping a ready session failed, with each step that did not finish. */
 export function describeStopFailure(error: unknown): string {
   const message = error instanceof Error ? error.message : String(error);
+  const label = error instanceof CfDebuggerError ? `Error [${error.code}] during stop` : "Error during stop";
   const steps = cleanupSteps(error).filter((step) => step !== error)
     .map((step) => `  ${describeOne(step)}\n`)
     .join("");
-  return `Error during stop: ${message}\n${steps}`;
+  return `${label}: ${message}\n${steps}`;
 }
 
 /** The text the CLI prints for a failure, including every incomplete cleanup step. */
@@ -94,13 +95,16 @@ export function cliErrorExitCode(error: unknown): number {
   return error instanceof CfDebuggerError && error.code === "ABORTED" ? 130 : 1;
 }
 
+/**
+ * The exit status of `stop --all`: 70 when a tunnel could not be terminated or a stopped session
+ * kept its credential-bearing CF home, 1 for any other failed entry.
+ */
 export function stopAllExitCode(
   errors: readonly Error[],
+  homeRetained = false,
 ): number | undefined {
-  if (errors.length === 0) {
-    return undefined;
+  if (homeRetained || errors.some((error) => hasTunnelTerminationFailure(error))) {
+    return CLEANUP_FAILURE_EXIT_CODE;
   }
-  return errors.some((error) => hasTunnelTerminationFailure(error))
-    ? CLEANUP_FAILURE_EXIT_CODE
-    : 1;
+  return errors.length === 0 ? undefined : 1;
 }

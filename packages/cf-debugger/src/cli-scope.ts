@@ -8,7 +8,7 @@ import {
   readRequiredOption,
 } from "./cli-input.js";
 import { resolveNodeTarget } from "./cloud-foundry/node-process.js";
-import { resolveApiEndpoint } from "./regions.js";
+import { canonicalApiEndpoint, redactApiEndpoint, resolveApiEndpoint } from "./regions.js";
 import type { ResolvedSessionKey } from "./types.js";
 import { CfDebuggerError } from "./types.js";
 
@@ -82,8 +82,7 @@ function missingCurrentTargetError(): CfDebuggerError {
 }
 
 function sameApiEndpoint(left: string, right: string): boolean {
-  const normalize = (endpoint: string): string => endpoint.trim().replace(/\/+$/, "").toLowerCase();
-  return normalize(left) === normalize(right);
+  return canonicalApiEndpoint(left) === canonicalApiEndpoint(right);
 }
 
 async function resolveCfScope(
@@ -113,10 +112,13 @@ async function resolveCfScope(
   if (!sameApiEndpoint(sessionEndpoint, current.apiEndpoint)) {
     // Org and space names belong to one landscape; borrowing them for a session on another API
     // endpoint could target, and with restart permission restart, a same-named app elsewhere.
+    // The current target's endpoint is whatever cf was configured with and may carry credentials,
+    // so neither side is echoed raw.
     throw new CfDebuggerError(
       "UNSAFE_INPUT",
-      `The current cf target is on ${current.apiEndpoint}, but this session uses ${sessionEndpoint}; ` +
-        "pass --org and --space too, so they cannot come from another landscape.",
+      `The current cf target is on ${redactApiEndpoint(current.apiEndpoint)}, but this session uses ` +
+        `${redactApiEndpoint(sessionEndpoint)}; pass --org and --space too, so they cannot come from ` +
+        "another landscape.",
     );
   }
   return {
@@ -152,17 +154,21 @@ export async function resolveSessionKey(
   };
 }
 
+/** Rejects an empty or padded --region, --org or --space and reports whether any was given. */
+function validateScopeOptions(options: SessionKeyOptions): boolean {
+  return [
+    readOptionalScopeOption(options.region, "--region"),
+    readOptionalScopeOption(options.org, "--org"),
+    readOptionalScopeOption(options.space, "--space"),
+  ].some((value) => value !== undefined);
+}
+
 export async function resolveOptionalSessionKey(
   options: SessionKeyOptions,
 ): Promise<ResolvedSessionKey | undefined> {
   if (options.app === undefined) {
     // An empty or padded scope value is reported as such, even beside --session-id.
-    const scoped = [
-      readOptionalScopeOption(options.region, "--region"),
-      readOptionalScopeOption(options.org, "--org"),
-      readOptionalScopeOption(options.space, "--space"),
-    ].some((value) => value !== undefined);
-    if (scoped) {
+    if (validateScopeOptions(options)) {
       readRequiredOption(options.app, "--app or selector");
     }
     return undefined;
