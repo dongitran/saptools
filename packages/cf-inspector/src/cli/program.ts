@@ -33,7 +33,7 @@ function applyTargetOptions(
 ): Command {
   const withEndpointOptions = cmd
     .option("--port <number>", "Local port the inspector or tunnel listens on")
-    .option("--host <host>", "Hostname (default: 127.0.0.1)", "127.0.0.1")
+    .option("--host <host>", "Hostname", "127.0.0.1")
     .option("--region <key>", "CF region key (required with --app)")
     .option("--api-endpoint <url>", "CF API endpoint override for --region")
     .option("--org <name>", "CF org name (required with --app)")

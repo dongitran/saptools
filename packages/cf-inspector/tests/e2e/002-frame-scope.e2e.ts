@@ -293,6 +293,26 @@ test("log --hit-count leaves no counter behind in the inspectee", async () => {
   }
 });
 
+test("snapshot captures an object literal, as log accepts one", async () => {
+  ensureCliBuilt();
+  const fixture = await spawnFrameFixture();
+  try {
+    const result = await runCli([
+      "snapshot",
+      "--port", fixture.port.toString(),
+      "--bp", FRAME_AT,
+      "--capture", "{ a: m, b: s }",
+      "--timeout", "15",
+      "--quiet",
+    ], 30_000);
+    expect(result.exitCode, `stderr: ${result.stderr}`).toBe(0);
+    const snapshot = JSON.parse(result.stdout) as SnapshotResult;
+    expect(JSON.parse(captureValue(snapshot, "{ a: m, b: s }") ?? "null")).toEqual({ a: 7, b: "local-s" });
+  } finally {
+    await fixture.close();
+  }
+});
+
 test("log reports values exactly, with their type, cut to the limit by the inspectee", async () => {
   ensureCliBuilt();
   const fixture = await spawnFrameFixture();

@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import type { InspectorSession } from "../../src/inspector/index.js";
 import { internalsForTesting } from "../../src/snapshot/capture.js";
+import { evaluateCapture } from "../../src/snapshot/evaluation.js";
 import { captureException } from "../../src/snapshot/exception.js";
 import { withSerializedObjectCapture } from "../../src/snapshot/objects.js";
 import { captureProperties, LARGE_ARRAY_LENGTH } from "../../src/snapshot/properties.js";
@@ -107,6 +108,16 @@ describe("values that used to render wrongly", () => {
     const pattern = { result: { type: "object", subtype: "regexp", description: "/a+b/g", objectId: "pattern" } };
     expect(await withSerializedObjectCapture(session, "pattern", pattern, evalResultToCaptured("pattern", pattern), 1_000))
       .toMatchObject({ value: "/a+b/g" });
+  });
+});
+
+describe("capture expressions", () => {
+  it("evaluates an object literal as a value rather than as a block", async () => {
+    const { session, calls } = sessionAnswering(() => ({ result: { type: "number", value: 1 } }));
+    await evaluateCapture(session, "frame-1", "{ a: m, b: s } // both", { maxValueLength: 100, throwOnSideEffect: true });
+    await evaluateCapture(session, "frame-1", "user.id", { maxValueLength: 100, throwOnSideEffect: true });
+    const sent = calls.map((call) => call.params["expression"]);
+    expect(sent).toEqual(["(\n{ a: m, b: s } // both\n)", "user.id"]);
   });
 });
 

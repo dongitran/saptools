@@ -47,8 +47,21 @@ export interface TargetResolveOptions {
   readonly useTimeoutForTunnel?: boolean;
 }
 
+const MAX_TCP_PORT = 65_535;
+
+function parsePort(raw: string | undefined): number | undefined {
+  const port = parsePositiveInt(raw, "--port");
+  if (port !== undefined && port > MAX_TCP_PORT) {
+    throw new CfInspectorError(
+      "INVALID_ARGUMENT",
+      `Invalid --port: "${String(raw)}" — expected a TCP port between 1 and ${MAX_TCP_PORT.toString()}`,
+    );
+  }
+  return port;
+}
+
 export function resolveTarget(opts: SharedTargetOptions, options: TargetResolveOptions = {}): Target {
-  const port = parsePositiveInt(opts.port, "--port");
+  const port = parsePort(opts.port);
   const targetIndex = parseTargetIndex(opts.target);
   const workerIndex = parseSelectionIndex(opts.worker, "--worker");
   const workerId = parseWorkerId(opts.workerId);

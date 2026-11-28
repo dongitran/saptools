@@ -80,16 +80,37 @@ export function warnOnMutationRisk(expression: string, context: string): void {
  * every isolate together: a file is often loaded by one isolate only, so a
  * location bound anywhere counts as bound.
  */
+/**
+ * Warns once per location that no isolate bound, and once per location that
+ * every isolate bound on another line: V8 moves a breakpoint on a line it
+ * cannot pause on to the next one it can, without saying so.
+ */
 export function warnOnUnboundBreakpoints(handles: readonly BreakpointHandle[]): void {
   const unbound = new Map<string, BreakpointHandle>();
   const bound = new Set<string>();
+  const exact = new Set<string>();
+  const movedTo = new Map<string, number>();
   for (const handle of handles) {
     const location = `${handle.file}:${handle.line.toString()}`;
     if (handle.resolvedLocations.length > 0) {
       bound.add(location);
       unbound.delete(location);
+      const lines = handle.resolvedLocations.map((resolved) => resolved.lineNumber + 1);
+      if (lines.includes(handle.line)) {
+        exact.add(location);
+      } else if (lines[0] !== undefined && !movedTo.has(location)) {
+        movedTo.set(location, lines[0]);
+      }
     } else if (!bound.has(location) && !unbound.has(location)) {
       unbound.set(location, handle);
+    }
+  }
+  for (const [location, line] of movedTo) {
+    if (!exact.has(location)) {
+      process.stderr.write(
+        `[cf-inspector] warning: breakpoint ${location} resolved to line ${line.toString()}, ` +
+          "because V8 cannot pause on the requested line. Use check-breakpoint to find breakable lines.\n",
+      );
     }
   }
   for (const [location, handle] of unbound) {
@@ -183,7 +204,7 @@ export function warnOnBoundBreakpointWithoutHit(handles: readonly BreakpointHand
   process.stderr.write(
     `[cf-inspector] warning: ${boundCount.toString()} breakpoint ` +
       `${boundCount === 1 ? "location bound" : "locations bound"}, but no hit was observed. ` +
-      "No selected isolate executed the location before the command stopped. Check conditions, hit counts, request traffic, and use check-breakpoint to verify the exact line.\n",
+      "Either no selected isolate executed the location before the command stopped, or a condition or hit count held every hit back. Check request traffic, conditions, and hit counts, and use check-breakpoint to verify the exact line.\n",
   );
 }
 
