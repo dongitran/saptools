@@ -32,7 +32,7 @@ test("snapshot captures huge, sparse, and numerically keyed values without readi
       "snapshot",
       "--port", fixture.port.toString(),
       "--bp", AT,
-      "--capture", "rows, sparse, byId, small, holder",
+      "--capture", "rows, sparse, byId, small, holder, batch, mid",
       "--timeout", "20",
       "--quiet",
     ], 60_000);
@@ -45,7 +45,12 @@ test("snapshot captures huge, sparse, and numerically keyed values without readi
     const rows = JSON.parse(captureOf(snapshot, "rows").value ?? "null") as unknown;
     expect(Array.isArray(rows)).toBe(true);
     expect((rows as readonly unknown[]).slice(0, 2)).toEqual([{ index: 0 }, { index: 1 }]);
-    expect(captureOf(snapshot, "rows").omittedCount).toBeGreaterThan(999_000);
+    // 20 of the 1,000,000 elements are shown; `length` is not an element.
+    expect(captureOf(snapshot, "rows").omittedCount).toBe(999_980);
+    expect(JSON.parse(captureOf(snapshot, "mid").value ?? "null")).toEqual(Array.from({ length: 20 }, (_, index) => index));
+    expect(captureOf(snapshot, "mid").omittedCount).toBe(980);
+    expect(JSON.parse(captureOf(snapshot, "batch").value ?? "null")).toEqual(Array.from({ length: 20 }, (_, index) => index));
+    expect(captureOf(snapshot, "batch").omittedCount).toBe(1_980);
 
     expect(captureOf(snapshot, "sparse").value?.length ?? 0).toBeLessThan(1_000);
     expect(JSON.parse(captureOf(snapshot, "byId").value ?? "null")).toEqual({
@@ -54,7 +59,7 @@ test("snapshot captures huge, sparse, and numerically keyed values without readi
     });
     expect(JSON.parse(captureOf(snapshot, "small").value ?? "null")).toEqual([1, 2, 3]);
     const holder = JSON.parse(captureOf(snapshot, "holder").value ?? "null") as Record<string, unknown>;
-    expect(Object.keys(holder)).toEqual(["rows", "sparse", "byId", "small"]);
+    expect(Object.keys(holder)).toEqual(["rows", "sparse", "byId", "small", "batch", "mid"]);
   } finally {
     await fixture.close();
   }

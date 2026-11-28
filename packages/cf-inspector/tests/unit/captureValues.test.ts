@@ -6,6 +6,7 @@ import { evaluateCapture } from "../../src/snapshot/evaluation.js";
 import { captureException } from "../../src/snapshot/exception.js";
 import { withSerializedObjectCapture } from "../../src/snapshot/objects.js";
 import { captureProperties, LARGE_ARRAY_LENGTH } from "../../src/snapshot/properties.js";
+import { toStructuredValue } from "../../src/snapshot/values.js";
 import type { PauseEvent } from "../../src/types.js";
 
 const { describeProperty, evalResultToCaptured } = internalsForTesting;
@@ -127,7 +128,7 @@ describe("capturing large arrays", () => {
     const { session, calls } = bigArraySession(length);
     const captured = await captureProperties(session, "big", 3, 1, 1_000, length);
     expect(captured.variables.map((variable) => variable.name)).toEqual(["0", "1", "2"]);
-    expect(captured.omittedCount).toBe(length + 1 - 3);
+    expect(captured.omittedCount).toBe(length - 3);
     const slice = calls.find((call) => call.method === "Runtime.callFunctionOn");
     expect(slice?.params["arguments"]).toEqual([{ value: 3 }]);
     expect(slice?.params["throwOnSideEffect"]).toBe(true);
@@ -144,7 +145,7 @@ describe("capturing large arrays", () => {
     const length = 5_000;
     const { session } = bigArraySession(length);
     const captured = await captureProperties(session, "holder", 8, 0, 1_000);
-    expect(captured.variables[0]).toMatchObject({ name: "rows", value: "Array(5000)", omittedCount: length + 1 });
+    expect(captured.variables[0]).toMatchObject({ name: "rows", value: "Array(5000)", omittedCount: length });
   });
 
   it("still shows what it can when the slice of a large array is refused", async () => {
@@ -160,5 +161,54 @@ describe("capturing large arrays", () => {
     const captured = await captureProperties(session, "big", 3, 1, 1_000, 2_000);
     expect(captured.variables.map((variable) => variable.name)).toEqual(["length"]);
     expect(captured.omittedCount).toBe(2_000);
+  });
+
+  it("copies the head of a large array element by element, which an array subclass allows", async () => {
+    const { session, calls } = bigArraySession(5_000);
+    await captureProperties(session, "big", 3, 1, 1_000, 5_000);
+    const copy = calls.find((call) => call.method === "Runtime.callFunctionOn");
+    // Array.prototype.slice would construct the subclass, which the side-effect guard refuses.
+    expect(String(copy?.params["functionDeclaration"])).not.toContain("slice");
+  });
+
+  it("does not count an array's length among the omitted entries", async () => {
+    const elements = Array.from({ length: 10 }, (_, index) => element(index));
+    const { session } = sessionAnswering(() => ({
+      result: [...elements, { name: "length", value: { type: "number", value: 10 } }],
+    }));
+    expect((await captureProperties(session, "ten", 3, 1, 1_000, 10)).omittedCount).toBe(7);
+    // A plain object with a property named length keeps counting it.
+    expect((await captureProperties(session, "object", 3, 1, 1_000)).omittedCount).toBe(8);
+  });
+});
+
+describe("array rendering", () => {
+  it("renders an array subclass as an array", () => {
+    const children = [
+      { name: "0", value: "1", type: "number" },
+      { name: "1", value: "2", type: "number" },
+      { name: "length", value: "2", type: "number" },
+    ];
+    expect(toStructuredValue({ name: "batch", value: "Batch(2)", children })).toEqual([1, 2]);
+    expect(toStructuredValue({ name: "map", value: "Map(1)", children: [{ name: "size", value: "1", type: "number" }] }))
+      .toEqual({ size: 1 });
+  });
+});
+
+describe("thrown arrays", () => {
+  it("renders a thrown array as an array, as a capture does", async () => {
+    const { session } = sessionAnswering((method, params) => {
+      if (method === "Runtime.getProperties" && params["objectId"] === "thrown") {
+        return { result: [element(0), element(1), { name: "length", value: { type: "number", value: 2 } }] };
+      }
+      return { result: [] };
+    });
+    const pause: PauseEvent = {
+      reason: "exception",
+      hitBreakpoints: [],
+      callFrames: [],
+      data: { type: "object", subtype: "array", description: "Array(2)", objectId: "thrown" },
+    };
+    expect(await captureException(session, pause, 1_000)).toMatchObject({ value: "[0,10]" });
   });
 });

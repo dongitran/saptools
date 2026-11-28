@@ -113,9 +113,12 @@ function scalarFromVariable(variable: VariableSnapshot): unknown {
   return value === "null" ? null : value;
 }
 
-/** V8's description of an array or typed array, such as `Array(3)`. */
-const ARRAY_DESCRIPTION =
-  /^(?:Array|Buffer|(?:Int8|Uint8|Uint8Clamped|Int16|Uint16|Int32|Uint32|Float16|Float32|Float64|BigInt64|BigUint64)Array)\(\d+\)$/u;
+/**
+ * V8's description of an array, typed array, or array subclass, such as
+ * `Array(3)` or `Batch(3)`. Maps and sets are described alike, but they have
+ * no own elements, so `denseElements` never takes them for arrays.
+ */
+export const ARRAY_DESCRIPTION = /^[A-Za-z_$][\w$]*\((\d+)\)$/u;
 
 /**
  * The elements of an array as a JSON array, or `undefined` when a JSON array
