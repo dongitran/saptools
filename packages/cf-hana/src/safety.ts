@@ -6,7 +6,7 @@ import {
   hasMultipleStatements,
   hasTopLevelKeyword,
   maskIgnoredSqlText,
-  MULTI_STATEMENT_MESSAGE,
+  multiStatementReason,
   resolveWithStatement,
   skipBlockComment,
   skipQuotedText,
@@ -180,7 +180,7 @@ export function evaluateGuard(sql: string, config: GuardConfig): GuardDecision {
       allowed: false,
       destructive: true,
       violation: "multi-statement",
-      reason: MULTI_STATEMENT_MESSAGE,
+      reason: multiStatementReason(sql),
     };
   }
 

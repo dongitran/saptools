@@ -6,6 +6,7 @@ import { buildWriteBackupPlan } from "./backup.js";
 import { exitQuietlyOnBrokenPipe } from "./cli-broken-pipe.js";
 import { printEmptyColumnsHint, printEmptyTablesHint } from "./cli-catalog-hints.js";
 import { exitOnUncaughtError } from "./cli-last-resort.js";
+import { integerOption } from "./cli-options.js";
 import {
   enrichAndRethrowQueryError,
   renamedColumnsNote,
@@ -22,11 +23,12 @@ import {
   MAX_CELL_LIMIT,
   PACKAGE_NAME,
 } from "./config.js";
-import { CfHanaError, errorMessage } from "./errors.js";
+import { BackupRequiredError, CfHanaError, errorMessage } from "./errors.js";
 import { formatCompactCsv, formatResult, formatTable } from "./format.js";
 import { createResultSession, tryCreateResultSession } from "./result-store.js";
 import type { ResultSession } from "./result-store.js";
-import { assertGuardAllows, skipsAutoLimitForDocument } from "./safety.js";
+import { assertGuardAllows, inspectStatement, skipsAutoLimitForDocument } from "./safety.js";
+import { skipWhitespaceAndComments } from "./sql-scan.js";
 import { assertParamArity, classifyStatement } from "./statements.js";
 import type {
   ConnectOptions,
@@ -65,6 +67,9 @@ interface QueryCliOptions extends ConnectionCliOptions {
   readonly resultTtlMinutes?: number;
 }
 
+/** The longest delay a Node.js timer supports; a larger one fires at once. */
+const MAX_TIMEOUT_MS = 2_147_483_647;
+
 function print(text: string): void {
   process.stdout.write(`${text}\n`);
 }
@@ -102,18 +107,6 @@ async function connectForCli(selector: string, options: ConnectOptions): Promise
 function fail(message: string): never {
   process.stderr.write(`${CLI_NAME}: ${message}\n`);
   process.exit(1);
-}
-
-function parseIntOption(value: string): number {
-  const trimmed = value.trim();
-  if (!/^-?\d+$/.test(trimmed)) {
-    throw new CfHanaError("CONFIG", `Expected an integer but received "${value}"`);
-  }
-  const parsed = Number(trimmed);
-  if (!Number.isSafeInteger(parsed)) {
-    throw new CfHanaError("CONFIG", `Expected a safe integer but received "${value}"`);
-  }
-  return parsed;
 }
 
 function assertPositiveOption(name: string, value: number | undefined): void {
@@ -165,7 +158,16 @@ function parseQualifiedName(value: string): { readonly schema: string; readonly 
 function toConnectOptions(opts: ConnectionCliOptions): ConnectOptions {
   assertPositiveOption("--limit", opts.limit);
   assertPositiveOption("--timeout", opts.timeout);
+  if (opts.timeout !== undefined && opts.timeout > MAX_TIMEOUT_MS) {
+    throw new CfHanaError(
+      "CONFIG",
+      `--timeout must be at most ${String(MAX_TIMEOUT_MS)} ms (about 24 days)`,
+    );
+  }
   assertNonNegativeOption("--binding-index", opts.bindingIndex);
+  if (opts.binding?.trim() === "") {
+    throw new CfHanaError("CONFIG", "--binding needs a binding name");
+  }
 
   return {
     refresh: opts.refresh,
@@ -336,29 +338,50 @@ function formatInfo(info: HanaClientInfo): string {
 }
 
 /**
- * Refuse a statement the write-backup planner, the safety guard, or the
- * parameter count would reject before any Cloud Foundry lookup or database
- * session, in exactly the order the connected flow checks them: a backed-up
- * write is planned and guarded before its full parameter count is checked,
- * any other statement has its count checked before the guard. The client
- * repeats every check, so this only moves the failure earlier.
+ * Refuse a statement the safety guard, the parameter count, or the
+ * write-backup planner would reject, before any Cloud Foundry lookup or
+ * database session. The guard goes first: under --read-only a write is
+ * refused as a write whatever its parameters, rather than after the user
+ * has fixed a parameter count for a statement that can never run. The
+ * client repeats every check, so this only moves the failure earlier.
  */
 function assertStatementRunnable(
   sql: string,
   params: readonly string[],
   options: ConnectOptions,
 ): void {
-  const guard = {
-    readOnly: options.readOnly ?? false,
-    allowDestructive: options.allowDestructive ?? false,
-  };
-  if (buildWriteBackupPlan(sql, params) === undefined) {
-    assertParamArity(sql, params);
-    assertGuardAllows(sql, guard);
+  if (skipWhitespaceAndComments(sql, 0) >= sql.length) {
+    throw new CfHanaError("CONFIG", "the SQL statement is empty");
+  }
+  try {
+    assertGuardAllows(sql, {
+      readOnly: options.readOnly ?? false,
+      allowDestructive: options.allowDestructive ?? false,
+    });
+  } catch (error) {
+    throwUnclassifiedStatementRefusal(sql, params);
+    throw error;
+  }
+  assertParamArity(sql, params);
+  buildWriteBackupPlan(sql, params);
+}
+
+/**
+ * The guard refuses a statement it cannot classify (an unresolvable WITH,
+ * for one) with a generic reason; the write-backup planner can say what is
+ * actually wrong with it, so its refusal is the one reported.
+ */
+function throwUnclassifiedStatementRefusal(sql: string, params: readonly string[]): void {
+  if (inspectStatement(sql).kind !== "unknown") {
     return;
   }
-  assertGuardAllows(sql, guard);
-  assertParamArity(sql, params);
+  try {
+    buildWriteBackupPlan(sql, params);
+  } catch (error) {
+    if (error instanceof BackupRequiredError) {
+      throw error;
+    }
+  }
 }
 
 function withConnectionOptions(command: Command): Command {
@@ -366,11 +389,11 @@ function withConnectionOptions(command: Command): Command {
     .option("--refresh", "deprecated compatibility flag; binding discovery is already live", false)
     .option("--role <role>", "HANA user role: runtime or hdi", "runtime")
     .option("--binding <name>", "select a HANA binding by service name")
-    .option("--binding-index <n>", "select a HANA binding by index", parseIntOption)
+    .option("--binding-index <n>", "select a HANA binding by index", integerOption("--binding-index"))
     .option("--read-only", "block every DML and DDL statement", false)
     .option("--allow-destructive", "permit destructive statements", false)
-    .option("--timeout <ms>", "connection and query timeout in milliseconds", parseIntOption)
-    .option("--limit <n>", "row cap auto-applied to bare SELECT statements", parseIntOption)
+    .option("--timeout <ms>", "connection and query timeout in milliseconds", integerOption("--timeout"))
+    .option("--limit <n>", "row cap auto-applied to bare SELECT statements", integerOption("--limit"))
     .option("--no-auto-limit", "disable the automatic SELECT row cap")
     .option("--refresh-metadata", "bypass the 30-minute table/view metadata suggestion cache", false)
     .option(
@@ -434,6 +457,12 @@ async function runTables(
 ): Promise<void> {
   const opts = command.opts<FormattedCliOptions>();
   const format = parseFormat(opts.format);
+  if (schema?.trim() === "") {
+    throw new CfHanaError(
+      "CONFIG",
+      "the schema name is empty; leave it out to use the binding's schema",
+    );
+  }
   const client = await connectForCli(selector, toConnectOptions(opts));
   try {
     const resolvedSchema = schema ?? client.info.schema;
@@ -554,8 +583,8 @@ function registerQueryCommand(program: Command): void {
     .option("--save", "save exact returned rows for follow-up inspection", false)
     .option("--no-auto-save", "do not auto-save exact rows when compact output truncates cells")
     .option("--format <format>", "lossless format: table, json, json-compact, or csv")
-    .option("--cell-limit <n>", "maximum visible characters per data cell", parseIntOption)
-    .option("--result-ttl-minutes <n>", "minutes before a saved result expires", parseIntOption)
+    .option("--cell-limit <n>", "maximum visible characters per data cell", integerOption("--cell-limit"))
+    .option("--result-ttl-minutes <n>", "minutes before a saved result expires", integerOption("--result-ttl-minutes"))
     .addHelpText("after", QUERY_OUTPUT_HELP);
   withConnectionOptions(command).action(
     async (selector: string, sql: string, _options: unknown, action: Command) => {

@@ -466,13 +466,13 @@ describe("numeric option validation", () => {
 
   it("rejects a non-integer", async () => {
     await expect(run("result", "show", "q0000000a", "--row", "abc")).rejects.toThrow(
-      /Expected an integer but received "abc"/,
+      /--row must be an integer; received "abc"/,
     );
   });
 
   it("rejects an integer too large to be exact", async () => {
     await expect(run("result", "show", "q0000000a", "--row", "99999999999999999999")).rejects.toThrow(
-      /Expected a safe integer/,
+      /--row must be a safe integer/,
     );
   });
 

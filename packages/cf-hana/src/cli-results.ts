@@ -2,6 +2,7 @@ import { writeFile } from "node:fs/promises";
 
 import type { Command } from "commander";
 
+import { integerOption } from "./cli-options.js";
 import {
   CLI_NAME,
   DEFAULT_CELL_LIMIT,
@@ -66,18 +67,6 @@ function print(text: string): void {
 
 function printNotice(text: string): void {
   process.stderr.write(`${CLI_NAME}: ${text}\n`);
-}
-
-function parseIntOption(value: string): number {
-  const trimmed = value.trim();
-  if (!/^-?\d+$/.test(trimmed)) {
-    throw new CfHanaError("CONFIG", `Expected an integer but received "${value}"`);
-  }
-  const parsed = Number(trimmed);
-  if (!Number.isSafeInteger(parsed)) {
-    throw new CfHanaError("CONFIG", `Expected a safe integer but received "${value}"`);
-  }
-  return parsed;
 }
 
 function positive(name: string, value: number | undefined, fallback: number): number {
@@ -292,10 +281,10 @@ export function registerResultCommands(program: Command): void {
   result
     .command("show <ref>")
     .description("show a saved result, row, cell, or JSON path")
-    .option("--row <n>", "one-based result row", parseIntOption)
+    .option("--row <n>", "one-based result row", integerOption("--row"))
     .option("--column <name>", "exact column name")
-    .option("--offset <n>", "text code-point or binary byte offset", parseIntOption)
-    .option("--length <n>", "maximum characters or bytes to print", parseIntOption)
+    .option("--offset <n>", "text code-point or binary byte offset", integerOption("--offset"))
+    .option("--length <n>", "maximum characters or bytes to print", integerOption("--length"))
     .option("--path <pointer>", "JSON Pointer inside a saved text cell")
     .action(async (ref: string, _options: unknown, command: Command) => {
       await runShow(ref, command.opts<ShowOptions>());
@@ -303,10 +292,10 @@ export function registerResultCommands(program: Command): void {
   result
     .command("search <ref> <text>")
     .description("search saved text and JSON values")
-    .option("--row <n>", "one-based result row", parseIntOption)
+    .option("--row <n>", "one-based result row", integerOption("--row"))
     .option("--column <name>", "exact column name")
-    .option("--limit <n>", "maximum matches to print", parseIntOption)
-    .option("--length <n>", "maximum preview characters", parseIntOption)
+    .option("--limit <n>", "maximum matches to print", integerOption("--limit"))
+    .option("--length <n>", "maximum preview characters", integerOption("--length"))
     .action(async (ref: string, text: string, _options: unknown, command: Command) => {
       await runSearch(ref, text, command.opts<SearchOptions>());
     });
@@ -314,7 +303,7 @@ export function registerResultCommands(program: Command): void {
     .command("export <ref>")
     .description("write one exact saved cell to a file")
     .requiredOption("--output <path>", "output file path")
-    .option("--row <n>", "one-based result row", parseIntOption)
+    .option("--row <n>", "one-based result row", integerOption("--row"))
     .option("--column <name>", "exact column name")
     .action(async (ref: string, _options: unknown, command: Command) => {
       await runExport(ref, command.opts<ExportOptions>());

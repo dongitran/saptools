@@ -568,6 +568,27 @@ describe("evaluateGuard", () => {
         expect(decision.allowed).toBe(false);
         expect(decision.violation).toBe("multi-statement");
       });
+
+      it("names the unclosed paren instead of a separator the SQL may not have", () => {
+        const decision = evaluateGuard("SELECT (1 FROM DUMMY", { readOnly: true, allowDestructive: false });
+
+        expect(decision.reason).toBe(
+          "a '(' in the SQL is never closed, so where the statement ends cannot be determined; " +
+            "close it (only one SQL statement per call is allowed)",
+        );
+      });
+
+      it("words the refusal so the CLI prefix is not repeated", () => {
+        const decision = evaluateGuard("SELECT 1 FROM DUMMY; SELECT 2 FROM DUMMY", {
+          readOnly: true,
+          allowDestructive: false,
+        });
+
+        expect(decision.reason).toBe(
+          "only one SQL statement per call is allowed; additional content was found after a ';' " +
+            "separator - remove it, or run each statement as a separate call",
+        );
+      });
     });
   });
 });

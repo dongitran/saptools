@@ -704,19 +704,49 @@ test("User keeps the ping line shape while the first statement's connect time mo
   ]);
 });
 
-test("User sees early refusals in the order the connected flow reports them", async () => {
-  // A write is backed up and guarded before its full parameter count is checked...
+test("User is told read-only mode refuses a statement before its parameter count matters", async () => {
   const write = await runCli(
-    ["query", SELECTOR, "WITH C AS (SELECT ? AS X FROM DUMMY) DELETE FROM ORDERS WHERE ID = 1", "--read-only"],
+    ["query", SELECTOR, "DELETE FROM ORDERS WHERE ID = ?", "--read-only"],
     fakeEnv(),
   );
-  // ...while any other statement has its parameter count checked first.
   const call = await runCli(["query", SELECTOR, "CALL REFRESH_TOTALS(?)", "--read-only"], fakeEnv());
+  const read = await runCli(["query", SELECTOR, "SELECT * FROM ORDERS WHERE ID = ?", "--read-only"], fakeEnv());
 
-  expect(write.exitCode).toBe(1);
   expect(write.stderr).toContain("read-only mode blocks DML statements");
-  expect(call.exitCode).toBe(1);
-  expect(call.stderr).toContain("SQL expects 1 bound parameter(s) but received 0 value(s)");
+  expect(call.stderr).toContain("read-only mode only permits SELECT/WITH statements");
+  expect(read.stderr).toContain("SQL expects 1 bound parameter(s) but received 0 value(s)");
+  for (const result of [write, call, read]) {
+    expect(result.exitCode).toBe(1);
+  }
+  await expect(readFakeCfTraceEntries(home)).resolves.toEqual([]);
+});
+
+test("User gets a plain error for blank input before any Cloud Foundry call", async () => {
+  const emptySql = await runCli(["query", SELECTOR, "", "--read-only"], fakeEnv());
+  const commentOnly = await runCli(["query", SELECTOR, "  /* nothing */  ", "--read-only"], fakeEnv());
+  const blankSchema = await runCli(["tables", SELECTOR, " "], fakeEnv());
+  const blankBinding = await runCli(["info", SELECTOR, "--binding", ""], fakeEnv());
+
+  expect(emptySql.stderr).toContain("cf-hana: the SQL statement is empty");
+  expect(commentOnly.stderr).toContain("cf-hana: the SQL statement is empty");
+  expect(blankSchema.stderr).toContain(
+    "cf-hana: the schema name is empty; leave it out to use the binding's schema",
+  );
+  expect(blankBinding.stderr).toContain("cf-hana: --binding needs a binding name");
+  for (const result of [emptySql, commentOnly, blankSchema, blankBinding]) {
+    expect(result.exitCode).toBe(1);
+  }
+  await expect(readFakeCfTraceEntries(home)).resolves.toEqual([]);
+});
+
+test("User sees the full parameter count of a write whose WITH clause has placeholders too", async () => {
+  const result = await runCli(
+    ["query", SELECTOR, "WITH C AS (SELECT ? AS X FROM DUMMY) DELETE FROM ORDERS WHERE ID = ?", "--param", "a"],
+    fakeEnv(),
+  );
+
+  expect(result.exitCode).toBe(1);
+  expect(result.stderr).toContain("SQL expects 2 bound parameter(s) but received 1 value(s)");
   await expect(readFakeCfTraceEntries(home)).resolves.toEqual([]);
 });
 
