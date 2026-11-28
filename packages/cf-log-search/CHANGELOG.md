@@ -17,8 +17,15 @@ All notable changes to `@saptools/cf-log-search` are documented in this file.
 
 ### Changed
 
-- `search` answers a result that fits in one page (the default `--limit 100` does) with a single plain request instead of opening and closing a Point-in-Time, and asks OpenSearch only for the fields a row is built from. Both noticeably shorten a search through the Dashboards console proxy; larger fetches still page through a Point-in-Time.
-- `latency` rounds percentiles to 0.1 ms instead of printing raw estimator floats.
+- `search` with a `--limit` of at most one page (500 rows; the default 100 is) makes a single plain request instead of opening and closing a Point-in-Time, and every search asks OpenSearch only for the fields a row is built from. Both noticeably shorten a search through the Dashboards console proxy; a larger `--limit` still pages through a Point-in-Time.
+- `latency` rounds percentiles to 0.1 ms, in every output format, instead of printing raw estimator floats.
+- Stricter input, rejected before any network call: `--status` accepts only an integer from 100 to 599 (it used to coerce values such as `4e2`, `404.0` or an empty string), and `--query`/`--exclude-query` must contain at least one letter or digit (text without one cannot match any word, so it silently matched or excluded nothing).
+
+### Library
+
+- New exports: `fetchNewestHits` and its `NewestHitsOptions`, and `LOG_ROW_SOURCE_FIELDS`.
+- `LogSearchFilters` gains `logger`, `excludeLoggers` and `excludeQueries`; `buildSearchQuery` now emits `{ match: { msg: { query, operator: "and" } } }` for `query` and a `bool.must_not` for the exclusions.
+- `pitSearchAll` no longer reports `truncated: true` when `maxTotal` is exactly the number of matches.
 
 ## 0.3.0
 

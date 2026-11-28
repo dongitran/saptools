@@ -155,13 +155,14 @@ function buildExclusionClauses(filters: LogSearchFilters): Record<string, unknow
 /**
  * Structured filters go under `bool.filter` (non-scoring, exact `.keyword`
  * sub-field matches — verified present with an `ignore_above: 256`
- * `.keyword` multi-field on `app_name`/`space_name`/`level`/`logger`/
- * `source_type`/`correlation_id`/`vcap_request_id`/`msg` across all 52
- * backing-index generations). Full-text search goes under `bool.must` as an
- * analyzed `match` against `msg` — the one field only APP-log documents
- * carry — and exclusions under `bool.must_not`, which never drops an RTR row
- * for lacking `logger`/`msg`. `response_status` is a real mapped number on
- * RTR documents, so it is filtered as a numeric `term`, never a string.
+ * `.keyword` multi-field on `app_name`/`space_name`/`level`/`source_type`/
+ * `correlation_id`/`vcap_request_id`/`msg` across all 52 backing-index
+ * generations, and on `logger` in every generation checked later).
+ * Full-text search goes under `bool.must` as an analyzed `match` against
+ * `msg` — the one field only APP-log documents carry — and exclusions under
+ * `bool.must_not`, which never drops an RTR row for lacking `logger`/`msg`.
+ * `response_status` is a real mapped number on RTR documents, so it is
+ * filtered as a numeric `term`, never a string.
  */
 export function buildSearchQuery(filters: LogSearchFilters, now: () => Date = () => new Date()): Record<string, unknown> {
   const must = hasText(filters.query) ? [messageMatch(filters.query)] : [];

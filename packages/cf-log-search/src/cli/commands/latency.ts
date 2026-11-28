@@ -35,7 +35,7 @@ interface LatencyRow {
   readonly DOC_COUNT: number;
 }
 
-/** Percentiles are t-digest estimates; 0.1 ms is the precision the router's own access log reports latency in. */
+/** Percentiles are t-digest estimates; 0.1 ms matches the precision `search` already shows router latencies with, in every output format. */
 function readPercentile(values: Record<string, unknown>, key: string): number | null {
   const value = values[key];
   return typeof value === "number" ? Math.round(value * 10) / 10 : null;

@@ -107,13 +107,14 @@ async function runTrace(vcapRequestId: string, opts: TraceOpts): Promise<void> {
       size: TRACE_LOG_LIMIT,
       query: { term: { "vcap_request_id.keyword": vcapRequestId } },
       sort: [{ "@timestamp": "asc" }],
+      track_total_hits: true,
     });
     const logRows = logResponse.hits.map((hit) => mapHitToLogRow({ id: hit._id, source: hit._source }));
 
     if (logRows.length === 0) {
       printNotice(`no logs-cfsyslog-* document has vcap_request_id "${vcapRequestId}" — check the id, or that it falls within this instance's current retention window.`);
     } else if (logResponse.totalHits > logRows.length) {
-      printNotice(`showing the first ${String(logRows.length)} of ${String(logResponse.totalHits)} log rows sharing vcap_request_id "${vcapRequestId}" (oldest first) — search --vcap-request-id with a wide enough --since and a higher --limit returns all of them.`);
+      printNotice(`showing the first ${String(logRows.length)} of ${String(logResponse.totalHits)} log rows sharing vcap_request_id "${vcapRequestId}" (oldest first) — search --vcap-request-id with a wide enough --since and a higher --limit shows more of them.`);
     }
 
     const outputRows: Record<string, unknown>[] = logRows.map(logRowToOutputRow);

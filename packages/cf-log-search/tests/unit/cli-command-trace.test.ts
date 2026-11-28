@@ -148,9 +148,15 @@ describe("trace command", () => {
 
   it("says how many log rows were left out when more documents share the id than the row cap", async () => {
     vi.resetModules();
+    const searchBodies: Record<string, unknown>[] = [];
     vi.doMock("../../src/cli/client-bootstrap.js", () => ({
       withOpenSearchClient: vi.fn(async (_opts: unknown, work: (client: unknown) => Promise<void>) => {
-        await work({ search: vi.fn(async () => ({ totalHits: 120, hits: [fakeLogHit("app-1", "APP/PROC/WEB")] })) });
+        await work({
+          search: vi.fn(async (_index: string, body: Record<string, unknown>) => {
+            searchBodies.push(body);
+            return { totalHits: 120, hits: [fakeLogHit("app-1", "APP/PROC/WEB")] };
+          }),
+        });
       }),
     }));
     const { registerTraceCommand } = await import("../../src/cli/commands/trace.js");
@@ -162,6 +168,8 @@ describe("trace command", () => {
     await program.parseAsync(["node", "cf-log-search", "trace", "11111111-1111-4111-8111-111111111111", "--format", "json"]);
 
     expect(errSpy.mock.calls.map((call) => String(call[0])).join("")).toMatch(/showing the first 1 of 120 log rows/);
+    // Without it OpenSearch stops counting at 10,000 and the notice would understate the total.
+    expect(searchBodies[0]?.["track_total_hits"]).toBe(true);
     logSpy.mockRestore();
     errSpy.mockRestore();
   });

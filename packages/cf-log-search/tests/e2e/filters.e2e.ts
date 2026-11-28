@@ -38,7 +38,7 @@ async function searchIds(args: readonly string[]): Promise<readonly string[]> {
 test("--query requires every word to appear in the message, not just one of them", async () => {
   expect(await searchIds(["--query", "refused db"])).toEqual(["app-2"]);
   // Under OR semantics "refused" alone would still have matched app-2.
-  expect(await searchIds(["--query", "refused nonexistentword"])).toEqual([]);
+  expect(await searchIds(["--query", "refused banana"])).toEqual([]);
 });
 
 test("--exclude-logger drops a chatty logger's rows and keeps the rest of the level", async () => {
@@ -48,7 +48,7 @@ test("--exclude-logger drops a chatty logger's rows and keeps the rest of the le
 
 test("--exclude-query drops rows containing every word of the text", async () => {
   expect(await searchIds(["--level", "error", "--exclude-query", "export failed"])).toEqual(["app-2"]);
-  expect(await searchIds(["--level", "error", "--exclude-query", "export nonexistentword"])).toEqual(["app-2", "tel-1"]);
+  expect(await searchIds(["--level", "error", "--exclude-query", "export banana"])).toEqual(["app-2", "tel-1"]);
 });
 
 test("--logger keeps only that logger's rows", async () => {
@@ -68,6 +68,56 @@ test("a --limit beyond one page (Point-in-Time paging) returns the same newest-f
 
   expect(onePage.length).toBe(9);
   expect(paged).toEqual(onePage);
+});
+
+test("rows keep every mapped field through the _source restriction search sends", async () => {
+  // The fake applies `_source.includes` like OpenSearch does, so a field missing from the
+  // restriction list would come back as "" here instead of its value.
+  const rtr = await runCli(["search", ...targetArgs(), "--app", "acme-svc-object", "--limit", "1", "--format", "json"], env());
+  expect(JSON.parse(rtr.stdout)).toEqual([
+    {
+      id: "obj-1",
+      timestamp: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/),
+      sourceType: "RTR",
+      appName: "acme-svc-object",
+      appId: "a0a0a0a0-0000-4000-8000-000000000001",
+      spaceName: "app",
+      orgName: "acme-demo-org",
+      level: "",
+      logger: "",
+      message: "GET /ObjectService/Items?$filter=id%20eq%201 -> 200 (16.9ms)",
+      correlationId: "22222222-2222-4222-8222-222222222222",
+      vcapRequestId: "88888888-8888-4888-8888-888888888888",
+      traceId: "11112222333344445555666677778888",
+      spanId: "beefbeefbeefbeef",
+      method: "GET",
+      path: "/ObjectService/Items?$filter=id%20eq%201",
+      responseStatus: 200,
+      responseTimeMs: 16.9,
+    },
+  ]);
+
+  const app = await runCli(["search", ...targetArgs(), "--logger", "metrics-exporter", "--format", "json"], env());
+  expect(JSON.parse(app.stdout)).toEqual([
+    {
+      id: "tel-1",
+      timestamp: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/),
+      sourceType: "APP/PROC/WEB",
+      appName: "acme-svc-user",
+      appId: "a0a0a0a0-0000-4000-8000-000000000002",
+      spaceName: "app",
+      orgName: "acme-demo-org",
+      level: "error",
+      logger: "metrics-exporter",
+      message: "metrics export failed: deadline exceeded",
+      correlationId: "12121212-1212-4212-8212-121212121212",
+      vcapRequestId: "",
+      traceId: "",
+      spanId: "",
+      method: "",
+      path: "",
+    },
+  ]);
 });
 
 test("a result cut by --limit says so, and an exact fit does not", async () => {

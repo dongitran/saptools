@@ -155,13 +155,38 @@ describe("search command", () => {
     errorSpy.mockRestore();
   });
 
-  it.each(["not-a-number", "1e2", "", "50.5"])("rejects --status %j before any network call", async (status) => {
+  it.each(["not-a-number", "1e2", "", "50.5", "99", "600", "99999999999999999999"])("rejects --status %j before any network call", async (status) => {
     const program = new Command();
     registerSearchCommand(program);
     const errorSpy = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
     program.exitOverride();
 
     await expect(program.parseAsync(["node", "cf-log-search", "search", "--status", status])).rejects.toThrow(/--status/);
+    expect(rawMock).not.toHaveBeenCalled();
+
+    errorSpy.mockRestore();
+  });
+
+  it.each(["100", "599"])("accepts the boundary --status %s", async (status) => {
+    await runSearch(["--status", status, "--format", "json"]);
+
+    const query = searchBodies()[0]?.["query"] as { bool: { filter: unknown[] } };
+    expect(query.bool.filter).toContainEqual({ term: { response_status: Number(status) } });
+  });
+
+  it.each([
+    ["--query", "???"],
+    ["--query", "   "],
+    ["--exclude-query", "..."],
+  ])("rejects %s %j, which has no word to match on, before any network call", async (flag, text) => {
+    // Text with no letter or digit analyzes to zero tokens: --query would silently match nothing,
+    // --exclude-query would silently exclude nothing.
+    const program = new Command();
+    registerSearchCommand(program);
+    const errorSpy = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    program.exitOverride();
+
+    await expect(program.parseAsync(["node", "cf-log-search", "search", flag, text])).rejects.toThrow(new RegExp(flag));
     expect(rawMock).not.toHaveBeenCalled();
 
     errorSpy.mockRestore();

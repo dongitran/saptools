@@ -33,10 +33,14 @@ If `cf-log-search` is missing, install it from `@saptools/cf-log-search`:
    default; pass `--raw --index <one-concrete-index>` only if you need the real mapping).
 2. `search` is the core command — time-bounded (`--since`/`--until`, default `--since 1h`),
    filterable by `--app`/`--log-space`/`--level`/`--logger`/`--source-type`, full-text `--query`
-   against the message (every word must appear, in any order; application-log rows only — router
-   rows have no message field, they are already fully structured), and exact
-   `--vcap-request-id`/`--correlation-id`/`--status` filters. `--exclude-logger <name>` and
-   `--exclude-query <text>` (both repeatable) drop a chatty logger or a recurring message.
+   against the message (application-log rows only — router rows have no message field, they are
+   already fully structured), and exact `--vcap-request-id`/`--correlation-id`/`--status` filters.
+   `--query` is plain words, every one of which must appear, in any order: there is no `OR`/`NOT`,
+   quoting or wildcard syntax (`OR` is just another word to match), and a dotted name such as
+   `com.example.Service` or an IP address is a single word, so a fragment of it does not match.
+   `--exclude-logger <name>` and `--exclude-query <text>` (both repeatable) drop a chatty logger or
+   a recurring message; like `--query` they only ever apply to application-log rows, never to
+   router rows.
 3. `count` answers "how many", without fetching rows — cheap even over a wide time range. It takes
    exactly the same filters as `search`.
 4. Retention is **not fixed** — it shrinks as ingestion volume grows. Do not assume "logs from N
@@ -121,8 +125,12 @@ cf-log-search top-routes --since 24h --limit 10
 ```
 
 A route is the request path with its query string removed, so one OData endpoint called with many
-different `$filter`/`$select` values is counted once. Pass `--with-query-string` (on `top-routes`,
-or on `latency --by route`) to rank each distinct full request separately instead.
+different `$filter`/`$select` values is counted once. Parameters inside the path itself, such as an
+OData function call `Fn(a=1,b=2)`, still make separate routes. Pass `--with-query-string` (on
+`top-routes`, or on `latency --by route`) to rank each distinct full request separately instead.
+Grouping by path runs a small Painless script over every router row in the window: if a very long
+window times out, narrow `--since`/`--until`; if an instance rejects inline scripts, fall back to
+`--with-query-string`.
 
 Correlate a log line to its trace:
 

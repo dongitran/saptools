@@ -19,7 +19,7 @@ export const DEFAULT_SEARCH_LIMIT = 100;
 /** Hard cap independent of any time bound — 41M docs and climbing (~2.8M/24h measured), the same class of risk as cf-otel's already-fixed unbounded-`top` issue. */
 export const MAX_ROWS_FETCHED = 5_000;
 export const DEFAULT_PIT_KEEP_ALIVE = "1m";
-/** Per-page size for `pitSearchAll` calls — not user-configurable, just an internal fetch-batching tuning knob. */
+/** Per-page size for `search`'s fetches (`fetchNewestHits`): a `--limit` up to this is one plain request, a larger one pages through a Point-in-Time. Not user-configurable, just an internal fetch-batching tuning knob. */
 export const SEARCH_PAGE_SIZE = 500;
 
 export const DEFAULT_HTTP_TIMEOUT_MS = 60_000;

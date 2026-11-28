@@ -162,6 +162,15 @@ describe("fetchNewestHits", () => {
     expect(result).toEqual({ hits: [{ id: "a", source: { n: 1 } }, { id: "b", source: { n: 2 } }], totalHits: 2, truncated: false });
   });
 
+  it("still answers with one plain search when maxTotal is exactly one page", async () => {
+    const { client, calls } = plainSearchClient({ hits: { total: { value: 0 }, hits: [] } });
+
+    await fetchNewestHits(client, "logs-cfsyslog-*", { match_all: {} }, { pageSize: 500, maxTotal: 500 });
+
+    expect(calls.map((call) => `${call.method} ${call.path}`)).toEqual(["GET logs-cfsyslog-*/_search"]);
+    expect(calls[0]?.body?.["size"]).toBe(500);
+  });
+
   it("reports a single-page answer as truncated when more documents match than were returned", async () => {
     const { client } = plainSearchClient({ hits: { total: { value: 5_000 }, hits: [{ _id: "a", _source: {} }] } });
 

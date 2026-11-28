@@ -7,25 +7,22 @@ export interface RtrAnalyticsFilters {
 }
 
 /**
- * The filter clauses every RTR-analytics command (`errors`, `latency`,
- * `top-routes`) shares: always scoped to `source_type: RTR` (these commands
- * are meaningless on APP-log rows, which have no `response_status`/
- * `response_time_ms`), the same default-1h time range as `search`/`count`,
- * and an optional `app_name.keyword` filter. Three call sites — this repo's
- * Rule of Three — is why this is a shared helper rather than copied a third
- * time (contrast with Phase 1's `apps`/`sources`, which stayed at two).
- */
-/**
  * Painless that buckets an RTR row by its request path, the query string
  * cut off. `request` is the raw request target (path and query), so a terms
  * aggregation on `request.keyword` ranks every distinct OData
  * `$filter`/`$select`/`$top` combination as its own route — verified live:
  * thousands of distinct values a day, and one of the busiest endpoints
  * missing from the top 20 because no single variant of it was frequent
- * enough. The script costs more on the cluster than a plain field terms
- * aggregation but stayed well inside the request timeout over a seven-day
- * window. `containsKey` guards an index generation without a
- * `request.keyword` mapping, where `doc[...]` would throw.
+ * enough. `request.keyword` carries no `ignore_above` in any backing-index
+ * generation checked, so long OData targets still get a bucket. The script
+ * costs more on the cluster than a plain field terms aggregation but stayed
+ * well inside the request timeout over windows of several weeks.
+ * `containsKey` guards an index generation without a `request.keyword`
+ * mapping, where `doc[...]` would throw.
+ *
+ * No test can run Painless: after editing this, run `top-routes --since 1h`
+ * against a live Cloud Logging instance before updating the unit test that
+ * pins the exact text.
  */
 export const ROUTE_PATH_SCRIPT =
   "if (!doc.containsKey('request.keyword') || doc['request.keyword'].size() == 0) { return null; } " +
@@ -40,6 +37,15 @@ export function routeTermsSource(withQueryString: boolean): Record<string, unkno
   return { script: { lang: "painless", source: ROUTE_PATH_SCRIPT } };
 }
 
+/**
+ * The filter clauses every RTR-analytics command (`errors`, `latency`,
+ * `top-routes`) shares: always scoped to `source_type: RTR` (these commands
+ * are meaningless on APP-log rows, which have no `response_status`/
+ * `response_time_ms`), the same default-1h time range as `search`/`count`,
+ * and an optional `app_name.keyword` filter. Three call sites — this repo's
+ * Rule of Three — is why this is a shared helper rather than copied a third
+ * time (contrast with Phase 1's `apps`/`sources`, which stayed at two).
+ */
 export function buildRtrFilterClauses(filters: RtrAnalyticsFilters, now: () => Date = () => new Date()): Record<string, unknown>[] {
   const clauses: Record<string, unknown>[] = [{ term: { "source_type.keyword": "RTR" } }];
   const range = resolveTimeRange(filters.since, filters.until, now);

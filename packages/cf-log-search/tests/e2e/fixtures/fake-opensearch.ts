@@ -24,6 +24,7 @@ function rtrDoc(id: string, appName: string, timestamp: string, status: number, 
       "@timestamp": timestamp,
       source_type: "RTR",
       app_name: appName,
+      app_id: "a0a0a0a0-0000-4000-8000-000000000001",
       space_name: "app",
       organization_name: "acme-demo-org",
       method: "GET",
@@ -34,8 +35,8 @@ function rtrDoc(id: string, appName: string, timestamp: string, status: number, 
       correlation_id: "22222222-2222-4222-8222-222222222222",
       trace_id: traceId,
       span_id: "beefbeefbeefbeef",
-      // Real RTR documents carry dozens of fields; a few the row mapper never reads, so a
-      // `_source` restriction that drops them must not change any mapped row.
+      // Real RTR documents carry dozens of fields the row mapper never reads; these stand in for
+      // them, so the `_source` restriction `search` sends is exercised against extra fields.
       x_forwarded_for: "203.0.113.7",
       user_agent: "example-client/1.0",
     },
@@ -49,6 +50,7 @@ function appLogDoc(id: string, appName: string, timestamp: string, level: string
       "@timestamp": timestamp,
       source_type: "APP/PROC/WEB",
       app_name: appName,
+      app_id: "a0a0a0a0-0000-4000-8000-000000000002",
       space_name: "app",
       organization_name: "acme-demo-org",
       level,
@@ -155,12 +157,18 @@ function tokens(text: string): readonly string[] {
   return text.toLowerCase().split(/[^a-z0-9]+/).filter((token) => token.length > 0);
 }
 
-/** `match`'s real semantics: the query's words are ORed unless `operator: "and"` asks for all of them. */
+/**
+ * `match`'s real semantics: the query's words are ORed unless `operator: "and"` asks for all of
+ * them, and a query that analyzes to no words matches nothing (`zero_terms_query: none`).
+ */
 function matchesText(fieldValue: unknown, spec: unknown): boolean {
   const query = isRecord(spec) ? spec["query"] : spec;
   const requireAll = isRecord(spec) && spec["operator"] === "and";
   const haystack = new Set(tokens(typeof fieldValue === "string" ? fieldValue : ""));
   const wanted = tokens(String(query));
+  if (wanted.length === 0) {
+    return false;
+  }
   return requireAll ? wanted.every((token) => haystack.has(token)) : wanted.some((token) => haystack.has(token));
 }
 
@@ -260,6 +268,7 @@ interface PitState {
 const openPits = new Map<string, PitState>();
 let pitCounter = 0;
 
+/** The snapshot is frozen newest-first: the CLI's only Point-in-Time caller always sorts `[@timestamp desc, _doc asc]`, so the fake does not re-sort per page. */
 function handleOpenPit(_path: string): unknown {
   pitCounter += 1;
   const pitId = `fake-pit-${String(pitCounter)}`;
@@ -411,8 +420,9 @@ function handlePlainSearch(body: Record<string, unknown>): unknown {
     return { hits: { total: { value: matches.length }, hits: [] }, aggregations: buildAggregations(matches, aggs) };
   }
   // Row-returning plain searches: `trace`'s `vcap_request_id` lookup and `search` when its whole
-  // result fits one page. Honors `sort`, `size` (OpenSearch's default is 10) and `_source`, as
-  // the real cluster does, so a result that only looked right unsorted or unprojected fails here.
+  // result fits one page. Honors a leading `@timestamp` sort, `size` (OpenSearch's default is 10)
+  // and `_source.includes` the way the real cluster does, so the e2e row assertions see the same
+  // order and the same fields a live search would.
   const size = typeof body["size"] === "number" ? body["size"] : 10;
   const page = sortedForBody(matches, body).slice(0, size);
   return { hits: { total: { value: matches.length }, hits: page.map((doc) => ({ _id: doc._id, _source: projectSource(doc._source, body) })) } };
