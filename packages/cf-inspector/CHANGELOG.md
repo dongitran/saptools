@@ -1,5 +1,74 @@
 # Changelog
 
+## 0.10.1
+
+### Fixed
+
+- `Debugger.enable` no longer fails on a large app behind a slow tunnel.
+  - It answers only after one `Debugger.scriptParsed` per loaded script, which can be many megabytes.
+  - The fixed 60 s request timeout used to cut it off while scripts were still arriving. `snapshot`, `watch`, `log`, `exception`, `list-scripts`, and `check-breakpoint` then failed with `CDP_REQUEST_FAILED`.
+  - The timeout now restarts with every script, and fires only after 60 s without one.
+- Signals stop every command cleanly.
+  - A SIGINT or SIGTERM while the connection is still being set up stops the command at once. Before, it waited until `Debugger.enable` finished or timed out.
+  - On such a signal, `snapshot` and `exception` report `ABORTED`, and `log` and `watch` end with their `{"stopped":"signal"}` trailer and exit 0.
+  - Every command now handles SIGHUP, SIGINT, and SIGTERM, and ignores a repeated signal until it has closed the tunnel and released the target lock.
+  - After SIGHUP, writes to the closed terminal no longer end the process before cleanup has finished.
+  - Before, the process ended at once on a second Ctrl+C, on a closed terminal, or on any signal to `attach`, `list-targets`, `list-scripts`, `check-breakpoint`, or `eval`. In Cloud Foundry mode that left the tunnel and its `cf-debugger` session behind.
+- A target that exits while a command is attached, for example during a restart, can now exit.
+  - Node waits for every attached debugger client before it ends the process.
+  - The command now disconnects when the isolate's default context is destroyed. `log` ends with its `"transport-closed"` trailer.
+- Large values no longer break a capture.
+  - Arrays and typed arrays longer than 1000 elements are read only as far as they are shown.
+  - Before, every element was read. A million-element array kept the target paused for seconds, and its answer exceeded the WebSocket's 100 MiB limit, which closed the connection. The command still exited 0, the captures fell back to descriptions, and the resume failed. A paused worker thread stayed paused for good.
+  - CDP messages up to 512 MiB are accepted, so a capture of a very large string is received and truncated instead of closing the connection.
+  - An object keyed by numbers, or a sparse array, no longer turns into a JSON array filled with millions of `null` holes.
+- Captures render the right value for several cases that used to render wrongly:
+
+  | Value | Before | Now |
+  | --- | --- | --- |
+  | `null` | `"undefined"` | `null` |
+  | top-level array | object keyed by index | array |
+  | getter | `"undefined"` | `[getter]` |
+  | RegExp | `{"lastIndex":0}` | its source |
+  | thrown `null` or `undefined` | an error | the value |
+
+  A capture that starts with `{` is evaluated as an object literal instead of failing with a `SyntaxError`.
+- `log` no longer stops the app at a `debugger` statement in the application.
+  - It sets `Debugger.setSkipAllPauses` before it enables the Debugger domain.
+  - Breakpoint conditions still run, so logpoints report as before.
+- Logpoint values are reported exactly.
+  - A string that looked like JSON used to be re-parsed: `"1.50"` became `1.5`, and `"9007199254740993"` lost precision.
+  - `undefined`, functions, and symbols used to arrive as an empty value, and a BigInt as an error.
+  - Values are now also cut to `--max-value-length` inside the inspectee, so a large value no longer crosses the tunnel in full on every hit.
+- `--remote-root` and breakpoint paths are read as written.
+  - A literal root whose last segment looks like regex flags, such as `/home/vcap/app/node_modules/ms`, is a path again.
+  - A regex root that does not compile is rejected with `INVALID_REMOTE_ROOT`.
+  - Flags of a `/pattern/flags` root are reported as ignored.
+  - `check-breakpoint` matches scripts without the unicode flag, as V8 does.
+  - A breakpoint path such as `.next/server/page.js` keeps its leading dot.
+- Messages:
+  - When V8 moves a breakpoint to another line in every isolate, the command says which line.
+  - The "no hit was observed" warning mentions conditions and hit counts.
+  - `--port` outside 1–65535 fails at once with `INVALID_ARGUMENT`.
+  - `--host` no longer shows its default twice in the help.
+- The final error line shows the code of any error, such as `SSH_NOT_ENABLED` from the tunnel, and an `AggregateError` lists its cause and each nested error.
+- A connection whose setup failed is reported at once. Before, the error waited for another request timeout on an inspector that had stopped answering.
+
+### Changed
+
+- **BEHAVIOR CHANGE for logpoint payloads:**
+  - `buildLogpointCondition` now reports `{ "s", "t", "k": typeof value, "v": text }`, plus `"n"` (the full length) when `v` was cut, or `{ "s", "t", "e" }` on error.
+  - `v` is always present: a string itself, the JSON text of another value, or its `String()` text when it has no JSON form. A BigInt is sent as `"<digits>n"`.
+  - The new `maxValueLength` option cuts `v` in the inspectee.
+- Log events gain a `type` field. `raw` is present exactly when the expression returned a string.
+
+### Added
+
+- `connectInspector` and `connectInspectorGroup` accept `signal` (an `AbortSignal`) and `skipAllPauses`.
+- `CdpClient.send` accepts `{ progressEvents }`: events that restart the request timeout.
+- `CdpClient.dispose` accepts the error that pending requests fail with.
+- `GetPropertiesOptions.nonIndexedPropertiesOnly`.
+
 ## 0.10.0
 
 ### Fixed
