@@ -76,9 +76,12 @@ export async function streamLogpoint(
     options.maxValueLength ?? DEFAULT_STREAM_MAX_VALUE_LENGTH,
   );
   const sentinel = generateSentinel();
+  // The inspectee cuts values to the limit itself, so a large value costs no
+  // bandwidth and no message can grow without bound.
   const condition = buildLogpointCondition(sentinel, options.expression, {
     ...(options.condition === undefined ? {} : { predicate: options.condition }),
     ...(hitCount === undefined ? {} : { hitCount }),
+    maxValueLength,
   });
   let emitted = 0;
   let maxEventsReached = false;

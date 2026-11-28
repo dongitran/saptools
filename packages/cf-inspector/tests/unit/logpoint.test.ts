@@ -33,6 +33,23 @@ describe("buildLogpointCondition", () => {
     expect(typeof event?.["t"]).toBe("number");
   });
 
+  it("tags every value with its type so a string is never mistaken for JSON", () => {
+    expect(payloadsOf(buildLogpointCondition(sentinel, "\"1.50\""))[0]).toMatchObject({ v: "1.50", k: "string" });
+    expect(payloadsOf(buildLogpointCondition(sentinel, "1.5"))[0]).toMatchObject({ v: "1.5", k: "number" });
+    expect(payloadsOf(buildLogpointCondition(sentinel, "undefined"))[0]).toMatchObject({ v: "undefined", k: "undefined" });
+    expect(payloadsOf(buildLogpointCondition(sentinel, "5n"))[0]).toMatchObject({ v: "5n", k: "bigint" });
+    expect(payloadsOf(buildLogpointCondition(sentinel, "Symbol(\"tag\")"))[0]).toMatchObject({ v: "Symbol(tag)", k: "symbol" });
+    expect(payloadsOf(buildLogpointCondition(sentinel, "null"))[0]).toMatchObject({ v: "null", k: "object" });
+  });
+
+  it("cuts a long value to the limit inside the inspectee and reports its full length", () => {
+    const [cut] = payloadsOf(buildLogpointCondition(sentinel, "s", { maxValueLength: 3 }));
+    expect(cut).toMatchObject({ v: "loc", k: "string", n: 7 });
+    const [whole] = payloadsOf(buildLogpointCondition(sentinel, "s", { maxValueLength: 7 }));
+    expect(whole).toMatchObject({ v: "local-s", k: "string" });
+    expect(whole?.["n"]).toBeUndefined();
+  });
+
   it("sends strings as-is and other values as JSON text", () => {
     expect(payloadsOf(buildLogpointCondition(sentinel, "s"))[0]?.["v"]).toBe("local-s");
     expect(payloadsOf(buildLogpointCondition(sentinel, "r"))[0]?.["v"]).toBe('{"statusCode":200}');
@@ -173,8 +190,28 @@ describe("parseLogEvent", () => {
     expect(Date.parse(event?.ts ?? "")).toBeGreaterThanOrEqual(before);
   });
 
-  it("decodes a JSON-encoded string value back to the original string", () => {
-    expect(parseLogEvent(payload({ v: '"hi"' }), sentinel, location)?.value).toBe("hi");
+  it("keeps a string value exactly as the expression returned it", () => {
+    for (const text of ['"hi"', "1.50", "9007199254740993", "12345678901234567890", "1e400", "null"]) {
+      expect(parseLogEvent(payload({ v: text, k: "string" }), sentinel, location)).toMatchObject({
+        value: text,
+        raw: text,
+        type: "string",
+      });
+    }
+  });
+
+  it("reports a non-string value as the inspectee rendered it, with its type and no raw copy", () => {
+    const event = parseLogEvent(payload({ v: "undefined", k: "undefined" }), sentinel, location);
+    expect(event).toMatchObject({ value: "undefined", type: "undefined" });
+    expect(event?.raw).toBeUndefined();
+  });
+
+  it("takes the full length from the inspectee when it cut the value itself", () => {
+    expect(parseLogEvent(payload({ v: "abcd", k: "string", n: 10 }), sentinel, location, 4)).toMatchObject({
+      value: "abcd",
+      truncated: true,
+      originalLength: 10,
+    });
   });
 
   it("preserves an unparseable raw payload as both value and raw", () => {
@@ -214,9 +251,10 @@ describe("parseLogEvent", () => {
     });
   });
 
-  it("re-stringifies a JSON object so the value field is a stable JSON string", () => {
-    const event = parseLogEvent(payload({ v: '{ "id": 7, "name": "x" }' }), sentinel, location);
+  it("passes the JSON text of an object through unchanged", () => {
+    const event = parseLogEvent(payload({ v: '{"id":7,"name":"x"}', k: "object" }), sentinel, location);
     expect(event?.value).toBe('{"id":7,"name":"x"}');
+    expect(event?.type).toBe("object");
     expect(event?.raw).toBeUndefined();
   });
 });
@@ -437,7 +475,10 @@ describe("streamLogpoint", () => {
     const setCall = sendCalls.find((call) => call.method === "Debugger.setBreakpointByUrl");
     const sentinelMatch = /__CFI_LOG_[0-9a-f]+__/.exec(String(setCall?.params["condition"]));
     expect(sentinelMatch?.[0]).toBeDefined();
-    fire(sentinelMatch?.[0] ?? "", JSON.stringify("abcdef"));
+    // The inspectee cuts the value itself; this payload comes from an older
+    // reporter that did not, so the stream cuts it.
+    expect(String(setCall?.params["condition"])).toContain("rendered.slice(0, 5)");
+    fire(sentinelMatch?.[0] ?? "", "abcdef");
     await expect(stream).resolves.toMatchObject({ emitted: 1, stoppedReason: "max-events" });
     expect(events[0]).toMatchObject({
       value: "abcde",

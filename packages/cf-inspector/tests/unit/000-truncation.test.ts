@@ -392,7 +392,7 @@ describe("tiered command defaults", () => {
       JSON.stringify({ s: "sentinel", ...fields });
     const location = { file: "handler.mjs", line: 5 };
     const defaultEvent = logpointInternals.parseLogEvent(
-      payload({ v: JSON.stringify(value) }),
+      payload({ v: value, k: "string" }),
       "sentinel",
       location,
     );
@@ -403,7 +403,7 @@ describe("tiered command defaults", () => {
     });
 
     const exactEvent = logpointInternals.parseLogEvent(
-      payload({ v: JSON.stringify("abcdef") }),
+      payload({ v: "abcdef", k: "string" }),
       "sentinel",
       location,
       5,
