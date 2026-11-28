@@ -1,5 +1,27 @@
 # Changelog
 
+## Unreleased
+
+This patch closes the gaps found by independent verification of the published 0.3.3 package.
+
+- **`list` and `status` no longer wait ten seconds per leftover home while the state lock is
+  busy.** The unclaimed-home sweep waits at most a second for the lock on each recheck, and the
+  first recheck that cannot finish ends the sweep, leaving the rest for a later run. Before, a lock
+  held elsewhere during the sweep cost ten seconds for every remaining old home. `start` was
+  already bounded by its startup deadline.
+- **A key beside `--session-id` is checked without Cloud Foundry.** `stop --session-id` and
+  `status --session-id` check the key options given with it (`--app`, `--instance`, `--node-pid`,
+  `--process`, and the scope options) as they check any key, and no longer read the current
+  `cf target` to complete a key that selects nothing. Before, a non-integer `--instance` or
+  `--node-pid` without `--app` was silently ignored. `status --session-id <id> --app <app>`
+  failed with `CF_TARGET_FAILED` when no target was set, and `stop` did the same.
+- **An empty query or fragment in `--api-endpoint` is rejected** (`https://host/?`,
+  `https://host#`), as a non-empty one already was.
+- The README states which values CF and tunnel diagnostics mask (those of `SAP_EMAIL` and
+  `SAP_PASSWORD`), lists every endpoint spelling that compares equal, and gives the exit status of
+  `start` after another terminal's `stop` when cleanup is incomplete. The `stop` and `status`
+  help describes `--api-endpoint` as checked and compared in canonical form.
+
 ## 0.3.3 — 2026-11-28
 
 This patch closes gaps found by independent testing of the published 0.3.2 package. Two fixes

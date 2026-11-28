@@ -1265,6 +1265,8 @@ test("Explicit empty or padded --region, --org and --space values fail before an
       ["status", "--session-id", "any-session", "--app", "demo-app", "--instance", "abc"],
       "--instance must be an integer.",
     ],
+    [["status", "--session-id", "any-session", "--instance", "abc"], "--instance must be an integer."],
+    [["stop", "--session-id", "any-session", "--node-pid", "abc"], "--node-pid must be an integer."],
   ];
 
   try {
@@ -1273,6 +1275,13 @@ test("Explicit empty or padded --region, --org and --space values fail before an
       expect(result.code, args.join(" ")).toBe(1);
       expect(result.stderr, args.join(" ")).toContain(`Error [UNSAFE_INPUT]: ${message}`);
     }
+    // Beside --session-id a valid key selects nothing, so it never needs a current cf target.
+    const status = await runCliCommand(env, ["status", "--session-id", "any-session", "--app", "demo-app"]);
+    expect(status.code, status.stderr).toBe(0);
+    expect(status.stdout.trim()).toBe("null");
+    const stop = await runCliCommand(env, ["stop", "--session-id", "any-session", "--app", "demo-app"]);
+    expect(stop.code, stop.stderr).toBe(1);
+    expect(stop.stderr).toContain("Error [SESSION_NOT_FOUND]");
     // No value was filled from the shell's current cf target, and nothing ran against a target.
     expect(await readFakeCommands(homeDir)).toEqual([]);
   } finally {

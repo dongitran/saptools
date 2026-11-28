@@ -106,7 +106,10 @@ describe("orphan CF home cleanup", () => {
 
     // Only the old unclaimed home goes to doctor's locked recheck; a session writes its record
     // before its home, but a new unclaimed home may still be registering.
-    expect(mocks.cleanupOrphanHome.mock.calls).toEqual([["unclaimed-old", unclaimedOld, undefined]]);
+    // The sweep is opportunistic, so a busy lock costs it at most a second.
+    expect(mocks.cleanupOrphanHome.mock.calls).toEqual([
+      ["unclaimed-old", unclaimedOld, { timeoutMs: 1_000 }],
+    ]);
   });
 
   it("gives each locked recheck the caller's deadline and stops once it is aborted", async (): Promise<void> => {
@@ -129,7 +132,27 @@ describe("orphan CF home cleanup", () => {
     await pruneAndCleanupOrphans(stateAccess);
 
     expect(mocks.cleanupOrphanHome.mock.calls).toEqual([
-      ["unclaimed-a", join(homesRoot, "unclaimed-a"), stateAccess],
+      ["unclaimed-a", join(homesRoot, "unclaimed-a"), { signal: deadline.signal, timeoutMs: 1_000 }],
+    ]);
+  });
+
+  it("stops the sweep at the first recheck that cannot finish", async (): Promise<void> => {
+    // A lock held elsewhere (or a home that cannot be deleted) would cost every later home the same.
+    const homesRoot = join(tempDir, "cf-debugger-homes-v2");
+    const elevenMinutesAgo = new Date(Date.now() - 11 * 60 * 1_000);
+    for (const name of ["unclaimed-a", "unclaimed-b"]) {
+      await mkdir(join(homesRoot, name, ".cf"), { recursive: true });
+      await utimes(join(homesRoot, name), elevenMinutesAgo, elevenMinutesAgo);
+    }
+    mocks.isOwnedSessionCfHomeDir.mockReturnValue(true);
+    mocks.readAndPruneActiveSessions.mockResolvedValue({ sessions: [], removed: [] });
+    mocks.cleanupOrphanHome.mockResolvedValue("failed");
+
+    await pruneAndCleanupOrphans({ timeoutMs: 300 });
+
+    // A caller's shorter wait is kept; the first failure ends the sweep.
+    expect(mocks.cleanupOrphanHome.mock.calls).toEqual([
+      ["unclaimed-a", join(homesRoot, "unclaimed-a"), { timeoutMs: 300 }],
     ]);
   });
 

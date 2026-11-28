@@ -19,6 +19,8 @@ const STALE_TEMP_AGE_MS = 24 * 60 * 60 * 1_000;
 // A session writes its record before it creates its home, so an unclaimed home this old cannot
 // belong to a session that is still registering.
 const UNCLAIMED_HOME_GRACE_MS = 10 * 60 * 1_000;
+// The sweep is opportunistic: a lock busy for longer than this leaves the homes for a later run.
+const SWEEP_LOCK_WAIT_MS = 1_000;
 
 export interface PruneCleanupResult {
   readonly sessions: readonly ActiveSession[];
@@ -65,6 +67,10 @@ async function removeUnclaimedHomes(stateAccess?: StateAccessOptions): Promise<v
     return;
   }
   const { candidates } = await discoverOrphanHomes(await readSessionSnapshot(stateAccess));
+  const recheckAccess: StateAccessOptions = {
+    ...(stateAccess?.signal === undefined ? {} : { signal: stateAccess.signal }),
+    timeoutMs: Math.min(stateAccess?.timeoutMs ?? SWEEP_LOCK_WAIT_MS, SWEEP_LOCK_WAIT_MS),
+  };
   const now = Date.now();
   for (const candidate of candidates) {
     // start passes its startup deadline: once it is over, the remaining homes wait for a later run.
@@ -77,8 +83,12 @@ async function removeUnclaimedHomes(stateAccess?: StateAccessOptions): Promise<v
     const mtimeMs = await modifiedAt(candidate.path);
     if (mtimeMs !== undefined && now - mtimeMs >= UNCLAIMED_HOME_GRACE_MS) {
       // As in doctor, the claim is checked again under the state lock right before the removal,
-      // so neither a stale snapshot nor clock skew between hosts can remove a claimed home.
-      await cleanupOrphanHome(candidate.sessionId, candidate.path, stateAccess);
+      // so neither a stale snapshot nor clock skew between hosts can remove a claimed home. A busy
+      // lock or an undeletable home ends the sweep, so it never waits once per remaining home.
+      const status = await cleanupOrphanHome(candidate.sessionId, candidate.path, recheckAccess);
+      if (status === "failed") {
+        return;
+      }
     }
   }
 }

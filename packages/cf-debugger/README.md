@@ -143,9 +143,9 @@ URL with no userinfo, query, fragment, or non-root path. Invalid values are
 rejected before `cf api` or `cf auth`. Version 0.2.2 intentionally rejects
 plaintext `http://` landscapes because credentials would be sent to that
 endpoint. An accepted endpoint is recorded, compared, and passed to `cf api` in
-one canonical spelling, so letter case, a default `:443` port, a root dot after
-the host name, and a trailing slash do not make a second session for the same
-app. `stop` and `status` check their `--api-endpoint` the same way; a session
+one canonical spelling, so letter case, a default `:443` port, `https:/` with
+one slash, a percent-encoded host, a root dot after the host name, and a
+trailing slash do not make a second session for the same app. `stop` and `status` check their `--api-endpoint` the same way; a session
 recorded by an older version under an endpoint this rejects is still selected by
 `--session-id`, by its key without `--api-endpoint`, or by `stop --all`.
 
@@ -243,12 +243,17 @@ that cannot be inspected remains explicit rather than being guessed. Like
 each record they prune, any owned `CF_HOME` that no record from any host claims
 once it is ten minutes old (left by an interrupted prune), and state and lock
 temp files older than a day. Each unclaimed home is checked again under the state
-lock right before its removal. While a backup of an invalid state file
-(`*.corrupt-*`) remains, unclaimed homes are left to `doctor --cleanup`, because
-restoring that backup would claim them again.
+lock right before its removal, waiting at most a second for the lock; a lock that
+stays busy, or a home that cannot be deleted, leaves the rest for a later run.
+While a backup of an invalid state file (`*.corrupt-*`) remains, unclaimed homes
+are left to `doctor --cleanup`, because restoring that backup would claim them
+again.
 
 `status` prints `null` only when no exact session matches. Ambiguity is a coded
 `SESSION_AMBIGUOUS` failure; refine with session ID, API endpoint, or Node PID.
+A key given beside `--session-id` (`--app`, `--instance`, `--node-pid`, scope
+options) selects nothing; `status` and `stop` check it as they check any key, but
+never read the current `cf target` to complete it.
 
 ### `doctor`
 
@@ -396,8 +401,9 @@ and `CF_PASSWORD` in its environment. An API endpoint shown in an error, whether
 from `--api-endpoint` or from the current `cf target`, keeps at most its scheme and
 host. A value containing `@` keeps only its scheme, and one that does not parse as a
 URL with a host is not shown at all, so embedded credentials or tokens never reach
-the error. CF command and tunnel diagnostics are bounded
-and redact sensitive values before they reach errors or verbose output.
+the error. CF command and tunnel diagnostics are bounded, and the `SAP_EMAIL`
+and `SAP_PASSWORD` values are masked in them before they reach errors or verbose
+output; any other text a `cf` command or the tunnel prints is shown as it is.
 `CF_COLOR=false` is forced so ANSI escapes cannot corrupt output parsing.
 
 ## Environment variables
@@ -446,7 +452,7 @@ domain code; it is never converted into success.
 | `70` | Tunnel or lifecycle cleanup failed; ownership state or a credential-bearing home may remain, even when a signal started the stop, or after a `stop` that removed the record but not the home. The startup error is printed first, then each cleanup step that did not finish |
 | SSH child's nonzero code | An unexpected numeric SSH exit is preserved, for example `255` |
 | `128 + signal` | Tunnel child died from a signal, for example `137` for `SIGKILL` |
-| `129`, `130`, `143` | Stopped by `SIGHUP` (terminal closed), `SIGINT`, or `SIGTERM` after an orderly stop. `start` also exits `130` (`Aborted: Operation aborted by caller`) when a `cf-debugger stop` from another terminal cancels it during startup; after `ready`, such a stop makes `start` exit `0` |
+| `129`, `130`, `143` | Stopped by `SIGHUP` (terminal closed), `SIGINT`, or `SIGTERM` after an orderly stop. `start` also exits `130` (`Aborted: Operation aborted by caller`) when a `cf-debugger stop` from another terminal cancels it during startup; after `ready`, such a stop makes `start` exit `0`, or `70` when its cleanup is incomplete |
 
 ## Programmatic API
 

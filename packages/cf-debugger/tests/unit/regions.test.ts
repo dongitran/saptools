@@ -241,6 +241,21 @@ describe("resolveApiEndpoint", () => {
     expect(performance.now() - started).toBeLessThan(1_000);
   });
 
+  it.each([
+    "https://api.cf.private.example.com/?",
+    "https://api.cf.private.example.com?",
+    "https://api.cf.private.example.com#",
+    "https://api.cf.private.example.com/?#",
+  ])("rejects the empty query or fragment in %j", (endpoint) => {
+    // The URL parser reports an empty query or fragment as "", so the raw text decides.
+    expect(() => validateApiEndpointOverride(endpoint)).toThrow(
+      expect.objectContaining({
+        code: "UNSAFE_INPUT",
+        message: expect.stringContaining("it must not carry a query string or fragment"),
+      }),
+    );
+  });
+
   it("returns an accepted override in the canonical form the cf CLI receives", () => {
     // The checks above read the value as a WHATWG URL; cf must not get a spelling it reads otherwise.
     expect(validateApiEndpointOverride("HTTPS://API.cf.private.example.com:443/")).toBe(

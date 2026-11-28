@@ -190,7 +190,9 @@ export function validateApiEndpointOverride(raw: unknown): string {
   if (parsed.username !== "" || parsed.password !== "") {
     throw rejectApiEndpoint(raw, "it must not embed userinfo credentials");
   }
-  if (parsed.search !== "" || parsed.hash !== "") {
+  // An empty query or fragment parses as "", so the raw text decides; neither "?" nor "#" can be
+  // part of a valid host.
+  if (parsed.search !== "" || parsed.hash !== "" || value.includes("?") || value.includes("#")) {
     throw rejectApiEndpoint(raw, "it must not carry a query string or fragment");
   }
   if (parsed.pathname !== "" && parsed.pathname !== "/") {
