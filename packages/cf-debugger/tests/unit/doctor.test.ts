@@ -1,5 +1,6 @@
 import {
   access,
+  chmod,
   mkdir,
   mkdtemp,
   readFile,
@@ -88,6 +89,26 @@ describe("doctor and garbage collection", () => {
       status: "found",
       pids: [9_001],
     });
+  });
+
+  it("reports an unreadable CF homes root instead of failing", async (): Promise<void> => {
+    if (process.getuid?.() === 0) {
+      return;
+    }
+    const homesRoot = join(toolsDir, CF_DEBUGGER_HOMES_DIRNAME);
+    await mkdir(join(homesRoot, "orphan-session"), { recursive: true, mode: 0o700 });
+    await chmod(homesRoot, 0o000);
+    try {
+      const report = await runDoctor({ cleanup: true });
+
+      // list, status and start skip the same homes silently, so doctor must still say so.
+      expect(report.warnings).toContainEqual(
+        expect.stringContaining(`Could not read CF homes at ${homesRoot}`),
+      );
+      expect(report.orphanHomes).toEqual([]);
+    } finally {
+      await chmod(homesRoot, 0o700);
+    }
   });
 
   async function createOrphanAndStrayHomes(): Promise<{ orphanHome: string; strayFile: string }> {

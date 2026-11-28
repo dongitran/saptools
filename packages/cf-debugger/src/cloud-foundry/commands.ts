@@ -1,4 +1,9 @@
-import { canonicalApiEndpoint, listKnownRegionKeys, resolveApiEndpoint } from "../regions.js";
+import {
+  canonicalApiEndpoint,
+  listKnownRegionKeys,
+  redactApiEndpoint,
+  resolveApiEndpoint,
+} from "../regions.js";
 import { CfDebuggerError } from "../types.js";
 
 import {
@@ -261,7 +266,9 @@ export function requireCurrentCfRegion(
   }
   throw new CfDebuggerError(
     "CF_TARGET_FAILED",
-    `Current CF API endpoint "${target.apiEndpoint}" does not match a known SAP region. ${instruction}`,
+    // `cf target` prints the endpoint as it was configured, which may carry credentials.
+    `Current CF API endpoint ${JSON.stringify(redactApiEndpoint(target.apiEndpoint))} does not match ` +
+      `a known SAP region. ${instruction}`,
   );
 }
 

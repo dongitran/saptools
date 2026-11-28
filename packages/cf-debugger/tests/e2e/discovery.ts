@@ -78,9 +78,10 @@ function configuredTargetInput(): {
   readonly space: string;
   readonly apps: readonly string[];
 } | undefined {
-  const regionKey = process.env["CF_DEBUGGER_E2E_REGION"];
-  const org = process.env["CF_DEBUGGER_E2E_ORG"];
-  const space = process.env["CF_DEBUGGER_E2E_SPACE"];
+  // A blank pin is no pin, so it can neither target `cf target -o " "` nor complete a partial pin.
+  const regionKey = process.env["CF_DEBUGGER_E2E_REGION"]?.trim();
+  const org = process.env["CF_DEBUGGER_E2E_ORG"]?.trim();
+  const space = process.env["CF_DEBUGGER_E2E_SPACE"]?.trim();
   const appsRaw = process.env["CF_DEBUGGER_E2E_APPS"];
   if (
     regionKey === undefined ||

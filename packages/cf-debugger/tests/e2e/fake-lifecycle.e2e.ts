@@ -545,6 +545,12 @@ test("User can force-forget an unverifiable tunnel without signalling its port o
     expect(stop.code).not.toBe(0);
     expect(stop.stderr).toContain("TUNNEL_OWNERSHIP_UNVERIFIED");
     await expect(canConnect(session.localPort, 500)).resolves.toBe(true);
+    // stop --all names the code of an entry that failed, as a single stop does.
+    const stopAll = await runCliCommand(env, ["stop", "--all"]);
+    expect(stopAll.code, stopAll.stderr).toBe(1);
+    expect(stopAll.stderr).toContain(
+      `Failed ${storedSession.sessionId} (demo-app) [TUNNEL_OWNERSHIP_UNVERIFIED]: `,
+    );
 
     const forced = await runCliCommand(env, [
       "stop",
@@ -1161,8 +1167,23 @@ test("Org and space are borrowed from the current cf target only for a session o
       expect(respelled.code, respelled.stderr).toBe(0);
       expect(respelled.stdout.trim()).toBe("null");
     }
+    // The current target's endpoint is whatever cf was configured with; no message repeats its
+    // credentials, whether it names another landscape or no known region at all.
+    await targetAmbient("https://alice:s3cret-pass@api.cf.us10.hana.ondemand.com");
+    const otherLandscape = await runCliCommand(env, ["status", "demo-app", "--region", "eu10"]);
+    expect(otherLandscape.code, otherLandscape.stderr).toBe(1);
+    expect(otherLandscape.stderr).toContain("The current cf target is on https://<redacted>, but");
+    await targetAmbient("https://alice:s3cret-pass@private-cf.example.com/tenant?token=s3cret-token");
+    const unknownRegion = await runCliCommand(env, ["status", "demo-app"]);
+    expect(unknownRegion.code, unknownRegion.stderr).toBe(1);
+    expect(unknownRegion.stderr).toContain("Current CF API endpoint \"https://<redacted>\" does not match");
+    for (const result of [otherLandscape, unknownRegion]) {
+      expect(`${result.stdout}${result.stderr}`).not.toMatch(/alice|s3cret|tenant/);
+    }
     // Only the ambient target was read; nothing logged in or targeted a mixed scope.
-    expect(await readFakeCommands(homeDir)).toEqual(["target", "target", "target", "target"]);
+    expect(await readFakeCommands(homeDir)).toEqual([
+      "target", "target", "target", "target", "target", "target",
+    ]);
 
     // A private landscape keeps borrowing when the session uses the current target's own endpoint.
     await targetAmbient("https://api.cf.private.example.com");
@@ -1238,6 +1259,12 @@ test("Explicit empty or padded --region, --org and --space values fail before an
     [["stop", ...explicit("eu10", "org-a", "")], "--space must not be empty"],
     [["status", "--session-id", "any-session", "--org", ""], "--org must not be empty"],
     [["stop", "--session-id", "any-session", "--region", "  "], "--region must not be empty"],
+    // status checks a key given beside --session-id exactly as stop does.
+    [["status", "--session-id", "any-session", "--app", ""], "Missing required option --app or selector."],
+    [
+      ["status", "--session-id", "any-session", "--app", "demo-app", "--instance", "abc"],
+      "--instance must be an integer.",
+    ],
   ];
 
   try {
@@ -1362,6 +1389,13 @@ test("A stop that cannot delete the session's credential-bearing home exits 70",
     const stop = await runCliCommand(env, ["stop", ...TARGET_ARGS]);
     expect(stop.code, stop.stderr).toBe(70);
     expect(stop.stderr).toContain("could not be deleted");
+    await waitForCliExitWithin(session.child, 10_000);
+
+    // stop --all reports the same incomplete cleanup, although no entry failed.
+    session = await startCli(env, ["start", ...TARGET_ARGS, "--port", port.toString()], 10_000);
+    const stopAll = await runCliCommand(env, ["stop", "--all"]);
+    expect(stopAll.code, stopAll.stderr).toBe(70);
+    expect(stopAll.stdout).toContain("Stop summary: 1 stopped, 0 forced, 0 stale, 0 pending, 0 failed.");
     await waitForCliExitWithin(session.child, 10_000);
   } finally {
     for (const sessionHome of await readdir(homesRoot).catch(() => [])) {

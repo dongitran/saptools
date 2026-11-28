@@ -95,13 +95,16 @@ export function cliErrorExitCode(error: unknown): number {
   return error instanceof CfDebuggerError && error.code === "ABORTED" ? 130 : 1;
 }
 
+/**
+ * The exit status of `stop --all`: 70 when a tunnel could not be terminated or a stopped session
+ * kept its credential-bearing CF home, 1 for any other failed entry.
+ */
 export function stopAllExitCode(
   errors: readonly Error[],
+  homeRetained = false,
 ): number | undefined {
-  if (errors.length === 0) {
-    return undefined;
+  if (homeRetained || errors.some((error) => hasTunnelTerminationFailure(error))) {
+    return CLEANUP_FAILURE_EXIT_CODE;
   }
-  return errors.some((error) => hasTunnelTerminationFailure(error))
-    ? CLEANUP_FAILURE_EXIT_CODE
-    : 1;
+  return errors.length === 0 ? undefined : 1;
 }

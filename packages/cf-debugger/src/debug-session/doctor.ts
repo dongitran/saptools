@@ -252,7 +252,7 @@ async function findOrphanHomes(
   return { findings, warnings: discovery.warnings };
 }
 
-async function cleanupOrphanHome(
+export async function cleanupOrphanHome(
   sessionId: string,
   path: string,
 ): Promise<DoctorCleanupStatus> {

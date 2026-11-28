@@ -1,5 +1,5 @@
 import { ChildProcess } from "node:child_process";
-import { access, chmod, mkdir, mkdtemp, rm, stat } from "node:fs/promises";
+import { access, chmod, mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -2226,6 +2226,29 @@ describe("stopDebugger", () => {
     await stopDebugger({ sessionId: session.sessionId });
 
     await expect(access(session.cfHomeDir)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("flags a stop result whose canonical CF home could not be deleted", async () => {
+    if (process.getuid?.() === 0) {
+      return;
+    }
+    session = { ...session, cfHomeDir: join(tempDir, session.sessionId) };
+    const locked = join(session.cfHomeDir, "locked");
+    await mkdir(locked, { recursive: true });
+    await writeFile(join(locked, "config.json"), "{}", "utf8");
+    await chmod(locked, 0o000);
+    mocks.readAndPruneActiveSessions.mockResolvedValue({ sessions: [session], removed: [] });
+    mocks.inspectPortOwnership.mockResolvedValue({ status: "not-listening", pids: [] });
+
+    try {
+      const result = await stopDebugger({ sessionId: session.sessionId });
+
+      // The CLI turns this flag into exit 70; the warning tells a reader what remains.
+      expect(result?.homeRetained).toBe(true);
+      expect(result?.warning).toContain("could not be deleted");
+    } finally {
+      await chmod(locked, 0o700);
+    }
   });
 
   it("removes a provably stale session by session id", async () => {

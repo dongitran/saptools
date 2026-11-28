@@ -2,57 +2,70 @@
 
 ## Unreleased
 
-This patch closes gaps found by independent testing of the published 0.3.2 package.
+This patch closes gaps found by independent testing of the published 0.3.2 package. Two fixes
+change observable behavior; their bullets are marked **Behavior change**.
 
-- **Rejected and mismatched API endpoints never echo secrets.** 0.3.2 still leaked text in two
-  places:
+- **API endpoints in errors never echo secrets.** 0.3.2 still leaked text in three places:
   - an unparseable `--api-endpoint` with an `@` in its query or fragment;
-  - the `stop`/`status` refusal to borrow the current target's org and space, which printed the
-    endpoint verbatim.
+  - the refusal to borrow the current target's org and space, which printed both endpoints
+    verbatim;
+  - the error for a current `cf target` whose endpoint is no known SAP region.
 
   Errors now show at most the scheme and host of a URL that parses with a host. Any `@` hides the
   host too, because a password can contain `?`, `#`, `/`, or digits that parse as a port. A value
   that is not such a URL, such as a pasted token, is not shown at all.
-- **`stop` exits `70` when a session's credential-bearing CF home could not be deleted.** The
-  record was removed and a warning printed, but the exit status was `0`, unlike every other
-  incomplete cleanup. Programmatic callers see `homeRetained: true` on the stop result.
-- **Two spellings of one API endpoint are one landscape.** Letter case, a default `:443` port,
-  `https:/` with one slash, a percent-encoded host, or a trailing slash used to matter:
-  - `start` opened a second session for an app that already had one, and `stop` then failed
-    with `SESSION_AMBIGUOUS`;
-  - `stop` and `status` refused to borrow the current target's org and space, or did not
-    recognize its region.
+- **Behavior change: `stop` exits `70` when a session's credential-bearing CF home could not be
+  deleted.** The record was removed and a warning printed, but the exit status was `0`, unlike
+  every other incomplete cleanup. `stop --all` and `stop --force` exit `70` for it too, and
+  programmatic callers see `homeRetained: true` on the stop result.
+- **Two spellings of one API endpoint are one landscape.** `start` used to open a second session
+  for an app that already had one when the endpoint was spelled differently (letter case, a
+  default `:443` port, `https:/` with one slash, a percent-encoded host, a root dot after the host
+  name, or a trailing slash). `stop` then failed with `SESSION_AMBIGUOUS`, and a library caller
+  such as cf-inspector could open a second tunnel where it now reuses the session. `:443`, `https:/`,
+  a percent-encoded host, and a root dot also made `start`, `stop` and `status` refuse to borrow
+  the current target's org and space, or miss its region.
 
   Endpoints are now compared, recorded, and passed to `cf api` in one canonical spelling, so `cf`
-  receives exactly the URL that was validated. Records written by earlier versions still match.
+  receives exactly the URL that was validated. Records written by earlier versions still match;
+  two that 0.3.2 opened for one app under two spellings now match together, so stop them by
+  `--session-id`.
 - **Behavior change: `stop` and `status` check `--api-endpoint` as `start` does.** A value
   `start` rejects (userinfo, a query, a path, a scheme other than https) now fails with
-  `UNSAFE_INPUT` before any `cf` command runs. Before, `status` printed `null` and exited `0`.
+  `UNSAFE_INPUT` before any `cf` command runs, instead of matching no session or reaching the
+  borrow refusal. A session that an older version recorded under such an endpoint is still
+  selected by `--session-id`, by its key without `--api-endpoint`, or by `stop --all`.
 - **A pruned record's CF home is no longer left behind by an interrupted prune.** `list`,
   `status` and `start` remove an owned CF home that no record (from any host) claims once it is
-  ten minutes old. A prune killed between rewriting the state and deleting the home used to
-  leave a home that only `doctor --cleanup` removed. This sweep is best effort: if it cannot read
-  the state or the homes, the command still succeeds and `doctor` reports what is left.
+  ten minutes old, checking the claim again under the state lock right before each removal. A
+  prune killed between rewriting the state and deleting the home used to leave a home that only
+  `doctor --cleanup` removed. While a backup of an invalid state file remains, unclaimed homes are
+  left to `doctor --cleanup`, because restoring that backup would claim them again. The sweep is
+  best effort: if it cannot read the state or the homes, the command still succeeds.
 - **A lock held by an exited but unreaped process no longer blocks every command.** An owner that
   exited while its parent was suspended counted as alive, so every command failed with
-  `STATE_LOCK_TIMEOUT` while it remained. On Linux such an owner now counts as exited. The
-  timeout message names the PID and host that hold the lock.
-- `status --session-id` rejects an empty or padded `--region`, `--org` or `--space`, as `stop`
-  already did.
-- A stop that fails with a coded error names the code (`Error [CODE] during stop: …`).
+  `STATE_LOCK_TIMEOUT` while it remained. On Linux such an owner now counts as exited; a process
+  whose main thread exited while other threads still run does not. The timeout message names the
+  PID and host that hold the lock.
+- `doctor` reports an unreadable CF homes directory as a warning instead of failing.
+- `status --session-id` checks a key given beside it (an empty or padded `--region`, `--org` or
+  `--space`, an empty `--app`, a non-integer `--instance`) exactly as `stop` does.
+- Failures name their error code: `start` when stopping its session fails
+  (`Error [CODE] during stop: …`), and `stop --all` on each failed entry
+  (`Failed <id> (<app>) [CODE]: …`).
 - `--help` names the `--startup-timeout` maximum (1800) and the busy `--port` fallback, and says
   that `list` prunes stale records and their CF homes.
 - The README now says what a library caller must do itself: handle `SIGINT`, `SIGTERM` and
   `SIGHUP` by calling `dispose()`, and call it after an unexpected tunnel exit. It also covers what
   `listSessions()`/`getSession()` change, which lines the library writes to stderr, and that a
   `cf-debugger stop` cancelling a starting session makes `start` exit `130`.
-- The agent skills explain how to keep a session open without a terminal, and how to remove a
-  tunnel that a signal-killed cf-inspector run left behind.
+- The agent skills explain how to keep a session open without a terminal, how to remove a tunnel
+  that a signal-killed cf-inspector run left behind, and which message each SSH failure prints.
 - Live E2E tests run only on chosen targets: pinned `CF_DEBUGGER_E2E_REGION`/`ORG`/`SPACE`/`APPS`,
   or the first running apps in the regions `CF_DEBUGGER_E2E_REGIONS` names. Without either they
-  skip. Before, any run with `SAP_EMAIL` and `SAP_PASSWORD` set scanned every known region and
-  signalled the Node processes of the first running apps it found, in whichever landscape that
-  was.
+  skip, and CI runs them again once one is set. Before, any run with `SAP_EMAIL` and
+  `SAP_PASSWORD` set scanned every known region and signalled the Node processes of the first
+  running apps it found, in whichever landscape that was.
 
 ## 0.3.2 — 2026-11-28
 

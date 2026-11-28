@@ -143,9 +143,11 @@ URL with no userinfo, query, fragment, or non-root path. Invalid values are
 rejected before `cf api` or `cf auth`. Version 0.2.2 intentionally rejects
 plaintext `http://` landscapes because credentials would be sent to that
 endpoint. An accepted endpoint is recorded, compared, and passed to `cf api` in
-one canonical spelling, so letter case, a default `:443` port, and trailing
-slashes do not make a second session for the same app. `stop` and `status`
-check their `--api-endpoint` the same way.
+one canonical spelling, so letter case, a default `:443` port, a root dot after
+the host name, and a trailing slash do not make a second session for the same
+app. `stop` and `status` check their `--api-endpoint` the same way; a session
+recorded by an older version under an endpoint this rejects is still selected by
+`--session-id`, by its key without `--api-endpoint`, or by `stop --all`.
 
 Even with permission, a restart occurs only when all of these are true:
 
@@ -209,15 +211,17 @@ cf-debugger stop --session-id 550e8400-e29b-41d4-a716-446655440000 --force
 
 `stop --all` attempts every local session, reports stopped, forced, stale,
 pending, and failed outcomes separately, and exits `70` if any tunnel cleanup
-failed (`1` for other failures). It cannot
+failed or a stopped session's CF home could not be deleted (`1` for other
+failures). It cannot
 be combined with a positional selector, `--session-id`, or target selector
 options; ambiguous scope is rejected instead of widening to every session.
 
 `stop --force` means “forget safely,” not “kill harder.” It never signals a PID
 whose tunnel ownership is unproven. It forgets the state record first, then
-best-effort removes only the exact derived v2 `CF_HOME`. A deletion failure is
-non-fatal and warns that the retained path may contain a live refresh token;
-`doctor` then reports it as an orphan eligible for `doctor --cleanup`. The
+best-effort removes only the exact derived v2 `CF_HOME`. A deletion failure
+leaves the record forgotten, warns that the retained path may contain a live
+refresh token, and exits `70`; `doctor` then reports it as an orphan eligible
+for `doctor --cleanup`. The
 warning also names the abandoned PID and port for manual investigation. If a
 damaged record names a non-owned home path, that path is left untouched while
 the record is still forgotten.
@@ -238,7 +242,10 @@ that cannot be inspected remains explicit rather than being guessed. Like
 `start`, `list` and `status` remove the owned, credential-bearing `CF_HOME` of
 each record they prune, any owned `CF_HOME` that no record from any host claims
 once it is ten minutes old (left by an interrupted prune), and state and lock
-temp files older than a day.
+temp files older than a day. Each unclaimed home is checked again under the state
+lock right before its removal. While a backup of an invalid state file
+(`*.corrupt-*`) remains, unclaimed homes are left to `doctor --cleanup`, because
+restoring that backup would claim them again.
 
 `status` prints `null` only when no exact session matches. Ambiguity is a coded
 `SESSION_AMBIGUOUS` failure; refine with session ID, API endpoint, or Node PID.
@@ -385,10 +392,11 @@ editing the v2 JSON by hand.
 Credentials are passed to `cf auth` as `CF_USERNAME` and `CF_PASSWORD` in the
 child environment, never argv. Every other `cf` child, including the
 long-lived tunnel, starts without `SAP_EMAIL`, `SAP_PASSWORD`, `CF_USERNAME`,
-and `CF_PASSWORD` in its environment. An `--api-endpoint` shown in an error keeps
-at most its scheme and host. A value containing `@`, or one that does not parse as
-a URL with a host, is not shown, so embedded credentials or tokens never reach the
-error. CF command and tunnel diagnostics are bounded
+and `CF_PASSWORD` in its environment. An API endpoint shown in an error, whether
+from `--api-endpoint` or from the current `cf target`, keeps at most its scheme and
+host. A value containing `@` keeps only its scheme, and one that does not parse as a
+URL with a host is not shown at all, so embedded credentials or tokens never reach
+the error. CF command and tunnel diagnostics are bounded
 and redact sensitive values before they reach errors or verbose output.
 `CF_COLOR=false` is forced so ANSI escapes cannot corrupt output parsing.
 
@@ -438,7 +446,7 @@ domain code; it is never converted into success.
 | `70` | Tunnel or lifecycle cleanup failed; ownership state or a credential-bearing home may remain, even when a signal started the stop, or after a `stop` that removed the record but not the home. The startup error is printed first, then each cleanup step that did not finish |
 | SSH child's nonzero code | An unexpected numeric SSH exit is preserved, for example `255` |
 | `128 + signal` | Tunnel child died from a signal, for example `137` for `SIGKILL` |
-| `129`, `130`, `143` | Stopped by `SIGHUP` (terminal closed), `SIGINT`, or `SIGTERM` after an orderly stop. A `cf-debugger stop` from another terminal that cancels a starting session also exits `130` (`Aborted: Operation aborted by caller`); one after `ready` exits `0` |
+| `129`, `130`, `143` | Stopped by `SIGHUP` (terminal closed), `SIGINT`, or `SIGTERM` after an orderly stop. `start` also exits `130` (`Aborted: Operation aborted by caller`) when a `cf-debugger stop` from another terminal cancels it during startup; after `ready`, such a stop makes `start` exit `0` |
 
 ## Programmatic API
 
@@ -473,20 +481,22 @@ What the CLI does for you, a library caller does itself:
   on `SIGINT`, `SIGTERM`, and `SIGHUP`, and before your process exits.
   Otherwise the tunnel keeps forwarding the inspector port, and its record and
   credential-bearing `CF_HOME` remain until `cf-debugger stop` removes them.
-- **Unexpected tunnel exit.** `waitForExit()` resolves with the tunnel's exit
-  code and `onStatus` emits `error`; the record and home are removed when you
-  call `dispose()`, or by a later prune.
+- **Unexpected tunnel exit.** `waitForExit()` resolves with a nonzero code (the
+  tunnel's own, `128` plus a signal number, or `1` for a clean exit) and
+  `onStatus` emits `error`; the record and home are removed when you call
+  `dispose()`, or by a later prune.
 - **Cancellation.** `signal` aborts startup only; after `ready`, use `dispose()`.
-- **Stop results.** `status` on a `stopDebugger()` result is the status the
-  session had before the stop. `homeRetained: true` means the record was
-  removed but its credential-bearing `CF_HOME` could not be (the CLI exits `70`).
+- **Stop results.** A `stopDebugger()` result describes the removed record.
+  `homeRetained: true` means the record was removed but its credential-bearing
+  `CF_HOME` could not be (the CLI exits `70`).
 - **Reads have side effects.** `listSessions()` and `getSession()` take the
-  state lock (waiting up to 10 seconds, then `STATE_LOCK_TIMEOUT`), prune
-  records proven stale, delete owned homes as `list` does, and back up a
+  state lock (each wait for it ends after 10 seconds with `STATE_LOCK_TIMEOUT`),
+  prune records proven stale, delete owned homes as `list` does, and back up a
   corrupt state file.
-- **Incomplete cleanup.** A failure whose cleanup did not finish is an
-  `AggregateError`: `errors[0]` is the original failure and the later entries
-  are the cleanup steps that did not finish.
+- **Incomplete cleanup.** A `startDebugger()` failure whose cleanup did not
+  finish is an `AggregateError`: `errors[0]` is the original failure and the
+  later entries are the cleanup steps that did not finish. `dispose()` rejects
+  with the cleanup error itself, such as `CF_HOME_CLEANUP_FAILED`.
 - **Output.** The library writes `[cf-debugger] warning: …` lines to
   `process.stderr`, for example for a busy preferred port, a synthesized region
   endpoint, the SSH restart notice, an `onStatus` callback that throws, and

@@ -19,12 +19,7 @@ import {
   parseSeconds,
   readRequiredOption,
 } from "./cli-input.js";
-import {
-  mergeSelector,
-  resolveOptionalSessionKey,
-  resolveSessionKey,
-  validateScopeOptions,
-} from "./cli-scope.js";
+import { mergeSelector, resolveOptionalSessionKey, resolveSessionKey } from "./cli-scope.js";
 import { DEFAULT_NODE_INSPECTOR_PORT } from "./cloud-foundry/node-process.js";
 import { MAX_STARTUP_TIMEOUT_MS } from "./debug-session/constants.js";
 import { runDoctor } from "./debug-session/doctor.js";
@@ -395,8 +390,9 @@ async function handleStopAll(force: boolean): Promise<void> {
     if (outcome.error === undefined) {
       writeStopResult(outcome.result);
     } else {
+      const code = outcome.error instanceof CfDebuggerError ? ` [${outcome.error.code}]` : "";
       nodeProcess.stderr.write(
-        `Failed ${outcome.sessionId} (${outcome.app}): ${outcome.error.message}\n`,
+        `Failed ${outcome.sessionId} (${outcome.app})${code}: ${outcome.error.message}\n`,
       );
     }
   }
@@ -408,10 +404,10 @@ async function handleStopAll(force: boolean): Promise<void> {
   const exitCode = stopAllExitCode(
     summary.outcomes.flatMap((outcome) =>
       outcome.error === undefined ? [] : [outcome.error]),
+    summary.outcomes.some((outcome) => outcome.result?.homeRetained === true),
   );
-  const homeRetained = summary.outcomes.some((outcome) => outcome.result?.homeRetained === true);
-  if (exitCode !== undefined || homeRetained) {
-    nodeProcess.exitCode = homeRetained ? CLEANUP_FAILURE_EXIT_CODE : exitCode;
+  if (exitCode !== undefined) {
+    nodeProcess.exitCode = exitCode;
   }
 }
 
@@ -456,7 +452,8 @@ async function handleStatus(
 ): Promise<void> {
   const options = validateEndpointOption(mergeSelector(selector, rawOptions));
   if (options.sessionId !== undefined) {
-    validateScopeOptions(options);
+    // A key beside --session-id selects nothing, but is checked exactly as stop checks it.
+    await resolveOptionalSessionKey(options);
   }
   const session = options.sessionId === undefined
     ? await getSession(await resolveSessionKey(options))

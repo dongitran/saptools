@@ -184,6 +184,11 @@ has no `--allow-ssh-enable-restart` flag. cf-inspector 0.9.3 prints these cf-deb
   as enabled (or could not verify it), so enabling it again does not help. Check that the user has
   the Space Developer role and that the space allows SSH. Suggest a restart only if SSH was
   enabled after the app last started, and only with the user's approval.
+- `SSH_STATE_UNKNOWN` (`cf ssh-enabled reported SSH as disabled for <app> without naming …` or
+  `Could not verify whether SSH is enabled for <app>`): nothing was changed, because the CLI could
+  not tell whether the app, its space, or the platform disables SSH (CF CLI v6 never says). Check
+  the space with the `cf space-ssh-allowed` command the message prints, or use CF CLI v7 or newer,
+  and ask the user before enabling SSH or restarting the app.
 
 ### Tunnels left behind by Mode 1
 

@@ -92,16 +92,19 @@ function parseHierarchicalUrl(raw: string): URL | undefined {
 
 /**
  * The one spelling of an API endpoint that two equivalent spellings share: a lower-case scheme and
- * host, no default port, no trailing slash. A path is kept, because one host may serve several
- * landscapes. A value that is not a URL with a host keeps its trimmed, lower-cased text.
+ * host, no root dot after the host name, no default port, no trailing slash. A path is kept,
+ * because one host may serve several landscapes. A value that is not a URL with a host keeps its
+ * trimmed, lower-cased text.
  */
 export function canonicalApiEndpoint(endpoint: string): string {
   const parsed = parseHierarchicalUrl(endpoint);
   if (parsed === undefined) {
     return endpoint.trim().replace(/\/+$/, "").toLowerCase();
   }
+  const hostname = parsed.hostname.length > 1 ? parsed.hostname.replace(/\.$/, "") : parsed.hostname;
+  const host = parsed.port === "" ? hostname : `${hostname}:${parsed.port}`;
   const path = parsed.pathname.replace(/\/+$/, "");
-  return `${parsed.protocol}//${parsed.host}${path}${parsed.search}${parsed.hash}`;
+  return `${parsed.protocol}//${host}${path}${parsed.search}${parsed.hash}`;
 }
 
 function schemeLabel(parsed: URL): string {

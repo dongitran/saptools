@@ -3,6 +3,7 @@ import {
   mkdir,
   mkdtemp,
   rm,
+  symlink,
   utimes,
   writeFile,
 } from "node:fs/promises";
@@ -14,10 +15,16 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ActiveSession } from "../../src/types.js";
 
 const mocks = vi.hoisted(() => ({
+  cleanupOrphanHome: vi.fn(),
   isOwnedSessionCfHomeDir: vi.fn(),
   readAndPruneActiveSessions: vi.fn(),
   readSessionSnapshot: vi.fn(),
   saptoolsDir: vi.fn(),
+}));
+
+// doctor's own tests cover how it rechecks a home under the state lock before removing it.
+vi.mock("../../src/debug-session/doctor.js", () => ({
+  cleanupOrphanHome: mocks.cleanupOrphanHome,
 }));
 
 vi.mock("../../src/paths.js", () => ({
@@ -82,6 +89,12 @@ describe("orphan CF home cleanup", () => {
       await mkdir(join(home, ".cf"), { recursive: true });
     }
     const elevenMinutesAgo = new Date(Date.now() - 11 * 60 * 1_000);
+    // Entries named like a session but not a real directory are never removed, however old.
+    const symlinked = join(homesRoot, "symlinked-old");
+    const plainFile = join(homesRoot, "file-old");
+    await symlink(unclaimedOld, symlinked);
+    await writeFile(plainFile, "not a home", "utf8");
+    await utimes(plainFile, elevenMinutesAgo, elevenMinutesAgo);
     await utimes(unclaimedOld, elevenMinutesAgo, elevenMinutesAgo);
     await utimes(claimed.cfHomeDir, elevenMinutesAgo, elevenMinutesAgo);
     mocks.isOwnedSessionCfHomeDir.mockReturnValue(true);
@@ -91,10 +104,29 @@ describe("orphan CF home cleanup", () => {
 
     await pruneAndCleanupOrphans();
 
-    await expect(access(unclaimedOld)).rejects.toMatchObject({ code: "ENOENT" });
-    // A session writes its record before its home, but a new unclaimed home may still be registering.
-    await expect(access(unclaimedFresh)).resolves.toBeUndefined();
-    await expect(access(claimed.cfHomeDir)).resolves.toBeUndefined();
+    // Only the old unclaimed home goes to doctor's locked recheck; a session writes its record
+    // before its home, but a new unclaimed home may still be registering.
+    expect(mocks.cleanupOrphanHome.mock.calls).toEqual([["unclaimed-old", unclaimedOld]]);
+  });
+
+  it("leaves unclaimed homes to doctor while a backup of an invalid state remains", async (): Promise<void> => {
+    // A repair dropped records it could not read; a restored backup would claim their homes again.
+    const homesRoot = join(tempDir, "cf-debugger-homes-v2");
+    const unclaimedOld = join(homesRoot, "unclaimed-old");
+    await mkdir(join(unclaimedOld, ".cf"), { recursive: true });
+    const elevenMinutesAgo = new Date(Date.now() - 11 * 60 * 1_000);
+    await utimes(unclaimedOld, elevenMinutesAgo, elevenMinutesAgo);
+    await writeFile(
+      join(tempDir, "cf-debugger-state-v2.json.corrupt-2026-01-01T00-00-00.000Z-backup"),
+      "{",
+      "utf8",
+    );
+    mocks.isOwnedSessionCfHomeDir.mockReturnValue(true);
+    mocks.readAndPruneActiveSessions.mockResolvedValue({ sessions: [], removed: [] });
+
+    await pruneAndCleanupOrphans();
+
+    expect(mocks.cleanupOrphanHome).not.toHaveBeenCalled();
   });
 
   it("keeps the prune result when the unclaimed-home sweep fails", async (): Promise<void> => {

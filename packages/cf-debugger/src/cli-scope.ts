@@ -112,7 +112,8 @@ async function resolveCfScope(
   if (!sameApiEndpoint(sessionEndpoint, current.apiEndpoint)) {
     // Org and space names belong to one landscape; borrowing them for a session on another API
     // endpoint could target, and with restart permission restart, a same-named app elsewhere.
-    // stop and status take --api-endpoint unvalidated as a selector, so neither side is echoed raw.
+    // The current target's endpoint is whatever cf was configured with and may carry credentials,
+    // so neither side is echoed raw.
     throw new CfDebuggerError(
       "UNSAFE_INPUT",
       `The current cf target is on ${redactApiEndpoint(current.apiEndpoint)}, but this session uses ` +
@@ -154,7 +155,7 @@ export async function resolveSessionKey(
 }
 
 /** Rejects an empty or padded --region, --org or --space and reports whether any was given. */
-export function validateScopeOptions(options: SessionKeyOptions): boolean {
+function validateScopeOptions(options: SessionKeyOptions): boolean {
   return [
     readOptionalScopeOption(options.region, "--region"),
     readOptionalScopeOption(options.org, "--org"),

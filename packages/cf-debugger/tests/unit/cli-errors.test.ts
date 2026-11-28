@@ -115,4 +115,12 @@ describe("CLI error exit codes", () => {
     expect(stopAllExitCode([new CfDebuggerError("SESSION_NOT_FOUND", "gone")])).toBe(1);
     expect(stopAllExitCode([])).toBeUndefined();
   });
+
+  it("exits 70 from stop --all when a stopped session kept its credential-bearing home", () => {
+    // A retained home outranks an ordinary failure, as an incomplete cleanup does everywhere else.
+    expect(stopAllExitCode([], true)).toBe(CLEANUP_FAILURE_EXIT_CODE);
+    expect(stopAllExitCode([new CfDebuggerError("SESSION_NOT_FOUND", "gone")], true))
+      .toBe(CLEANUP_FAILURE_EXIT_CODE);
+    expect(stopAllExitCode([], false)).toBeUndefined();
+  });
 });

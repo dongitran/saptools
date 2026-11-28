@@ -183,6 +183,22 @@ describe("resolveApiEndpoint", () => {
   });
 
   it.each([
+    ["http://plaintext.example", "the scheme must be https, not http ("],
+    // Only a well-known scheme is named; any other word before ":" may be a secret.
+    ["s3cret-value://api.example.com", "the scheme must be https ("],
+    ["user:s3cret-value@api.example.com", "the scheme must be https ("],
+  ])("names the scheme of %j only when it is a well-known one", (endpoint, reason) => {
+    let message = "";
+    try {
+      validateApiEndpointOverride(endpoint);
+    } catch (error: unknown) {
+      message = error instanceof Error ? error.message : String(error);
+    }
+    expect(message).toContain(reason);
+    expect(message).not.toContain("s3cret-value");
+  });
+
+  it.each([
     ["https://api.cf.eu10.hana.ondemand.com", "https://api.cf.eu10.hana.ondemand.com"],
     ["http://plaintext.example", "http://plaintext.example"],
     ["https://h.example/x?y=1#z", "https://h.example/<redacted>?<redacted>#<redacted>"],
@@ -204,6 +220,9 @@ describe("resolveApiEndpoint", () => {
     ["https:/api.cf.eu10.hana.ondemand.com", "https://api.cf.eu10.hana.ondemand.com"],
     ["https://api.cf.eu10.hana.ondemand.%63om", "https://api.cf.eu10.hana.ondemand.com"],
     ["https://api.example.com:8443//", "https://api.example.com:8443"],
+    // A fully qualified name with its root dot names the same host.
+    ["https://api.cf.eu10.hana.ondemand.com.", "https://api.cf.eu10.hana.ondemand.com"],
+    ["https://api.example.com.:8443/", "https://api.example.com:8443"],
     // A path is kept: one host may serve several landscapes behind distinct paths.
     ["https://proxy.example.com/landscape-a/", "https://proxy.example.com/landscape-a"],
     [" not a url/ ", "not a url"],
@@ -225,6 +244,7 @@ describe("resolveApiEndpoint", () => {
     "https://api.cf.eu10.hana.ondemand.com:443",
     "HTTPS://API.CF.EU10.HANA.ONDEMAND.COM/",
     "https://api.cf.eu10.hana.ondemand.%63om",
+    "https://api.cf.eu10.hana.ondemand.com.",
   ])("recognizes the region of the current target's endpoint %j", (endpoint) => {
     expect(regionKeyForApiEndpoint(endpoint)).toBe("eu10");
   });

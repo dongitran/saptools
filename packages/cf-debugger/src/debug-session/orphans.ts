@@ -12,6 +12,7 @@ import type { StateAccessOptions } from "../state.js";
 import type { ActiveSession } from "../types.js";
 
 import { discoverOrphanHomes } from "./doctor-homes.js";
+import { cleanupOrphanHome } from "./doctor.js";
 import { tryRemoveOwnedSessionCfHome } from "./session-home.js";
 
 const STALE_TEMP_AGE_MS = 24 * 60 * 60 * 1_000;
@@ -50,9 +51,19 @@ async function cleanupStaleStateTemps(): Promise<void> {
   }
 }
 
+// A repair drops the records it cannot read and keeps the original as a backup; restoring it would
+// claim their homes again, so while one remains only `doctor --cleanup` decides about them.
+async function hasInvalidStateBackup(): Promise<boolean> {
+  const entries = await readdir(saptoolsDir()).catch((): readonly string[] => []);
+  return entries.some((name) => name.startsWith(`${CF_DEBUGGER_STATE_FILENAME}.corrupt-`));
+}
+
 // A prune killed between rewriting the state and deleting a home leaves a credential-bearing home
 // that no record claims; a later prune removes it instead of waiting for `doctor --cleanup`.
 async function removeUnclaimedHomes(stateAccess?: StateAccessOptions): Promise<void> {
+  if (await hasInvalidStateBackup()) {
+    return;
+  }
   const { candidates } = await discoverOrphanHomes(await readSessionSnapshot(stateAccess));
   const now = Date.now();
   for (const candidate of candidates) {
@@ -61,7 +72,9 @@ async function removeUnclaimedHomes(stateAccess?: StateAccessOptions): Promise<v
     }
     const mtimeMs = await modifiedAt(candidate.path);
     if (mtimeMs !== undefined && now - mtimeMs >= UNCLAIMED_HOME_GRACE_MS) {
-      await tryRemoveOwnedSessionCfHome(candidate.sessionId, candidate.path);
+      // As in doctor, the claim is checked again under the state lock right before the removal,
+      // so neither a stale snapshot nor clock skew between hosts can remove a claimed home.
+      await cleanupOrphanHome(candidate.sessionId, candidate.path);
     }
   }
 }
