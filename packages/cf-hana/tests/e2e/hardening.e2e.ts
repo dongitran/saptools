@@ -1,3 +1,4 @@
+import { spawn } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -5,6 +6,7 @@ import { join } from "node:path";
 import { expect, test } from "@playwright/test";
 
 import {
+  CLI_PATH,
   fakeCfTracePath,
   fakeTracePath,
   readBackupFiles,
@@ -729,4 +731,23 @@ test("User is told when a FOR JSON or FOR XML document runs without the row cap"
   );
   expect(capped.stderr).not.toContain("not row-capped");
   expect(disabled.stderr).not.toContain("not row-capped");
+});
+
+test("User piping query output into a reader that stops early gets a quiet exit, not a crash", async () => {
+  const child = spawn("node", [CLI_PATH, "query", SELECTOR, "SELECT * FROM ITEMS", "--read-only", "--format", "csv"], {
+    env: { ...process.env, SAPTOOLS_AUTO_UPDATE: "off", ...fakeEnv() },
+  });
+  // Close the read end before the CLI writes, as `| head -c 0` would.
+  child.stdout.destroy();
+  let stderr = "";
+  child.stderr.on("data", (chunk: Buffer) => {
+    stderr += chunk.toString("utf8");
+  });
+  const exitCode = await new Promise<number | null>((resolve) => {
+    child.on("close", resolve);
+  });
+
+  expect(stderr).not.toContain("EPIPE");
+  expect(stderr).not.toContain("Unhandled 'error' event");
+  expect(exitCode).toBe(0);
 });

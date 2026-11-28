@@ -3,6 +3,7 @@ import { Command } from "commander";
 
 import { connect } from "./api.js";
 import { buildWriteBackupPlan } from "./backup.js";
+import { exitQuietlyOnBrokenPipe } from "./cli-broken-pipe.js";
 import { printEmptyColumnsHint, printEmptyTablesHint } from "./cli-catalog-hints.js";
 import {
   enrichAndRethrowQueryError,
@@ -599,6 +600,7 @@ function buildProgram(): Command {
   return program;
 }
 
+exitQuietlyOnBrokenPipe();
 try {
   await buildProgram().parseAsync(process.argv);
 } catch (error) {
