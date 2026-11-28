@@ -124,6 +124,15 @@ describe("parseRemoteRoot", () => {
     expect(parseRemoteRoot("/srv/opt/ui")).toEqual({ kind: "literal", value: "/srv/opt/ui" });
   });
 
+  it("reads a two-segment path whose last segment looks like regex flags as a literal path", () => {
+    // Nothing in "opt", "srv", or "my-app.v2" needs a regex: these are directories.
+    for (const value of ["/opt/ms", "/srv/gm", "/data/v", "/my-app.v2/i"]) {
+      expect(parseRemoteRoot(value)).toEqual({ kind: "literal", value });
+    }
+    expect(parseRemoteRoot("/app.+/i")).toEqual({ kind: "regex", pattern: "app.+", flags: "i" });
+    expect(parseRemoteRoot("/home|srv/g")).toEqual({ kind: "regex", pattern: "home|srv", flags: "g" });
+  });
+
   it("keeps a slash-delimited regex whose slashes are escaped or inside a class", () => {
     expect(parseRemoteRoot("/^\\/home\\/vcap\\/app$/i")).toEqual({
       kind: "regex",

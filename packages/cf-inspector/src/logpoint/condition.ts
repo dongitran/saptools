@@ -40,39 +40,78 @@ export interface LogpointConditionOptions {
  * resolve through the frame, which may declare a `JSON`, `Date`, `String`, or
  * `globalThis` of its own. The payload is JSON: `{ s: sentinel, t: inspectee
  * epoch ms, k: typeof value, v: value text, n?: full length of a cut v }`, or
- * `{ s, t, e: error message }`. `v` is a string value itself, the JSON text of
- * any other value, or `String(value)` when it has no JSON form.
+ * `{ s, t, e: error message, n?: full length of a cut e }`. `v` is a string
+ * value itself, a number as JavaScript prints it (so `NaN`, `Infinity`, and
+ * `-0` survive), or the JSON text of any other value. Inside that JSON a
+ * BigInt is written as its digits and `n`, and a reference back to an
+ * enclosing object as "[Circular]"; a value with no JSON form at all is
+ * `String(value)`.
  */
 function buildReporter(sentinel: string, bindingName: string, maxValueLength: number | undefined): string {
   const sentinelLiteral = JSON.stringify(sentinel);
-  const cut = maxValueLength === undefined
-    ? []
-    : [
-      `if (rendered.length > ${maxValueLength.toString()}) {`,
-      `payload.v = rendered.slice(0, ${maxValueLength.toString()});`,
-      "payload.n = rendered.length;",
-      "}",
-    ];
   return [
     "((read) => {",
     `const globalObject = ${GLOBAL_OBJECT};`,
     "const { JSON: json, Date: date, String: text } = globalObject;",
+    "const render = (value) => {",
+    "const kind = typeof value;",
+    "if (kind === \"string\") { return value; }",
+    "if (kind === \"bigint\") { return text(value) + \"n\"; }",
+    "if (kind === \"number\") { return value === 0 && 1 / value < 0 ? \"-0\" : text(value); }",
+    // Plain JSON first: the replacer below costs a call per value.
+    "try { return json.stringify(value) ?? text(value); } catch {}",
+    "const ancestors = [];",
+    // Each rendered value adds at least one character, so values past this
+    // budget would land beyond the cut anyway. Leaving them out bounds a graph
+    // whose shared references would otherwise expand without end.
+    `let room = ${renderBudget(maxValueLength).toString()};`,
+    "return json.stringify(value, function (key, item) {",
+    "if (room <= 0) { return undefined; }",
+    "room -= 1;",
+    "if (typeof item === \"bigint\") { return text(item) + \"n\"; }",
+    "if (typeof item !== \"object\" || item === null) { return item; }",
+    "while (ancestors.length > 0 && ancestors[ancestors.length - 1] !== this) { ancestors.pop(); }",
+    "if (ancestors.includes(item)) { return \"[Circular]\"; }",
+    "ancestors.push(item);",
+    "return item;",
+    "}) ?? text(value);",
+    "};",
     "let payload;",
     "try {",
     "const value = read();",
-    "const kind = typeof value;",
-    "const rendered = kind === \"string\" ? value : (kind === \"bigint\" ? text(value) + \"n\" : (json.stringify(value) ?? text(value)));",
-    `payload = { s: ${sentinelLiteral}, t: date.now(), k: kind, v: rendered };`,
-    ...cut,
+    "const rendered = render(value);",
+    `payload = { s: ${sentinelLiteral}, t: date.now(), k: typeof value, v: rendered };`,
+    ...cutInside("v", "rendered", maxValueLength),
     "} catch (error) {",
     "let message;",
     "try { message = error && error.message ? text(error.message) : text(error); } catch { message = \"logpoint expression threw\"; }",
     `payload = { s: ${sentinelLiteral}, t: date.now(), e: message };`,
+    ...cutInside("e", "message", maxValueLength),
     "}",
     `globalObject[${JSON.stringify(bindingName)}](json.stringify(payload));`,
     "return false;",
     "})",
   ].join("\n");
+}
+
+/** Values rendered at most when a value needs the cycle-aware rendering. */
+const UNLIMITED_RENDER_BUDGET = 100_000;
+
+/**
+ * The k-th rendered value starts at character k - 1 or later, so with one more
+ * value than the limit, the text kept after the cut is complete.
+ */
+function renderBudget(maxValueLength: number | undefined): number {
+  return maxValueLength === undefined ? UNLIMITED_RENDER_BUDGET : maxValueLength + 1;
+}
+
+/** Cuts `text` to the limit inside the inspectee, keeping its full length as `n`. */
+function cutInside(field: "v" | "e", text: string, maxValueLength: number | undefined): readonly string[] {
+  if (maxValueLength === undefined) {
+    return [];
+  }
+  const limit = maxValueLength.toString();
+  return [`if (${text}.length > ${limit}) { payload.${field} = ${text}.slice(0, ${limit}); payload.n = ${text}.length; }`];
 }
 
 /**

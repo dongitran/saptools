@@ -63,10 +63,54 @@ describe("buildLogpointCondition", () => {
   });
 
   it("reports a value that cannot be serialized as an error instead of throwing out of the condition", () => {
-    const evaluation = evaluateInFrame(buildLogpointCondition(sentinel, "(() => { const loop = {}; loop.self = loop; return loop; })()"));
+    const throwing = "({ get boom() { throw new Error(\"getter failed\"); } })";
+    const evaluation = evaluateInFrame(buildLogpointCondition(sentinel, throwing));
     expect(evaluation.results).toEqual([false]);
     const event = JSON.parse(evaluation.payloads[0] ?? "{}") as Record<string, unknown>;
-    expect(String(event["e"])).toMatch(/circular/i);
+    expect(String(event["e"])).toContain("getter failed");
+  });
+
+  it("renders the numbers that JSON cannot hold as JavaScript prints them", () => {
+    for (const [expression, text] of [["0 / 0", "NaN"], ["1 / 0", "Infinity"], ["-1 / 0", "-Infinity"], ["-0", "-0"], ["1.5", "1.5"]]) {
+      expect(payloadsOf(buildLogpointCondition(sentinel, expression ?? ""))[0], expression).toMatchObject({ v: text, k: "number" });
+    }
+  });
+
+  it("renders BigInt values inside objects and marks circular references", () => {
+    expect(payloadsOf(buildLogpointCondition(sentinel, "({ id: 5n, list: [1n] })"))[0])
+      .toMatchObject({ v: '{"id":"5n","list":["1n"]}', k: "object" });
+    const circular = "(() => { const loop = { name: \"a\" }; loop.self = loop; return loop; })()";
+    expect(payloadsOf(buildLogpointCondition(sentinel, circular))[0])
+      .toMatchObject({ v: '{"name":"a","self":"[Circular]"}', k: "object" });
+    // A value reached twice, but not through itself, is not circular.
+    const shared = "(() => { const shared = { x: 1n }; return { a: shared, b: [shared] }; })()";
+    expect(payloadsOf(buildLogpointCondition(sentinel, shared))[0])
+      .toMatchObject({ v: '{"a":{"x":"1n"},"b":[{"x":"1n"}]}', k: "object" });
+  });
+
+  it("stops rendering a value with cycles soon after the value limit", () => {
+    // Each node holds the same child twice, so the graph expands to 2^21
+    // leaves; the cycle at the root sends it to the cycle-aware rendering.
+    const graph = [
+      "(() => {",
+      "let node = { leaf: \"x\" };",
+      "for (let i = 0; i < 21; i += 1) { node = { a: node, b: node }; }",
+      "const root = { self: null, data: node };",
+      "root.self = root;",
+      "return root;",
+      "})()",
+    ].join(" ");
+    const [event] = payloadsOf(buildLogpointCondition(sentinel, graph, { maxValueLength: 100 }));
+    expect(String(event?.["v"])).toHaveLength(100);
+    expect(String(event?.["v"]).startsWith("{\"self\":\"[Circular]\",\"data\":{\"a\":{\"a\":")).toBe(true);
+    expect(Number(event?.["n"])).toBeLessThan(1_000);
+  });
+
+  it("cuts a long error message inside the inspectee and reports its full length", () => {
+    const [event] = payloadsOf(buildLogpointCondition(sentinel, "(() => { throw new Error(\"x\".repeat(50)); })()", {
+      maxValueLength: 10,
+    }));
+    expect(event).toMatchObject({ e: "xxxxxxxxxx", n: 50 });
   });
 
   it("keeps reporting when the frame has locals named JSON, Date, or String", () => {
@@ -236,6 +280,14 @@ describe("parseLogEvent", () => {
     const event = parseLogEvent(payload({ v: "!err:not an error" }), sentinel, location);
     expect(event?.error).toBeUndefined();
     expect(event?.value).toBe("!err:not an error");
+  });
+
+  it("takes the full length of an error from the inspectee when it cut the message itself", () => {
+    expect(parseLogEvent(payload({ e: "abcd", n: 50 }), sentinel, location, 4)).toMatchObject({
+      error: "abcd",
+      truncated: true,
+      originalLength: 50,
+    });
   });
 
   it("truncates long errors and values to the requested limit", () => {

@@ -3,6 +3,7 @@ import {
   limitValueLength,
   textTruncationFields,
 } from "../snapshot/values.js";
+import type { LimitedValue, TextTruncationFields } from "../snapshot/values.js";
 import type { BreakpointLocation, InspectorIsolate } from "../types.js";
 
 export interface LogpointEvent {
@@ -64,13 +65,15 @@ export function parseLogEvent(
   }
   const ts = eventTimestamp(decoded.t);
   const at = `${location.file}:${location.line.toString()}`;
+  // The inspectee sends the full length of a text it cut itself as `n`.
+  const cutFrom = typeof decoded.n === "number" ? decoded.n : undefined;
   if (typeof decoded.e === "string") {
     const limited = limitValueLength(decoded.e, maxValueLength);
     return {
       ts,
       at,
       error: limited.text,
-      ...textTruncationFields(limited),
+      ...truncationOf(limited, cutFrom),
     };
   }
   // The value text is used as sent: `k` says whether it is a string, so a
@@ -78,17 +81,19 @@ export function parseLogEvent(
   // never re-parsed into a number.
   const text = typeof decoded.v === "string" ? decoded.v : "";
   const kind = typeof decoded.k === "string" ? decoded.k : undefined;
-  const cutFrom = typeof decoded.n === "number" ? decoded.n : undefined;
   const limited = limitValueLength(text, maxValueLength);
-  const truncation = cutFrom === undefined
-    ? textTruncationFields(limited)
-    : { truncated: true as const, originalLength: cutFrom };
   return {
     ts,
     at,
     value: limited.text,
     ...(kind === undefined ? {} : { type: kind }),
     ...(kind === undefined || kind === "string" ? { raw: limited.text } : {}),
-    ...truncation,
+    ...truncationOf(limited, cutFrom),
   };
+}
+
+function truncationOf(limited: LimitedValue, cutFrom: number | undefined): TextTruncationFields {
+  return cutFrom === undefined
+    ? textTruncationFields(limited)
+    : { truncated: true, originalLength: cutFrom };
 }

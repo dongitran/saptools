@@ -139,12 +139,23 @@ function parseSlashDelimited(value: string): { pattern: string; flags: string } 
   // as `/<pattern>/` with empty flags, so the slash-delimited form needs
   // flags; flagless regexes use the explicit "regex:" prefix. A path such as
   // "/home/vcap/app/node_modules/ms" ends in what looks like flags, but its
-  // pattern part holds bare slashes, which no regex literal can.
-  if (flags.length === 0 || !REGEX_FLAGS_PATTERN.test(flags) || hasBareSlash(pattern)) {
+  // pattern part holds bare slashes, which no regex literal can. A path of
+  // two segments, such as "/opt/ms", has no bare slash either, but its first
+  // segment uses no regex syntax: the flags are ignored anyway, so such a
+  // value can only mean that directory.
+  if (
+    flags.length === 0 ||
+    !REGEX_FLAGS_PATTERN.test(flags) ||
+    hasBareSlash(pattern) ||
+    !REGEX_SYNTAX.test(pattern)
+  ) {
     return undefined;
   }
   return { pattern, flags };
 }
+
+/** Characters that only a regex needs; `.` and `-` are common in directory names. */
+const REGEX_SYNTAX = /[\\^$*+?()[\]{}|]/u;
 
 function findLastUnescapedSlash(value: string): number {
   for (let i = value.length - 1; i > 0; i--) {

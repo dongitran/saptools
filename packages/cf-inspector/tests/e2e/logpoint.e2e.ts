@@ -296,3 +296,26 @@ test("log expression that throws emits structured error events without crashing"
     await fixture.close();
   }
 });
+
+test("log keeps NaN, -0, BigInt fields, and circular objects in its values", async () => {
+  ensureCliBuilt();
+  const fixture = await spawnFixture();
+  try {
+    const run = async (expression: string): Promise<LogpointEvent> => {
+      const result = await runCli([
+        "log", "--port", fixture.port.toString(), "--at", "fixtures/sample-app.mjs:14", "--expr", expression,
+        "--max-events", "1", "--duration", "10",
+      ], 30_000);
+      expect(result.exitCode, `stderr: ${result.stderr}`).toBe(0);
+      return JSON.parse(result.stdout.trim().split("\n")[0] ?? "{}") as LogpointEvent;
+    };
+    expect(await run("0 / 0")).toMatchObject({ value: "NaN", type: "number" });
+    expect(await run("-0")).toMatchObject({ value: "-0", type: "number" });
+    const withBigInt = await run("({ id: BigInt(user.id) })");
+    expect(JSON.parse(withBigInt.value ?? "null")).toEqual({ id: expect.stringMatching(/^\d+n$/u) as unknown });
+    const circular = await run("(() => { const node = { name: user.name }; node.self = node; return node; })()");
+    expect(JSON.parse(circular.value ?? "null")).toMatchObject({ self: "[Circular]" });
+  } finally {
+    await fixture.close();
+  }
+});
