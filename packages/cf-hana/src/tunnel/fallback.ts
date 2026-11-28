@@ -18,8 +18,10 @@ import {
   finalizeEstablishingFailed,
   finalizeEstablishingReady,
   isTunnelUsable,
+  killRecordedTunnel,
   reapStaleAndCrossOrgTunnels,
   readTunnelCacheEntry,
+  retireTunnelRecord,
   waitForEstablishment,
 } from "./cache.js";
 import type { TunnelCacheOptions, TunnelOrgKey, TunnelReadyRecord } from "./cache.js";
@@ -146,8 +148,13 @@ async function tryReadyRecord(
     config.onTunnelStatus?.(`connected via SSH tunnel through ${record.app}`);
     return connection;
   } catch (error) {
+    if (isConnectTimeoutFailure(error) && config.connectTimeoutMs < fullFallbackTimeoutMs()) {
+      // Only the caller's shortened timeout ran out; that says nothing
+      // against a tunnel another invocation may be using right now.
+      throw error;
+    }
     if (shouldDiscardTunnel(error)) {
-      await discardQuietly(evictTunnelCache(config.host, cacheOptions));
+      await discardQuietly(retireTunnelRecord(record, cacheOptions));
       return undefined;
     }
     throw error;
@@ -227,6 +234,10 @@ async function finalizeCandidateConnection(
     // failed for an unrelated reason - keep the tunnel, surface the error.
     await discardQuietly(finalizeEstablishingReady(config.host, readyRecord, cacheOptions));
     throw error;
+  } finally {
+    // Recorded or stopped by now; an interrupt during the login above still
+    // stopped this forward, which no record knew of yet.
+    spawned.release();
   }
 }
 
@@ -311,7 +322,7 @@ async function tryCachedTunnel(
       // The tunnel this refresh supersedes would otherwise keep running,
       // consuming a live SSH session, until its own keepalive naturally
       // elapses (up to DEFAULT_TUNNEL_KEEPALIVE_SECONDS later).
-      (cacheOptions.killProcess ?? killTunnelProcess)(superseded.pid);
+      killRecordedTunnel(superseded, cacheOptions);
     }
     return { connection: undefined, hintApp: undefined };
   }
@@ -320,7 +331,9 @@ async function tryCachedTunnel(
     return { connection: undefined, hintApp: undefined };
   }
   if (!(await isTunnelUsable(entry, cacheOptions))) {
-    await discardQuietly(evictTunnelCache(config.host, cacheOptions));
+    // An expired forward, or one whose port stopped answering, may still be
+    // running; dropping only its record would leave it alive untracked.
+    await discardQuietly(retireTunnelRecord(entry, cacheOptions));
     return { connection: undefined, hintApp: entry.app };
   }
   const connection = await tryReadyRecord(entry, driver, config, directParams, cacheOptions);

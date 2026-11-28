@@ -73,6 +73,13 @@ export class FakeHanaConnection implements DriverConnection {
     return Promise.resolve();
   }
 
+  destroyCount = 0;
+
+  destroy(): void {
+    this.destroyCount += 1;
+    this.closed = true;
+  }
+
   isClosed(): boolean {
     return this.closed;
   }

@@ -57,6 +57,8 @@ function cacheOverrides(root: string, extra: Partial<TunnelCacheOptions> = {}): 
     saptoolsRoot: root,
     isProcessAlive: () => true,
     probePort: () => Promise.resolve(true),
+    // Fake pids must never reach a real kill unless a test says they are tunnels.
+    isTunnelProcess: () => false,
     ...extra,
   };
 }
@@ -190,6 +192,27 @@ describe("connectWithTunnelFallback: direct path (auto mode)", () => {
     expect(secondCallCalls[2]).toMatchObject({ host: "127.0.0.1", port: 39200 }); // fresh tunnel (ok)
     const cached = await readTunnelCacheEntry(config.host, cacheOverrides(root));
     expect(cached).toMatchObject({ localPort: 39200 });
+  });
+
+  it("stops the process of a reused tunnel whose connection fails instead of leaving it untracked", async () => {
+    const driver = new FakeHanaDriver();
+    const root = await tempRoot();
+    const config = ambientConfig();
+    driver.connectErrors.push(connectivityError()); // priming call's direct attempt fails
+    await connectWithTunnelFallback(driver, config, successOverrides(root, 4242, 39100));
+
+    // The reuse through 39100 fails, then the direct attempt fails too.
+    driver.connectErrors.push(connectivityError(), connectivityError());
+    const killProcess = vi.fn();
+    const isTunnelProcess = vi.fn(() => true);
+    await connectWithTunnelFallback(driver, config, {
+      cache: cacheOverrides(root, { killProcess, isTunnelProcess }),
+      process: successOverrides(root, 5555, 39200).process ?? {},
+    });
+
+    expect(isTunnelProcess).toHaveBeenCalledWith(4242, 39100);
+    expect(killProcess).toHaveBeenCalledWith(4242);
+    expect(killProcess).not.toHaveBeenCalledWith(5555);
   });
 
   it("caches the tunnel and rethrows immediately when the retry fails non-connectivity-shaped", async () => {
@@ -606,6 +629,32 @@ describe("connectWithTunnelFallback: shortened direct timeout", () => {
   });
 });
 
+describe("connectWithTunnelFallback: cached tunnel and a shortened timeout", () => {
+  it("keeps a cached tunnel when only the caller's shortened timeout ran out through it", async () => {
+    const driver = new FakeHanaDriver();
+    const root = await tempRoot();
+    const config = ambientConfig();
+    driver.connectErrors.push(connectivityError()); // priming call's direct attempt fails
+    await connectWithTunnelFallback(driver, config, successOverrides(root, 4242, 39100));
+
+    const timeout = new CfHanaError("TIMEOUT", "HANA connection timed out after 300ms");
+    driver.connectErrors.push(timeout); // reuse through 39100 runs out of the shortened timeout
+    const killProcess = vi.fn();
+    await expect(
+      connectWithTunnelFallback(driver, { ...config, connectTimeoutMs: 300 }, {
+        cache: cacheOverrides(root, { killProcess, isTunnelProcess: () => true }),
+        process: successOverrides(root, 5555, 39200).process ?? {},
+      }),
+    ).rejects.toBe(timeout);
+
+    expect(killProcess).not.toHaveBeenCalled();
+    await expect(readTunnelCacheEntry(config.host, cacheOverrides(root))).resolves.toMatchObject({
+      localPort: 39100,
+      pid: 4242,
+    });
+  });
+});
+
 describe("connectWithTunnelFallback: raised tunnel ceiling", () => {
   afterEach(() => {
     vi.unstubAllEnvs();
@@ -750,7 +799,7 @@ describe("connectWithTunnelFallback: cache reuse", () => {
       driver,
       { ...config, refreshTunnel: true },
       {
-        cache: cacheOverrides(root, { killProcess }),
+        cache: cacheOverrides(root, { killProcess, isTunnelProcess: () => true }),
         process: successOverrides(root, 9999, 39300).process ?? {},
       },
     );

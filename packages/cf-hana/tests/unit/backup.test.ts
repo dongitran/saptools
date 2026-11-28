@@ -48,6 +48,12 @@ afterEach(async () => {
 });
 
 describe("write backup planning", () => {
+  it("reports the full parameter count, WITH-clause placeholders included, when it does not match", () => {
+    expect(() =>
+      buildWriteBackupPlan("WITH C AS (SELECT ? AS X FROM DUMMY) DELETE FROM ORDERS WHERE ID = ?", ["a"]),
+    ).toThrow("SQL expects 2 bound parameter(s) but received 1 value(s)");
+  });
+
   it("derives a SELECT for UPDATE and keeps only WHERE parameters", () => {
     expect(
       buildWriteBackupPlan("UPDATE ORDERS SET STATUS = ? WHERE ID = ?", ["DONE", 7]),

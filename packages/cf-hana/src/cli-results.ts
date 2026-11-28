@@ -2,6 +2,7 @@ import { writeFile } from "node:fs/promises";
 
 import type { Command } from "commander";
 
+import { integerOption, shellArgument } from "./cli-options.js";
 import {
   CLI_NAME,
   DEFAULT_CELL_LIMIT,
@@ -31,6 +32,20 @@ import type {
   SqlParam,
 } from "./types.js";
 
+/**
+ * Cell limit for the tables that `result show` and `result search` print. The
+ * value or preview they carry is already cut to `--length` (in bytes for a
+ * binary cell), so a second cut here would only damage the type, length,
+ * offset, and path fields printed next to it.
+ */
+const WHOLE_CELLS = Number.MAX_SAFE_INTEGER;
+
+/** `--save` prints its ref as `ref=q...`; accept that line as it is. */
+function savedRef(ref: string): string {
+  const trimmed = ref.trim();
+  return trimmed.startsWith("ref=") ? trimmed.slice("ref=".length) : trimmed;
+}
+
 interface ShowOptions {
   readonly row?: number;
   readonly column?: string;
@@ -58,18 +73,6 @@ function print(text: string): void {
 
 function printNotice(text: string): void {
   process.stderr.write(`${CLI_NAME}: ${text}\n`);
-}
-
-function parseIntOption(value: string): number {
-  const trimmed = value.trim();
-  if (!/^-?\d+$/.test(trimmed)) {
-    throw new CfHanaError("CONFIG", `Expected an integer but received "${value}"`);
-  }
-  const parsed = Number(trimmed);
-  if (!Number.isSafeInteger(parsed)) {
-    throw new CfHanaError("CONFIG", `Expected a safe integer but received "${value}"`);
-  }
-  return parsed;
 }
 
 function positive(name: string, value: number | undefined, fallback: number): number {
@@ -119,7 +122,7 @@ function csv(rows: readonly QueryRow[], columns: readonly string[], limit: numbe
 }
 
 async function runShow(ref: string, options: ShowOptions): Promise<void> {
-  const session = await readResultSession(ref);
+  const session = await readResultSession(savedRef(ref));
   const length = boundedLength(options.length);
   if (options.row === undefined) {
     if (
@@ -129,7 +132,7 @@ async function runShow(ref: string, options: ShowOptions): Promise<void> {
     ) {
       throw new CfHanaError("CONFIG", "--column, --path, and --offset require --row");
     }
-    print(summaryCsv(session, length));
+    print(summaryCsv(session));
     return;
   }
   if (options.column === undefined) {
@@ -147,7 +150,7 @@ async function runShow(ref: string, options: ShowOptions): Promise<void> {
       TYPE: row.type,
       VALUE: row.value,
     }));
-    print(csv(rows, ["PATH", "TYPE", "VALUE"], length));
+    print(csv(rows, ["PATH", "TYPE", "VALUE"], WHOLE_CELLS));
     return;
   }
   const window = readCellWindow(
@@ -169,12 +172,22 @@ async function runShow(ref: string, options: ShowOptions): Promise<void> {
         },
       ],
       ["ROW", "COLUMN", "TYPE", "ORIGINAL_LENGTH", "OFFSET", "VALUE"],
-      length,
+      WHOLE_CELLS,
     ),
   );
+  const shown = Math.max(0, Math.min(length, window.originalLength - window.offset));
+  if (window.offset + shown < window.originalLength) {
+    const unit = window.type === "binary" ? "bytes" : "characters";
+    printNotice(
+      `showing ${String(shown)} of ${String(window.originalLength)} ${unit} from offset ` +
+        `${String(window.offset)}; page with --offset and --length, or write the exact value with ` +
+        `'${CLI_NAME} result export ${session.ref} --row ${String(selected.row)} ` +
+        `--column ${shellArgument(selected.column)} --output <file>'`,
+    );
+  }
 }
 
-function summaryCsv(session: Awaited<ReturnType<typeof readResultSession>>, length: number): string {
+function summaryCsv(session: Awaited<ReturnType<typeof readResultSession>>): string {
   const compact = formatCompactCsv(session.result, DEFAULT_CELL_LIMIT);
   return csv(
     [
@@ -188,19 +201,22 @@ function summaryCsv(session: Awaited<ReturnType<typeof readResultSession>>, leng
       },
     ],
     ["REF", "ROWS", "COLUMNS", "ROW_TRUNCATED", "TRUNCATED_CELLS", "EXPIRES_AT"],
-    length,
+    WHOLE_CELLS,
   );
 }
 
 async function runSearch(ref: string, text: string, options: SearchOptions): Promise<void> {
-  const session = await readResultSession(ref);
+  const session = await readResultSession(savedRef(ref));
   const length = boundedLength(options.length);
-  const matches = searchResultSession(session, text, {
-    limit: positive("--limit", options.limit, DEFAULT_RESULT_SEARCH_LIMIT),
+  const limit = positive("--limit", options.limit, DEFAULT_RESULT_SEARCH_LIMIT);
+  // One match past the limit tells whether the limit hid anything.
+  const found = searchResultSession(session, text, {
+    limit: Math.min(limit + 1, Number.MAX_SAFE_INTEGER),
     previewLength: length,
     ...(options.row === undefined ? {} : { row: options.row }),
     ...(options.column === undefined ? {} : { column: options.column }),
   });
+  const matches = found.slice(0, limit);
   const rows = matches.map((match) => ({
     ROW: match.row,
     COLUMN: match.column,
@@ -208,7 +224,10 @@ async function runSearch(ref: string, text: string, options: SearchOptions): Pro
     PATH: match.path,
     PREVIEW: match.preview,
   }));
-  print(csv(rows, ["ROW", "COLUMN", "OFFSET", "PATH", "PREVIEW"], length));
+  print(csv(rows, ["ROW", "COLUMN", "OFFSET", "PATH", "PREVIEW"], WHOLE_CELLS));
+  if (found.length > limit) {
+    printNotice(`showing the first ${String(limit)} match(es); raise --limit to see more`);
+  }
 }
 
 function cellExportValue(value: SqlParam, typeName?: string): string | Buffer {
@@ -234,7 +253,7 @@ async function runExport(ref: string, options: ExportOptions): Promise<void> {
   if (options.output === undefined || options.output.trim().length === 0) {
     throw new CfHanaError("CONFIG", "result export requires --output");
   }
-  const session = await readResultSession(ref);
+  const session = await readResultSession(savedRef(ref));
   const selected = selectResultCell(session, options.row, options.column);
   await writeFile(options.output, cellExportValue(selected.value, selected.typeName), {
     mode: 0o600,
@@ -284,10 +303,10 @@ export function registerResultCommands(program: Command): void {
   result
     .command("show <ref>")
     .description("show a saved result, row, cell, or JSON path")
-    .option("--row <n>", "one-based result row", parseIntOption)
+    .option("--row <n>", "one-based result row", integerOption("--row"))
     .option("--column <name>", "exact column name")
-    .option("--offset <n>", "text code-point or binary byte offset", parseIntOption)
-    .option("--length <n>", "maximum characters or bytes to print", parseIntOption)
+    .option("--offset <n>", "text code-point or binary byte offset", integerOption("--offset"))
+    .option("--length <n>", "maximum characters or bytes to print", integerOption("--length"))
     .option("--path <pointer>", "JSON Pointer inside a saved text cell")
     .action(async (ref: string, _options: unknown, command: Command) => {
       await runShow(ref, command.opts<ShowOptions>());
@@ -295,10 +314,14 @@ export function registerResultCommands(program: Command): void {
   result
     .command("search <ref> <text>")
     .description("search saved text and JSON values")
-    .option("--row <n>", "one-based result row", parseIntOption)
+    .option("--row <n>", "one-based result row", integerOption("--row"))
     .option("--column <name>", "exact column name")
-    .option("--limit <n>", "maximum matches to print", parseIntOption)
-    .option("--length <n>", "maximum preview characters", parseIntOption)
+    .option(
+      "--limit <n>",
+      `maximum matches to print (default ${String(DEFAULT_RESULT_SEARCH_LIMIT)})`,
+      integerOption("--limit"),
+    )
+    .option("--length <n>", "maximum preview characters", integerOption("--length"))
     .action(async (ref: string, text: string, _options: unknown, command: Command) => {
       await runSearch(ref, text, command.opts<SearchOptions>());
     });
@@ -306,7 +329,7 @@ export function registerResultCommands(program: Command): void {
     .command("export <ref>")
     .description("write one exact saved cell to a file")
     .requiredOption("--output <path>", "output file path")
-    .option("--row <n>", "one-based result row", parseIntOption)
+    .option("--row <n>", "one-based result row", integerOption("--row"))
     .option("--column <name>", "exact column name")
     .action(async (ref: string, _options: unknown, command: Command) => {
       await runExport(ref, command.opts<ExportOptions>());

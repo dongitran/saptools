@@ -23,6 +23,7 @@ import type {
   ConnectOptions,
   DbUserRole,
   HanaBinding,
+  HanaBindingSummary,
   HanaClientInfo,
   PoolOptions,
   QueryOptions,
@@ -39,6 +40,7 @@ interface SelectedBindingInfo {
   readonly bindingName?: string;
   readonly bindingIndex: number;
   readonly availableBindingNames: readonly string[];
+  readonly availableBindings: readonly HanaBindingSummary[];
 }
 
 function nextExplainStatementName(): string {
@@ -91,10 +93,16 @@ function toSelectedBindingInfo(
   const availableBindingNames = bindings.flatMap((binding) =>
     binding.name === undefined ? [] : [binding.name],
   );
+  const availableBindings = bindings.map((binding, index): HanaBindingSummary => ({
+    index,
+    ...(binding.name === undefined ? {} : { name: binding.name }),
+    schema: binding.credentials.schema,
+  }));
   return {
     ...(selected.name === undefined ? {} : { bindingName: selected.name }),
     bindingIndex: bindings.indexOf(selected),
     availableBindingNames,
+    availableBindings,
   };
 }
 

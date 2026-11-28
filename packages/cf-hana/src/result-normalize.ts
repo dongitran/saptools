@@ -137,7 +137,8 @@ export function normalizeResultRows(
   rows: readonly Row[],
   columns: readonly QueryResultColumn[],
 ): readonly Row[] {
-  // A row keeps only the last of several same-named columns, so that column's type decides.
+  // The hdb driver gives same-named columns their own keys. For a driver that
+  // does not, a row holds only the last of them, so that column's type decides.
   const lastColumnByName = new Map(columns.map((column) => [column.name, column] as const));
   const normalizers = [...lastColumnByName.values()].flatMap((column) => {
     const normalize = cellNormalizer(column);

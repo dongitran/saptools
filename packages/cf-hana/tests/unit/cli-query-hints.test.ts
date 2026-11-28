@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { enrichAndRethrowQueryError } from "../../src/cli-query-hints.js";
+import { enrichAndRethrowQueryError, renamedColumnsNote } from "../../src/cli-query-hints.js";
 import { HanaClient } from "../../src/client.js";
 import { QueryError } from "../../src/errors.js";
 import { ConnectionPool } from "../../src/pool.js";
@@ -54,6 +54,26 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+describe("renamedColumnsNote", () => {
+  it("names each column that was renamed to keep a same-named value", () => {
+    expect(
+      renamedColumnsNote([
+        { name: "ID", typeName: "NVARCHAR" },
+        { name: "ID_2", typeName: "NVARCHAR", sourceName: "ID" },
+        { name: "NAME", typeName: "NVARCHAR" },
+        { name: "NAME_2", typeName: "NVARCHAR", sourceName: "NAME" },
+      ]),
+    ).toBe(
+      "cf-hana: columns with the same name were renamed so no value is lost: " +
+        "ID -> ID_2, NAME -> NAME_2. Use AS aliases to choose the names.",
+    );
+  });
+
+  it("has nothing to say when no column was renamed", () => {
+    expect(renamedColumnsNote([{ name: "ID", typeName: "INTEGER" }])).toBeUndefined();
+  });
+});
+
 describe("enrichAndRethrowQueryError: LOB sort, group, and distinct hints", () => {
   it.each([
     ['invalid datatype: "MSG" LOB type in ORDER BY clause: line 1 col 45 (at pos 44)', 264],
@@ -85,6 +105,76 @@ describe("enrichAndRethrowQueryError: LOB sort, group, and distinct hints", () =
       enrichAndRethrowQueryError(error, client, "SELECT ID FROM ORDERS WHERE ID = 'x'", false),
     ).rejects.toBe(error);
     expect(stderr.text()).not.toContain("TO_VARCHAR(<column>)");
+    await client.close();
+  });
+});
+
+describe("enrichAndRethrowQueryError: insufficient-privilege guidance", () => {
+  const MULTI_BINDING_INFO: HanaClientInfo = {
+    ...CLIENT_INFO,
+    schema: "SCHEMA_AI",
+    bindingName: "hana-ai",
+    bindingIndex: 0,
+    availableBindingNames: ["hana-ai", "hana-background", "hana-integration"],
+    availableBindings: [
+      { index: 0, name: "hana-ai", schema: "SCHEMA_AI" },
+      { index: 1, name: "hana-background", schema: "SCHEMA_BACKGROUND" },
+      { index: 2, name: "hana-integration", schema: "SCHEMA_INTEGRATION" },
+    ],
+  };
+  const privilegeError = (): QueryError =>
+    new QueryError("insufficient privilege: Detailed info for this error can be found with guid", {
+      databaseCode: 258,
+    });
+
+  function multiBindingClient(info: HanaClientInfo = MULTI_BINDING_INFO): HanaClient {
+    const pool = new ConnectionPool(new FakeHanaDriver(catalogResponder), sampleConnectionConfig());
+    return new HanaClient(pool, info, "DB_USER_RT");
+  }
+
+  it("names the binding whose schema the statement reads", async () => {
+    const stderr = captureStderr();
+    const client = multiBindingClient();
+    const error = privilegeError();
+
+    await expect(
+      enrichAndRethrowQueryError(error, client, "SELECT COUNT(*) FROM SCHEMA_INTEGRATION.ORDERS", false),
+    ).rejects.toBe(error);
+    expect(stderr.text()).toContain(
+      "cf-hana: binding hana-integration on this app uses schema SCHEMA_INTEGRATION; " +
+        "retry with --binding hana-integration (no automatic retry was attempted).",
+    );
+    expect(stderr.text()).not.toContain("--binding hana-background");
+    await client.close();
+  });
+
+  it("says so when no other binding uses the schema, listing each binding's schema", async () => {
+    const stderr = captureStderr();
+    const client = multiBindingClient();
+
+    await expect(
+      enrichAndRethrowQueryError(privilegeError(), client, "SELECT * FROM SCHEMA_ELSEWHERE.ORDERS", false),
+    ).rejects.toBeInstanceOf(QueryError);
+    expect(stderr.text()).toContain(
+      "cf-hana: other HANA bindings on this app: hana-background (schema SCHEMA_BACKGROUND), " +
+        "hana-integration (schema SCHEMA_INTEGRATION); none uses schema SCHEMA_ELSEWHERE.",
+    );
+    expect(stderr.text()).toContain("whose binding has the grant; no automatic retry was attempted.");
+    expect(stderr.text()).not.toContain("retry with --binding");
+    await client.close();
+  });
+
+  it("points at the role when the HDI design-time user cannot read its own schema", async () => {
+    const stderr = captureStderr();
+    const client = multiBindingClient({ ...MULTI_BINDING_INFO, role: "hdi" });
+
+    await expect(
+      enrichAndRethrowQueryError(privilegeError(), client, "SELECT * FROM ORDERS", false),
+    ).rejects.toBeInstanceOf(QueryError);
+    expect(stderr.text()).toContain(
+      "cf-hana: --role hdi connects as the HDI design-time user, which usually cannot read the " +
+        "objects in schema SCHEMA_AI; leave out --role hdi to read them as the runtime user.",
+    );
     await client.close();
   });
 });

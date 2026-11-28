@@ -1,4 +1,5 @@
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { mkdtemp, open, readFile, rm } from "node:fs/promises";
 import { connect as netConnect, createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -8,6 +9,7 @@ import { cfApi, cfAuth, cfTargetSpace, resolveCfBin } from "../cf.js";
 import type { CfExecContext } from "../cf.js";
 import type { SapCredentials } from "../config.js";
 import { CfHanaError, CredentialsNotFoundError } from "../errors.js";
+import { interruptCleanup } from "../interrupt-cleanup.js";
 import type { SelectorSource } from "../types.js";
 
 const PORT_POLL_INTERVAL_MS = 100;
@@ -24,6 +26,7 @@ export interface TunnelChildProcess {
   on(event: "exit" | "error", listener: (...args: readonly unknown[]) => void): void;
   removeListener(event: "exit" | "error", listener: (...args: readonly unknown[]) => void): void;
   unref(): void;
+  kill?(signal?: NodeJS.Signals): boolean;
 }
 
 export type SpawnTunnelStdio = "ignore" | readonly ["ignore", "ignore", number];
@@ -46,9 +49,18 @@ export interface SpawnTunnelParams {
   readonly candidateTimeoutMs: number;
 }
 
-export interface SpawnTunnelResult {
+interface TunnelReadiness {
   readonly localPort: number;
   readonly pid: number;
+}
+
+export interface SpawnTunnelResult extends TunnelReadiness {
+  /**
+   * Stop tracking the forward for interrupt cleanup. Call it once the forward
+   * is recorded in the tunnel cache or stopped: until then an interrupted run
+   * stops it, since nothing else would.
+   */
+  readonly release: () => void;
 }
 
 export interface SpawnTunnelDeps {
@@ -69,6 +81,8 @@ export interface SpawnTunnelDeps {
    * genuine filesystem I/O.
    */
   readonly openStderrCapture?: () => Promise<StderrCapture | undefined>;
+  /** Defaults to the process-wide interrupt cleanup registry. */
+  readonly trackProcess?: (stop: () => void) => () => void;
 }
 
 function assertPositiveSafeInteger(label: string, value: number): void {
@@ -125,6 +139,74 @@ export function probeLocalPort(
   });
 }
 
+type CommandRunner = (file: string, args: readonly string[]) => string;
+
+const runCommand: CommandRunner = (file, args) =>
+  execFileSync(file, [...args], {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "ignore"],
+    timeout: 5_000,
+    windowsHide: true,
+  });
+
+function windowsCommandLine(pid: number, run: CommandRunner): string | undefined {
+  try {
+    const output = run("powershell.exe", [
+      "-NoProfile",
+      "-NonInteractive",
+      "-Command",
+      `(Get-CimInstance Win32_Process -Filter 'ProcessId=${String(pid)}').CommandLine`,
+    ]).trim();
+    return output === "" ? undefined : output;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The command line of a running process: from `/proc` on Linux, `ps`
+ * elsewhere on POSIX, and Win32_Process on Windows, which has neither.
+ * Undefined when it cannot be read, so no caller signals a pid it could not
+ * identify; a pid that is not a positive integer is never looked up, since
+ * signalling 0 or a negative pid reaches a whole process group.
+ */
+export function processCommandLine(
+  pid: number,
+  platform: NodeJS.Platform = process.platform,
+  run: CommandRunner = runCommand,
+): string | undefined {
+  if (!Number.isSafeInteger(pid) || pid <= 0) {
+    return undefined;
+  }
+  if (platform === "win32") {
+    return windowsCommandLine(pid, run);
+  }
+  try {
+    return readFileSync(`/proc/${String(pid)}/cmdline`, "utf8").split("\0").join(" ");
+  } catch {
+    // No procfs here (macOS) or no such process: ask ps instead.
+  }
+  try {
+    return run("ps", ["-p", String(pid), "-o", "command="]);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Whether `pid` is still the `cf ssh ... -L <localPort>:...` forward that a
+ * tunnel record names. Records outlive reboots, so before a recorded pid is
+ * signalled its command line must match; an unreadable one never does.
+ */
+export function isRecordedTunnelProcess(pid: number, localPort: number): boolean {
+  const commandLine = processCommandLine(pid);
+  return (
+    commandLine !== undefined &&
+    ` ${commandLine} `.includes(" ssh ") &&
+    commandLine.includes(`-L ${String(localPort)}:`)
+  );
+}
+
 /** Best-effort termination of an abandoned candidate's tunnel process. */
 export function killTunnelProcess(pid: number | undefined): void {
   if (pid === undefined) {
@@ -162,6 +244,7 @@ export async function withScopedCfSession<T>(
     );
   }
   const cfHome = await mkdtemp(join(tmpdir(), "saptools-cf-hana-tunnel-"));
+  const untrack = interruptCleanup.trackDir(cfHome);
   try {
     const ctx: CfExecContext = { cfHome };
     await cfApi(target.apiEndpoint, ctx);
@@ -170,6 +253,7 @@ export async function withScopedCfSession<T>(
     return await work(ctx);
   } finally {
     await rm(cfHome, { recursive: true, force: true });
+    untrack();
   }
 }
 
@@ -179,12 +263,12 @@ function raceTunnelReadiness(
   boundMs: number,
   probePort: (port: number) => Promise<boolean>,
   killProcess: (pid: number | undefined) => void,
-): Promise<SpawnTunnelResult | undefined> {
+): Promise<TunnelReadiness | undefined> {
   return new Promise((resolve) => {
     let settled = false;
     const timers: { poll?: NodeJS.Timeout; deadline?: NodeJS.Timeout } = {};
 
-    const finish = (result?: SpawnTunnelResult): void => {
+    const finish = (result?: TunnelReadiness): void => {
       if (settled) {
         return;
       }
@@ -242,6 +326,7 @@ export interface StderrCapture {
 async function openStderrCapture(): Promise<StderrCapture | undefined> {
   try {
     const dir = await mkdtemp(join(tmpdir(), "saptools-cf-hana-tunnel-log-"));
+    const untrack = interruptCleanup.trackDir(dir);
     const path = join(dir, "stderr.log");
     const handle = await open(path, "w");
     return {
@@ -252,6 +337,7 @@ async function openStderrCapture(): Promise<StderrCapture | undefined> {
           // Best-effort cleanup.
         });
         await rm(dir, { recursive: true, force: true });
+        untrack();
       },
     };
   } catch {
@@ -311,12 +397,26 @@ export async function spawnTunnel(
   ];
   const env: NodeJS.ProcessEnv =
     params.cfHome === undefined ? { ...process.env } : { ...process.env, CF_HOME: params.cfHome };
+  // The forward outlives this invocation by up to the keepalive. It runs on
+  // the CF session alone, so it must not carry the SAP login with it.
+  delete env["SAP_EMAIL"];
+  delete env["SAP_PASSWORD"];
   const openCapture = deps.openStderrCapture ?? openStderrCapture;
   const capture = await openCapture();
   const stdio: SpawnTunnelStdio = capture === undefined ? "ignore" : ["ignore", "ignore", capture.fd];
   const child = spawnProcess(bin, args, { detached: true, stdio, env });
+  // Until the caller records it, an interrupted run would leave this
+  // detached forward running with no record of it.
+  const trackProcess = deps.trackProcess ?? interruptCleanup.trackProcess;
+  const release = trackProcess(() => {
+    child.kill?.("SIGTERM");
+  });
 
-  const result = await raceTunnelReadiness(child, localPort, boundMs, probePort, killProcess);
+  const readiness = await raceTunnelReadiness(child, localPort, boundMs, probePort, killProcess);
+  if (readiness === undefined) {
+    release();
+  }
+  const result = readiness === undefined ? undefined : { ...readiness, release };
   if (capture !== undefined) {
     if (result === undefined) {
       try {

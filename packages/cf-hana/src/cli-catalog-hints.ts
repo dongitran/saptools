@@ -23,10 +23,26 @@ async function schemaCaseHint(client: HanaClient, schema: string): Promise<strin
   }
 }
 
+/**
+ * HDI's design-time user deploys a container but holds no read grants on the
+ * objects in it, so with `--role hdi` the binding's own schema lists empty.
+ */
+function hdiRoleNote(client: HanaClient, schema: string): string {
+  if (client.info.role !== "hdi" || schema !== client.info.schema) {
+    return "";
+  }
+  return (
+    `\n${CLI_NAME}: --role hdi connects as the HDI design-time user, which usually cannot see the ` +
+    `objects in schema ${schema}; leave out --role hdi to list them as the runtime user`
+  );
+}
+
 /** Best-effort stderr note for an empty `tables` listing. */
 export async function printEmptyTablesHint(client: HanaClient, schema: string): Promise<void> {
   const caseHint = await schemaCaseHint(client, schema);
-  process.stderr.write(`${CLI_NAME}: no tables visible in schema "${schema}"${caseHint}\n`);
+  process.stderr.write(
+    `${CLI_NAME}: no tables visible in schema "${schema}"${caseHint}${hdiRoleNote(client, schema)}\n`,
+  );
 }
 
 /** Best-effort stderr note for an empty `columns` listing, naming nearby tables and views. */
@@ -35,7 +51,8 @@ export async function printEmptyColumnsHint(
   schema: string,
   table: string,
 ): Promise<void> {
-  const note = `${CLI_NAME}: no table or view "${table}" visible in schema "${schema}"`;
+  const roleNote = hdiRoleNote(client, schema);
+  const note = `${CLI_NAME}: no table or view "${table}" visible in schema "${schema}"${roleNote}`;
   let objects: Awaited<ReturnType<HanaClient["listCatalogObjects"]>>;
   try {
     objects = await client.listCatalogObjects(schema);

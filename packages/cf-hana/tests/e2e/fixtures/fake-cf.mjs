@@ -64,6 +64,11 @@ if (cmd === "auth") {
 }
 
 if (cmd === "env") {
+  const envDelayMs = Number(process.env.CF_HANA_FAKE_CF_ENV_DELAY_MS ?? "0");
+  if (envDelayMs > 0) {
+    // A slow `cf env`, so a test can interrupt the CLI while it waits.
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, envDelayMs);
+  }
   const app = args[1] || "app-demo";
   const org =
     process.env.CF_HANA_FAKE_CF_AMBIENT_TARGET_ABA === "1"

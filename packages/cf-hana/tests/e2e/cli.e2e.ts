@@ -678,7 +678,7 @@ test("User can see a clear failure for a non-integer limit", async () => {
     fakeEnv(),
   );
   expect(result.exitCode).toBe(1);
-  expect(result.stderr).toContain("Expected an integer");
+  expect(result.stderr).toContain(`--limit must be an integer; received "10abc"`);
 });
 
 test("User can see a clear failure for a non-positive timeout", async () => {
@@ -688,6 +688,16 @@ test("User can see a clear failure for a non-positive timeout", async () => {
   );
   expect(result.exitCode).toBe(1);
   expect(result.stderr).toContain("positive integer");
+});
+
+test("User gets a clear error for a timeout longer than a timer can wait", async () => {
+  const result = await runCli(
+    ["ping", SELECTOR, "--timeout", "2147483648"],
+    fakeEnv(),
+  );
+  expect(result.exitCode).toBe(1);
+  expect(result.stderr).toContain("--timeout must be at most 2147483647 ms");
+  expect(result.stderr).not.toContain("TimeoutOverflowWarning");
 });
 
 test("User can see a clear failure for an oversized cell limit", async () => {

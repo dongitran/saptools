@@ -1,13 +1,19 @@
 import { createHash } from "node:crypto";
-import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
 import { DEFAULT_TUNNEL_FALLBACK_BUDGET_MS } from "../config.js";
 
-import { killTunnelProcess, probeLocalPort } from "./process.js";
+import { isRecordedTunnelProcess, killTunnelProcess, probeLocalPort } from "./process.js";
 
 const DEFAULT_ESTABLISHING_STALE_MS = 2 * DEFAULT_TUNNEL_FALLBACK_BUDGET_MS;
+/**
+ * An establishing marker is created and written in one call, so it can be
+ * read empty only for an instant. One still not valid JSON after this long
+ * was left by an interrupted write or a full disk, and is treated as abandoned.
+ */
+const UNREADABLE_RECORD_GRACE_MS = 2_000;
 const DEFAULT_POLL_INTERVAL_MS = 300;
 
 export interface TunnelOrgKey {
@@ -48,6 +54,8 @@ export interface TunnelCacheOptions {
   readonly isProcessAlive?: (pid: number) => boolean;
   readonly probePort?: (port: number) => Promise<boolean>;
   readonly killProcess?: (pid: number | undefined) => void;
+  /** Whether a pid is still the `cf ssh -L <localPort>:...` forward a record names. */
+  readonly isTunnelProcess?: (pid: number, localPort: number) => boolean;
   /** How long an establishing marker may exist before an alive owner is presumed hung. */
   readonly staleAfterMs?: number;
 }
@@ -130,6 +138,54 @@ async function parseTunnelCacheFile(path: string): Promise<TunnelCacheRecord | u
   } catch {
     return undefined;
   }
+}
+
+function isJson(text: string): boolean {
+  try {
+    JSON.parse(text);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Whether the file at `path` is not JSON at all (empty or cut off) and older
+ * than the grace period. A well-formed record this version cannot use, such
+ * as one in a newer format, belongs to the version that wrote it and is kept.
+ */
+async function isAbandonedUnreadableRecord(path: string, options: TunnelCacheOptions): Promise<boolean> {
+  try {
+    if (isJson(await readFile(path, "utf8"))) {
+      return false;
+    }
+    const { mtimeMs } = await stat(path);
+    const now = options.now?.() ?? new Date();
+    return now.getTime() - mtimeMs >= UNREADABLE_RECORD_GRACE_MS;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Stop a recorded tunnel's process, but only after checking the pid still is
+ * that tunnel: records survive reboots, and by then the pid can belong to
+ * something unrelated.
+ */
+export function killRecordedTunnel(entry: TunnelReadyRecord, options: TunnelCacheOptions = {}): void {
+  const isTunnelProcess = options.isTunnelProcess ?? isRecordedTunnelProcess;
+  if (isTunnelProcess(entry.pid, entry.localPort)) {
+    (options.killProcess ?? killTunnelProcess)(entry.pid);
+  }
+}
+
+/** Drop a ready record and stop the tunnel it names, so no forward is left running untracked. */
+export async function retireTunnelRecord(
+  entry: TunnelReadyRecord,
+  options: TunnelCacheOptions = {},
+): Promise<void> {
+  killRecordedTunnel(entry, options);
+  await rm(tunnelCachePath(entry.host, options.saptoolsRoot), { force: true });
 }
 
 /** Read the current cache entry for a host, or `undefined` if absent/malformed. */
@@ -228,8 +284,14 @@ export async function claimEstablishing(
   }
   const existing = await readTunnelCacheEntry(host, options);
   if (existing === undefined) {
-    // Disappeared between our failed create and this read (the previous
-    // owner just finalized as failed) - the slot is free again.
+    // Either it disappeared between our failed create and this read (the
+    // previous owner just finalized as failed), or it cannot be read. An
+    // unreadable record past the grace period is abandoned: remove it, or
+    // no process could ever claim this host again.
+    const path = tunnelCachePath(host, options.saptoolsRoot);
+    if (await isAbandonedUnreadableRecord(path, options)) {
+      await rm(path, { force: true });
+    }
     return (await writeEstablishingMarker(host, ownerPid, orgKey, options))
       ? { outcome: "claimed" }
       : { outcome: "wait" };
@@ -319,9 +381,11 @@ async function reapOneFile(
 ): Promise<void> {
   const entry = await parseTunnelCacheFile(path);
   if (entry === undefined) {
+    if (await isAbandonedUnreadableRecord(path, options)) {
+      await rm(path, { force: true });
+    }
     return;
   }
-  const killProcess = options.killProcess ?? killTunnelProcess;
   if (entry.status === "establishing") {
     if (isEstablishingStale(entry, options)) {
       await rm(path, { force: true });
@@ -338,7 +402,7 @@ async function reapOneFile(
   }
   const now = options.now?.() ?? new Date();
   if (isExpired(entry, now) || !sameOrg(entry.orgKey, currentOrgKey)) {
-    killProcess(entry.pid);
+    killRecordedTunnel(entry, options);
     await rm(path, { force: true });
   }
 }

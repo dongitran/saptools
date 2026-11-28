@@ -3,6 +3,8 @@ name: cf-hana
 description: Use when a task involves running SQL, inspecting saved query refs, or discovering schemas, tables, and columns in SAP HANA Cloud databases bound to SAP BTP Cloud Foundry apps through the cf-hana CLI. Covers selector/app targeting, binding choice, read-only SELECT workflows, explicit writes, compact or structured output, saved result refs, and local result inspection.
 ---
 
+<!-- cspell:words NEXTVAL -->
+
 # CF HANA
 
 ## Purpose
@@ -17,7 +19,7 @@ If `cf-hana` is missing, install it from `@saptools/cf-hana`: `npm install -g @s
 2. When the user gives only a bare app name, pass it directly and verify the stderr target notice. The CLI fails closed if `cf env` identity differs from the ambient target. Prefer a full `region/org/space/app` selector for writes. If the tool cannot find an active context, ask for the full selector.
 3. Use live HANA access only when current database state is needed and the target plus credentials are available.
 4. For `SELECT` or `WITH`, use `--read-only --save` when follow-up inspection is likely, or `--format json` for lossless machine output.
-5. With explicit `--save`, treat the first output line as the ref (`ref=q...`) and the remaining output as compact CSV.
+5. With explicit `--save`, treat the first output line as the ref (`ref=q...`) and the remaining output as compact CSV. `result` commands accept that line as is.
 
 ## Safe Live Usage
 
@@ -32,8 +34,12 @@ cf-hana ping app-demo --read-only
 For user-provided SQL:
 
 - Run `SELECT` or `WITH` with `--read-only`; add `--save` for a reusable ref or
-  choose `--format <value>` for lossless stdout, but do not combine them.
-- Pass values with repeated `--param <value>` for `?` placeholders.
+  choose `--format <value>` for full values on stdout, but do not combine them.
+- Pass values with repeated `--param <value>` for `?` placeholders. Each value is
+  checked against its placeholder's type: integer placeholders need whole numbers,
+  and a `BOOLEAN` placeholder takes `true`/`false`.
+- If the SQL starts with a `--` comment, put it after a `--` argument
+  (`cf-hana query <selector> --read-only -- "-- note ..."`).
 - Run any DML or DDL write—including `INSERT`, `UPDATE`, `UPSERT`, `REPLACE`,
   `MERGE`, and `DELETE`—only when explicitly requested.
 - Do not use `--allow-destructive` unless the user explicitly requests that risk.
@@ -50,7 +56,7 @@ cf-hana query eu10/example-org/space-demo/app-demo "SELECT ID, STATUS FROM ORDER
 
 Use `--limit <n>` to request more than 100 rows. Use `--cell-limit <n>` to change visible cell length, up to 10,000. If compact output truncates cells, the CLI auto-saves exact rows and prints a concrete ref on stderr; use `--no-auto-save` to opt out.
 
-For lossless stdout, use `query --format table|json|json-compact|csv`. Do not combine `--save` with `--format`. `json-compact` returns a flat value array for one query column and row objects otherwise.
+For full values on stdout, use `query --format json|json-compact|csv|table`; only `json` keeps `NULL`, an empty string, and the text `NULL` apart. Do not combine `--save` with `--format`. `json-compact` returns a flat value array for one query column and row objects otherwise. Columns that share a name (`A.ID, B.ID`) come back as `ID`, `ID_2`, ... with a stderr note; give them `AS` aliases to choose the names.
 
 Use the saved ref for follow-up inspection:
 
@@ -64,7 +70,12 @@ cf-hana result export q7f3a9c2b --row 1 --column CONTENT --output content.txt
 ```
 
 `--path` reads JSON in text cells, including `NCLOB`/`CLOB`; use `--path ""` for the
-whole document (`/` means a member with an empty key).
+whole document (`/` means a member with an empty key). `result show` prints at most
+`--length` characters (default 128) on one line and says on stderr when it cut a value;
+use `result export` for the exact value. `result search` prints at most `--limit`
+matches (default 20) and says on stderr when there were more. For long result sets
+with `CLOB`/`NCLOB` columns, `TO_NVARCHAR(<column>)` (up to 5000 characters) is much
+faster, since every LOB cell costs a round trip.
 
 Use `query` for explicit writes; there is no separate `update` command. Do not pass `--read-only` for writes:
 
@@ -77,10 +88,11 @@ The CLI backs up `UPDATE`, `UPSERT`, `REPLACE`, matched `MERGE`, and `DELETE`
 pre-images before executing. One of those writes is refused if its required
 pre-image cannot be derived or stored, even with `--allow-destructive`.
 
-Use `tables` and `columns` for schema discovery; `columns` describes tables and views.
-Schema and object names are case-sensitive as stored (usually upper case); an empty
-listing prints a stderr note naming close matches (it can also mean a missing
-privilege). Use `json-compact` for flat name lists:
+Use `tables` and `columns` for schema discovery; `columns` describes tables and views,
+while `tables` lists tables only (query `SYS.VIEWS` for views). Schema and object names
+are case-sensitive as stored (usually upper case); an empty listing prints a stderr note
+naming a differently-cased schema or close table and view names (it can also mean a
+missing privilege). Use `json-compact` for flat name lists:
 
 ```bash
 cf-hana tables eu10/example-org/space-demo/app-demo APP_SCHEMA --format json
@@ -103,14 +115,16 @@ Key options:
 - `--limit <n>`: request more than the default 100 rows for bare reads.
 - `--cell-limit <n>`: change visible cell length for compact CSV.
 - `--no-auto-save`: do not retain exact rows when compact output truncates cells.
-- `--format table|json|json-compact|csv`: request lossless query output or catalog formats.
+- `--format table|json|json-compact|csv`: request full-value query output or catalog formats (only `json` keeps `NULL` apart from empty text).
 - `--result-ttl-minutes <n>`: change explicit or automatic saved-result expiry.
-- `--read-only`: block non-read statements.
-- `--allow-destructive`: only for explicit user-requested destructive work.
+- `--read-only`: block every write, and reads that change state (`FOR UPDATE`,
+  `FOR SHARE LOCK`, `NEXTVAL`, `SELECT ... INTO`). A read must start with `SELECT` or `WITH`.
+- `--allow-destructive`: only for explicit user-requested destructive work; `CALL`
+  and `DO` blocks need it too.
 - `--tunnel`: skip the direct connection attempt and connect via an SSH
-  tunnel through another app in the same org/space immediately.
-- `--refresh-tunnel`: bypass a cached/live SSH tunnel and force a fresh
-  establishment attempt.
+  tunnel through the target app or another app in the same org/space immediately.
+- `--refresh-tunnel`: stop the cached SSH tunnel so the next tunnel this command
+  needs is opened fresh.
 
 ## Troubleshooting
 
@@ -118,17 +132,20 @@ If selector resolution fails for a bare app name (no active context found), ask 
 
 If credentials are missing for explicit selectors or auth fallback, ask for valid SAP credentials in the environment or equivalent secure input; never print those values.
 
-If multiple HANA bindings exist, ask for the intended binding name or index:
+If multiple HANA bindings exist, the error and `info` list each one as
+`index name (schema S)`; pick the binding whose schema holds the data, or ask for the
+intended binding name or index:
 
 ```bash
 cf-hana info eu10/example-org/space-demo/app-demo --binding <name>
 cf-hana info eu10/example-org/space-demo/app-demo --binding-index 0
 ```
 
-If HANA reports insufficient privilege, use the CLI hint to identify the
-current technical user and sibling bindings. Retry with an explicit
-`--binding <name>` or another pinned app selector only after choosing it; the
-CLI does not retry automatically.
+If HANA reports insufficient privilege, use the CLI hint: it names the current
+technical user and the binding of the app that uses the schema, if any. Retry with
+that `--binding <name>` or another pinned app selector only after choosing it; the
+CLI does not retry automatically. With `--role hdi`, the HDI design-time user
+usually cannot read the container's objects; leave out `--role hdi` to read them.
 
 If a query is too broad, add a `WHERE` clause or use `--limit <n>`. Keep `--read-only` enabled unless the user explicitly requests a write.
 `FOR JSON`/`FOR XML` queries are never auto-capped; write `LIMIT <n>` before `FOR JSON`/`FOR XML` to bound the document.

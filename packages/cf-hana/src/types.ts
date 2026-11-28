@@ -22,6 +22,12 @@ export type OutputFormat = "table" | "json" | "json-compact" | "csv";
 export interface QueryResultColumn {
   readonly name: string;
   readonly typeName: string;
+  /**
+   * The name HANA reported for this column. Present only when several result
+   * columns share that name: `name` then becomes NAME_2, NAME_3, and so on, so
+   * every value keeps its own key in the rows.
+   */
+  readonly sourceName?: string;
 }
 
 export interface QueryResult<TRow = QueryRow> {
@@ -124,6 +130,16 @@ export interface HanaClientInfo {
   readonly bindingName?: string;
   readonly bindingIndex?: number;
   readonly availableBindingNames?: readonly string[];
+  /** Every HANA binding of the app, in `--binding-index` order. */
+  readonly availableBindings?: readonly HanaBindingSummary[];
+}
+
+/** One HANA binding of an app: where it sits, its name if it has one, and its schema. */
+export interface HanaBindingSummary {
+  readonly index: number;
+  readonly name?: string;
+  /** Empty when the binding's credentials name no schema. */
+  readonly schema: string;
 }
 
 /** HANA binding credentials (from VCAP). */

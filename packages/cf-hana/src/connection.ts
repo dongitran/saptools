@@ -180,7 +180,7 @@ export class Connection {
       this.driverConnection.exec(limited.sql, params),
       timeoutMs,
       () => {
-        void this.closeQuietly();
+        this.abandon();
       },
     );
     const elapsedMs = Date.now() - started;
@@ -195,6 +195,19 @@ export class Connection {
       truncated: selected.truncated,
       elapsedMs,
     };
+  }
+
+  /** After a statement timeout: stop the statement on the server too, not just waiting for it. */
+  private abandon(): void {
+    if (this.driverConnection.destroy === undefined) {
+      void this.closeQuietly();
+      return;
+    }
+    try {
+      this.driverConnection.destroy();
+    } catch {
+      // Best-effort; the connection is unusable either way.
+    }
   }
 
   private async closeQuietly(): Promise<void> {

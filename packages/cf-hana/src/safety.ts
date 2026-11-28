@@ -1,20 +1,61 @@
+// cspell:words NEXTVAL
 import { DestructiveStatementError, ReadOnlyViolationError } from "./errors.js";
-import { isIdentifierChar, skipLineComment, skipWhitespace } from "./sql-scan.js";
+import {
+  isIdentifierChar,
+  keywordAt,
+  skipLineComment,
+  skipWhitespace,
+  skipWhitespaceAndComments,
+} from "./sql-scan.js";
 import {
   classifyStatement,
   firstKeyword,
   hasMultipleStatements,
   hasTopLevelKeyword,
   maskIgnoredSqlText,
-  MULTI_STATEMENT_MESSAGE,
+  multiStatementReason,
   resolveWithStatement,
   skipBlockComment,
   skipQuotedText,
+  splitTopLevelStatements,
 } from "./statements.js";
 import type { StatementKind } from "./types.js";
 
 const DESTRUCTIVE_DDL_KEYWORDS = new Set(["DROP", "TRUNCATE", "ALTER"]);
 const UNSCOPED_WRITE_KEYWORDS = new Set(["UPDATE", "DELETE"]);
+/**
+ * Statements that run other statements the guard cannot inspect or back up:
+ * a procedure call, and an anonymous `DO BEGIN ... END` block.
+ */
+const OPAQUE_WRITE_KEYWORDS = new Set(["CALL", "DO"]);
+
+/** `(SELECT ...)` or `((WITH ...))`: a read wrapped in parentheses, whose leading keyword is inside them. */
+function isParenthesizedRead(sql: string): boolean {
+  let index = skipWhitespaceAndComments(sql, 0);
+  if (sql.charAt(index) !== "(") {
+    return false;
+  }
+  while (sql.charAt(index) === "(") {
+    index = skipWhitespaceAndComments(sql, index + 1);
+  }
+  const { keyword } = keywordAt(sql, index);
+  return keyword === "SELECT" || keyword === "WITH";
+}
+
+/**
+ * A statement whose real shape the guard cannot see: no leading keyword at
+ * all (a leading `;`, an ODBC escape such as `{call P()}` that the server
+ * expands itself, a character the scanner does not read as whitespace),
+ * except a parenthesized read. Fail closed, as for an unresolved WITH.
+ */
+function hasNoReadableKeyword(sql: string, keyword: string): boolean {
+  return keyword === "" && !isParenthesizedRead(sql);
+}
+
+/** A routine-definition chain that also runs an anonymous block, which writes what it likes. */
+function chainRunsDoBlock(sql: string): boolean {
+  return splitTopLevelStatements(sql).some((segment) => firstKeyword(segment) === "DO");
+}
 
 export type GuardViolation = "read-only" | "destructive" | "multi-statement";
 
@@ -139,7 +180,11 @@ export function inspectStatement(sql: string): StatementInspection {
   const tail = withResolved === undefined ? sql : sql.slice(withResolved.index);
 
   if (kind === "ddl") {
-    return { kind, destructive: DESTRUCTIVE_DDL_KEYWORDS.has(keyword), multiStatement: false };
+    return {
+      kind,
+      destructive: DESTRUCTIVE_DDL_KEYWORDS.has(keyword) || chainRunsDoBlock(sql),
+      multiStatement: false,
+    };
   }
   if (kind === "dml") {
     const destructive =
@@ -163,9 +208,37 @@ export function inspectStatement(sql: string): StatementInspection {
     // this is a safety net independent of the parser's own correctness, not
     // a substitute for fixing a specific parsing gap when one is found.
     const unresolvedWith = leading === "WITH" && withResolved === undefined;
-    return { kind, destructive: keyword === "CALL" || unresolvedWith, multiStatement: false };
+    return {
+      kind,
+      destructive:
+        OPAQUE_WRITE_KEYWORDS.has(keyword) || unresolvedWith || hasNoReadableKeyword(sql, keyword),
+      multiStatement: false,
+    };
   }
   return { kind, destructive: false, multiStatement: false };
+}
+
+/**
+ * A read that still changes database state: `FOR UPDATE`/`FOR SHARE LOCK`
+ * takes row locks other sessions' writes wait for, and `NEXTVAL` advances a
+ * sequence. Read-only mode promises neither happens.
+ */
+function readSideEffect(sql: string): string | undefined {
+  const masked = maskIgnoredSqlText(sql);
+  const words = topLevelWords(masked).map((item) => item.word);
+  const locks = words.some(
+    (word, index) =>
+      word === "FOR" &&
+      (words[index + 1] === "UPDATE" ||
+        (words[index + 1] === "SHARE" && words[index + 2] === "LOCK")),
+  );
+  if (locks) {
+    return "SELECT ... FOR UPDATE/FOR SHARE LOCK, which locks the rows it reads";
+  }
+  if (words.includes("INTO")) {
+    return "SELECT ... INTO, which writes its result";
+  }
+  return /\.\s*NEXTVAL\b/i.test(masked) ? "NEXTVAL, which advances the sequence" : undefined;
 }
 
 /** Decide whether a statement may run under the given safety configuration. */
@@ -180,7 +253,7 @@ export function evaluateGuard(sql: string, config: GuardConfig): GuardDecision {
       allowed: false,
       destructive: true,
       violation: "multi-statement",
-      reason: MULTI_STATEMENT_MESSAGE,
+      reason: multiStatementReason(sql),
     };
   }
 
@@ -196,6 +269,16 @@ export function evaluateGuard(sql: string, config: GuardConfig): GuardDecision {
     };
   }
 
+  const sideEffect = config.readOnly ? readSideEffect(sql) : undefined;
+  if (sideEffect !== undefined) {
+    return {
+      allowed: false,
+      destructive: false,
+      violation: "read-only",
+      reason: `read-only mode blocks ${sideEffect}`,
+    };
+  }
+
   if (inspection.destructive && !config.allowDestructive) {
     return {
       allowed: false,
@@ -203,8 +286,8 @@ export function evaluateGuard(sql: string, config: GuardConfig): GuardDecision {
       violation: "destructive",
       reason:
         "destructive statement blocked (DROP/TRUNCATE/ALTER, unscoped UPDATE/DELETE, " +
-        "or unconditional matched MERGE DELETE); " +
-        "allow it explicitly to proceed",
+        "unconditional matched MERGE DELETE, or CALL, DO and other statements whose writes " +
+        "cannot be checked); allow destructive statements explicitly to run it",
     };
   }
 
@@ -326,7 +409,11 @@ function trailingClause(
     if (entry.word === "FOR" && (LOCK_CLAUSE_WORDS.has(next.word) || DOCUMENT_CLAUSE_WORDS.has(next.word))) {
       return { start: entry.start, isDocument: DOCUMENT_CLAUSE_WORDS.has(next.word) };
     }
-    if (entry.word === "WITH" && next.word === "HINT" && nextNonSpaceChar(masked, next.end) === "(") {
+    if (
+      entry.word === "WITH" &&
+      (next.word === "HINT" || next.word === "PARAMETERS") &&
+      nextNonSpaceChar(masked, next.end) === "("
+    ) {
       return { start: entry.start, isDocument: false };
     }
   }

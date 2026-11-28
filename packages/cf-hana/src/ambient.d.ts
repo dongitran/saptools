@@ -9,11 +9,24 @@ declare module "hdb" {
     readonly fraction: number;
   }
 
+  export interface HdbParameterMetadata {
+    readonly dataType: number;
+    /** 1 input, 2 input/output, 4 output. */
+    readonly ioType: number;
+  }
+
+  export interface HdbExecOptions {
+    /** Return each row as an array in result-set column order instead of an object. */
+    readonly rowsAsArray?: boolean;
+  }
+
   export interface HdbStatement {
     readonly functionCode: number;
     readonly resultSetMetadata?: readonly HdbColumnMetadata[];
+    readonly parameterMetadata?: readonly HdbParameterMetadata[];
     exec(
       values: readonly unknown[],
+      options: HdbExecOptions,
       callback: (error: Error | null, result: unknown) => void,
     ): void;
     drop(callback?: (error?: Error | null) => void): void;
@@ -32,6 +45,10 @@ declare module "hdb" {
     rollback(callback: (error: Error | null) => void): void;
     disconnect(callback: (error: Error | null) => void): HdbClient;
     close(): void;
+    /** Destroy the socket at once, without waiting for queued or running requests. */
+    destroy(error?: Error): void;
+    on(event: "close", listener: (hadError: boolean) => void): HdbClient;
+    on(event: "error", listener: (error: Error) => void): HdbClient;
   }
 
   export interface HdbClientOptions {

@@ -5,6 +5,7 @@ import { CfHanaError, QueryError } from "../errors.js";
 import { classifyStatement } from "../statements.js";
 import type { SqlParam, StatementKind } from "../types.js";
 
+import { shapeArrayRows } from "./hdb-rows.js";
 import type {
   DriverConnectParams,
   DriverConnection,
@@ -212,6 +213,17 @@ function matchDataFixture(upperSql: string): DriverExecResult | undefined {
   if (upperSql.includes("LOB_FIXTURE")) {
     return lobFixtureResult();
   }
+  if (upperSql.includes("DUPLICATE_COLUMNS_FIXTURE")) {
+    // Shaped like the hdb driver shapes a self-join's same-named columns.
+    const shaped = shapeArrayRows(
+      [
+        { name: "ID", typeName: "NVARCHAR" },
+        { name: "ID", typeName: "NVARCHAR" },
+      ],
+      [["a-1", "b-1"]],
+    );
+    return { rows: shaped.rows, columns: shaped.columns, affectedRows: 0 };
+  }
   if (upperSql.includes("SINGLE_COLUMN_FIXTURE")) {
     return {
       rows: [{ VALUE: "alpha" }, { VALUE: "beta" }],
@@ -280,6 +292,16 @@ class FakeConnection implements DriverConnection {
 
   async exec(sql: string, params: readonly SqlParam[]): Promise<DriverExecResult> {
     await traceFakeExec(sql, params);
+    if (sql.toUpperCase().includes("UNCAUGHT_DRIVER_FAILURE")) {
+      // Like hdb throwing from a socket callback after the connection drops:
+      // the error escapes on a later tick and the statement never settles.
+      setImmediate(() => {
+        throw new Error("fake driver socket failure");
+      });
+      return await new Promise<DriverExecResult>(() => {
+        // Never settles.
+      });
+    }
     return fakeExec(sql, params);
   }
 

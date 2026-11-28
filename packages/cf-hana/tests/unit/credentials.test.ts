@@ -216,6 +216,22 @@ describe("selectBinding", () => {
     );
   });
 
+  it("lists each ambiguous binding's index and schema so the right one can be picked", () => {
+    expect(() =>
+      selectBinding(
+        [
+          sampleBinding({ name: "ai", credentials: sampleCredentials({ schema: "SCHEMA_AI" }) }),
+          { credentials: sampleCredentials({ schema: "SCHEMA_UNNAMED" }) },
+          sampleBinding({ name: "audit", credentials: sampleCredentials({ schema: "SCHEMA_AUDIT" }) }),
+        ],
+        {},
+      ),
+    ).toThrow(
+      "(bindingName or bindingIndex in the API); by index: 0 ai (schema SCHEMA_AI), " +
+        "1 unnamed (schema SCHEMA_UNNAMED), 2 audit (schema SCHEMA_AUDIT)",
+    );
+  });
+
   it("lists the available names when a named binding is missing", () => {
     expect(() =>
       selectBinding(
@@ -259,6 +275,50 @@ describe("toConnectionTarget", () => {
   it("rejects an invalid port", () => {
     const binding = sampleBinding({ credentials: sampleCredentials({ port: "not-a-port" }) });
     expect(() => toConnectionTarget(binding, "runtime")).toThrow(/Invalid HANA port/);
+  });
+
+  it("asks for the runtime role when the binding has no HDI design-time user", () => {
+    const binding = sampleBinding({
+      name: "plain-schema",
+      credentials: sampleCredentials({ hdiUser: "", hdiPassword: "" }),
+    });
+
+    expect(toConnectionTarget(binding, "runtime")).toMatchObject({ user: "DB_USER" });
+    expect(() => toConnectionTarget(binding, "hdi")).toThrow(
+      'HANA binding "plain-schema" has no HDI design-time user (hdi_user); leave out --role hdi',
+    );
+  });
+
+  it("names the missing field when the selected binding cannot connect", () => {
+    const binding = sampleBinding({ name: "broken", credentials: sampleCredentials({ host: "" }) });
+
+    expect(() => toConnectionTarget(binding, "runtime")).toThrow(
+      'HANA binding "broken" has no host in its credentials',
+    );
+  });
+});
+
+describe("extractHanaBindingsFromCfEnv", () => {
+  it("keeps every binding when one lacks fields another binding does not need", () => {
+    const stdout = `VCAP_SERVICES:
+{"hana":[
+ {"name":"plain","credentials":{"host":"h","port":"443","user":"u","password":"p","schema":"PLAIN"}},
+ {"name":"hdi","credentials":{"host":"h","port":"443","user":"u","password":"p","schema":"S","hdi_user":"hu","hdi_password":"hp","url":"j","database_id":"d","certificate":"c"}}
+]}
+VCAP_APPLICATION:{}`;
+
+    const bindings = cf.extractHanaBindingsFromCfEnv(stdout);
+
+    expect(bindings.map((binding) => binding.name)).toEqual(["plain", "hdi"]);
+    expect(bindings[0]?.credentials).toMatchObject({ schema: "PLAIN", hdiUser: "", certificate: "" });
+  });
+
+  it("still refuses credentials that are not an object", () => {
+    const stdout = `VCAP_SERVICES:
+{"hana":[{"name":"odd","credentials":"not-an-object"}]}
+VCAP_APPLICATION:{}`;
+
+    expect(() => cf.extractHanaBindingsFromCfEnv(stdout)).toThrow("HANA credentials must be an object");
   });
 });
 

@@ -280,6 +280,19 @@ function bindingLabels(bindings: readonly HanaBinding[]): string {
   return bindings.map((binding, index) => binding.name ?? `#${String(index)}`).join(", ");
 }
 
+function schemaLabel(schema: string): string {
+  return schema === "" ? "no schema" : `schema ${schema}`;
+}
+
+/** `0 name (schema S), 1 unnamed (schema T)`: what tells same-app bindings apart. */
+function bindingsByIndex(bindings: readonly HanaBinding[]): string {
+  return bindings
+    .map((binding, index) =>
+      `${String(index)} ${binding.name ?? "unnamed"} (${schemaLabel(binding.credentials.schema)})`,
+    )
+    .join(", ");
+}
+
 function validIndexRange(bindings: readonly HanaBinding[]): string {
   const last = bindings.length - 1;
   return last <= 0 ? "0" : `0-${String(last)}`;
@@ -321,7 +334,7 @@ export function selectBinding(
       "AMBIGUOUS_BINDING",
       `App has multiple HANA bindings (${bindingLabels(bindings)}); ` +
         "choose one with --binding <name> or --binding-index <n> " +
-        "(bindingName or bindingIndex in the API)",
+        `(bindingName or bindingIndex in the API); by index: ${bindingsByIndex(bindings)}`,
     );
   }
   return first;
@@ -333,6 +346,23 @@ export function toConnectionTarget(
   role: DbUserRole,
 ): SelectedConnectionTarget {
   const credentials = binding.credentials;
+  const label = binding.name === undefined ? "HANA binding" : `HANA binding "${binding.name}"`;
+  const required: readonly (readonly [string, string])[] = [
+    ["host", credentials.host],
+    ["port", credentials.port],
+    ["user", credentials.user],
+    ["password", credentials.password],
+    ["schema", credentials.schema],
+  ];
+  const missing = required.find(([, value]) => value === "");
+  if (missing !== undefined) {
+    throw new CredentialsNotFoundError(`${label} has no ${missing[0]} in its credentials`);
+  }
+  if (role === "hdi" && (credentials.hdiUser === "" || credentials.hdiPassword === "")) {
+    throw new CredentialsNotFoundError(
+      `${label} has no HDI design-time user (hdi_user); leave out --role hdi to connect as its runtime user`,
+    );
+  }
   const port = Number.parseInt(credentials.port, 10);
   if (!Number.isInteger(port) || port <= 0) {
     throw new CfHanaError("CONFIG", `Invalid HANA port in binding: "${credentials.port}"`);

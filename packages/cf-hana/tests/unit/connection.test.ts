@@ -167,6 +167,15 @@ describe("Connection", () => {
     await expect(connection.query("SELECT 1 FROM DUMMY")).rejects.toThrow(/timed out/);
   });
 
+  it("drops the connection at once when a statement times out, so the server stops it", async () => {
+    const { driver, connection } = await openConn(() => ({ delayMs: 200 }), { queryTimeoutMs: 20 });
+
+    await expect(connection.query("SELECT 1 FROM DUMMY")).rejects.toThrow(/timed out/);
+
+    expect(driver.connections[0]?.destroyCount).toBe(1);
+    expect(connection.isClosed).toBe(true);
+  });
+
   it("delegates commit, rollback and autocommit to the driver", async () => {
     const { driver, connection } = await openConn(() => ({}));
     await connection.setAutoCommit(false);

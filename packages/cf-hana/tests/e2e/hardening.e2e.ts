@@ -1,10 +1,12 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { spawn } from "node:child_process";
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { expect, test } from "@playwright/test";
 
 import {
+  CLI_PATH,
   fakeCfTracePath,
   fakeTracePath,
   readBackupFiles,
@@ -264,8 +266,9 @@ test("User gets binding-specific guidance for HANA error 258 without an automati
   expect(result.stderr).toContain("insufficient privilege for schema APP_SCHEMA");
   expect(result.stderr).toContain("database user DB_USER");
   expect(result.stderr).toContain("current binding: hana-primary");
-  expect(result.stderr).toContain("other HANA bindings on this app: hana-secondary");
-  expect(result.stderr).toContain("--binding hana-secondary");
+  expect(result.stderr).toContain(
+    "binding hana-secondary on this app uses schema APP_SCHEMA; retry with --binding hana-secondary",
+  );
   expect(result.stderr).toContain("insufficient privilege: not authorized");
   const trace = await readFakeTraceEntries(home);
   expect(trace).toEqual([{ sql: `${sql} LIMIT 101`, paramCount: 0 }]);
@@ -316,6 +319,9 @@ test("User can inspect auto-saved exact values after compact output truncates", 
   expect(ref).not.toBe("");
   expect(result.stderr).toContain(
     `cf-hana result show ${ref} --row <r> --column <c>`,
+  );
+  expect(result.stderr).toContain(
+    `cf-hana result export ${ref} --row <r> --column <c> --output <file>`,
   );
 
   const exact = await runCli(
@@ -646,7 +652,9 @@ test("User sees which HANA binding info resolved and which others exist", async 
 
   expect(result.exitCode).toBe(0);
   expect(result.stdout).toContain("binding            hana-secondary\n");
-  expect(result.stdout).toContain("bindings           hana-primary, hana-secondary");
+  expect(result.stdout).toContain(
+    "bindings           0 hana-primary (schema APP_SCHEMA), 1 hana-secondary (schema APP_SCHEMA)",
+  );
 });
 
 test("User sees no binding list for an app with a single HANA binding", async () => {
@@ -699,19 +707,49 @@ test("User keeps the ping line shape while the first statement's connect time mo
   ]);
 });
 
-test("User sees early refusals in the order the connected flow reports them", async () => {
-  // A write is backed up and guarded before its full parameter count is checked...
+test("User is told read-only mode refuses a statement before its parameter count matters", async () => {
   const write = await runCli(
-    ["query", SELECTOR, "WITH C AS (SELECT ? AS X FROM DUMMY) DELETE FROM ORDERS WHERE ID = 1", "--read-only"],
+    ["query", SELECTOR, "DELETE FROM ORDERS WHERE ID = ?", "--read-only"],
     fakeEnv(),
   );
-  // ...while any other statement has its parameter count checked first.
   const call = await runCli(["query", SELECTOR, "CALL REFRESH_TOTALS(?)", "--read-only"], fakeEnv());
+  const read = await runCli(["query", SELECTOR, "SELECT * FROM ORDERS WHERE ID = ?", "--read-only"], fakeEnv());
 
-  expect(write.exitCode).toBe(1);
   expect(write.stderr).toContain("read-only mode blocks DML statements");
-  expect(call.exitCode).toBe(1);
-  expect(call.stderr).toContain("SQL expects 1 bound parameter(s) but received 0 value(s)");
+  expect(call.stderr).toContain("read-only mode only permits SELECT/WITH statements");
+  expect(read.stderr).toContain("SQL expects 1 bound parameter(s) but received 0 value(s)");
+  for (const result of [write, call, read]) {
+    expect(result.exitCode).toBe(1);
+  }
+  await expect(readFakeCfTraceEntries(home)).resolves.toEqual([]);
+});
+
+test("User gets a plain error for blank input before any Cloud Foundry call", async () => {
+  const emptySql = await runCli(["query", SELECTOR, "", "--read-only"], fakeEnv());
+  const commentOnly = await runCli(["query", SELECTOR, "  /* nothing */  ", "--read-only"], fakeEnv());
+  const blankSchema = await runCli(["tables", SELECTOR, " "], fakeEnv());
+  const blankBinding = await runCli(["info", SELECTOR, "--binding", ""], fakeEnv());
+
+  expect(emptySql.stderr).toContain("cf-hana: the SQL statement is empty");
+  expect(commentOnly.stderr).toContain("cf-hana: the SQL statement is empty");
+  expect(blankSchema.stderr).toContain(
+    "cf-hana: the schema name is empty; leave it out to use the binding's schema",
+  );
+  expect(blankBinding.stderr).toContain("cf-hana: --binding needs a binding name");
+  for (const result of [emptySql, commentOnly, blankSchema, blankBinding]) {
+    expect(result.exitCode).toBe(1);
+  }
+  await expect(readFakeCfTraceEntries(home)).resolves.toEqual([]);
+});
+
+test("User sees the full parameter count of a write whose WITH clause has placeholders too", async () => {
+  const result = await runCli(
+    ["query", SELECTOR, "WITH C AS (SELECT ? AS X FROM DUMMY) DELETE FROM ORDERS WHERE ID = ?", "--param", "a"],
+    fakeEnv(),
+  );
+
+  expect(result.exitCode).toBe(1);
+  expect(result.stderr).toContain("SQL expects 2 bound parameter(s) but received 1 value(s)");
   await expect(readFakeCfTraceEntries(home)).resolves.toEqual([]);
 });
 
@@ -729,4 +767,108 @@ test("User is told when a FOR JSON or FOR XML document runs without the row cap"
   );
   expect(capped.stderr).not.toContain("not row-capped");
   expect(disabled.stderr).not.toContain("not row-capped");
+});
+
+test("User selecting same-named columns gets every value and is told how they were renamed", async () => {
+  const sql = "SELECT A.ID, B.ID FROM DUPLICATE_COLUMNS_FIXTURE A, DUPLICATE_COLUMNS_FIXTURE B";
+
+  const json = await runCli(["query", SELECTOR, sql, "--read-only", "--format", "json"], fakeEnv());
+  const compact = await runCli(["query", SELECTOR, sql, "--read-only"], fakeEnv());
+
+  expect(json.exitCode).toBe(0);
+  expect(JSON.parse(json.stdout)).toEqual([{ ID: "a-1", ID_2: "b-1" }]);
+  expect(compact.stdout).toBe("ID,ID_2\r\na-1,b-1\n");
+  for (const result of [json, compact]) {
+    expect(result.stderr).toContain(
+      "cf-hana: columns with the same name were renamed so no value is lost: ID -> ID_2. " +
+        "Use AS aliases to choose the names.",
+    );
+  }
+});
+
+test("User gets a one-line error, not a stack trace, when the driver fails outside the statement", async () => {
+  const result = await runCli(
+    ["query", SELECTOR, "SELECT * FROM UNCAUGHT_DRIVER_FAILURE", "--read-only"],
+    fakeEnv(),
+  );
+
+  expect(result.exitCode).toBe(1);
+  expect(result.stdout).toBe("");
+  expect(result.stderr).toContain("cf-hana: unexpected error: fake driver socket failure\n");
+  expect(result.stderr).not.toMatch(/^\s+at /m);
+});
+
+test("User interrupting a run with an explicit selector leaves no temporary CF login behind", async () => {
+  const tmp = join(home, "tmp");
+  await mkdir(tmp);
+  const loginDirs = async (): Promise<readonly string[]> =>
+    (await readdir(tmp)).filter((name) => name.startsWith("saptools-cf-hana-"));
+  const child = spawn("node", [CLI_PATH, "info", SELECTOR], {
+    env: {
+      ...process.env,
+      SAPTOOLS_AUTO_UPDATE: "off",
+      ...fakeEnv(),
+      TMPDIR: tmp,
+      CF_HANA_FAKE_CF_ENV_DELAY_MS: "4000",
+    },
+  });
+  const ended = new Promise<string | number | null>((resolve) => {
+    child.on("close", (code, signal) => {
+      resolve(signal ?? code);
+    });
+  });
+
+  await expect.poll(loginDirs).toHaveLength(1);
+  child.kill("SIGINT");
+
+  await expect(ended).resolves.toBe("SIGINT");
+  await expect(loginDirs()).resolves.toEqual([]);
+});
+
+test("User whose output reader stops early still gets the requested write and its real exit code", async () => {
+  const child = spawn("node", [CLI_PATH, "query", SELECTOR, "UPDATE ORDERS SET STATUS = 'DONE' WHERE ID = 7"], {
+    env: { ...process.env, SAPTOOLS_AUTO_UPDATE: "off", ...fakeEnv() },
+  });
+  // Close stderr before the first notice, as `2>&1 | head -1` would after one line.
+  child.stderr.destroy();
+  const exitCode = await new Promise<number | null>((resolve) => {
+    child.on("close", resolve);
+  });
+
+  expect(exitCode).toBe(0);
+  await expect(readFakeTraceEntries(home)).resolves.toEqual([
+    { sql: "SELECT * FROM ORDERS WHERE ID = 7", paramCount: 0 },
+    { sql: "UPDATE ORDERS SET STATUS = 'DONE' WHERE ID = 7", paramCount: 0 },
+  ]);
+});
+
+test("User whose output reader stops early sees a failing statement exit non-zero", async () => {
+  const child = spawn("node", [CLI_PATH, "query", SELECTOR, "UPDATE ORDERS SET STATUS = 'DONE' WHERE ID = 7"], {
+    env: { ...process.env, SAPTOOLS_AUTO_UPDATE: "off", ...fakeEnv({ failStatement: "dml" }) },
+  });
+  child.stderr.destroy();
+  const exitCode = await new Promise<number | null>((resolve) => {
+    child.on("close", resolve);
+  });
+
+  expect(exitCode).toBe(1);
+});
+
+test("User piping query output into a reader that stops early gets a quiet exit, not a crash", async () => {
+  const child = spawn("node", [CLI_PATH, "query", SELECTOR, "SELECT * FROM ITEMS", "--read-only", "--format", "csv"], {
+    env: { ...process.env, SAPTOOLS_AUTO_UPDATE: "off", ...fakeEnv() },
+  });
+  // Close the read end before the CLI writes, as `| head -c 0` would.
+  child.stdout.destroy();
+  let stderr = "";
+  child.stderr.on("data", (chunk: Buffer) => {
+    stderr += chunk.toString("utf8");
+  });
+  const exitCode = await new Promise<number | null>((resolve) => {
+    child.on("close", resolve);
+  });
+
+  expect(stderr).not.toContain("EPIPE");
+  expect(stderr).not.toContain("Unhandled 'error' event");
+  expect(exitCode).toBe(0);
 });

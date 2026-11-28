@@ -14,7 +14,7 @@ import {
   countPlaceholders,
   firstKeyword,
   hasMultipleStatements,
-  MULTI_STATEMENT_MESSAGE,
+  multiStatementReason,
   resolveWithStatement,
 } from "./statements.js";
 import type { SqlParam } from "./types.js";
@@ -460,7 +460,7 @@ export function buildWriteBackupPlan(
   // including the smuggled content) folded straight into the derived
   // backup SELECT by the builders below.
   if (hasMultipleStatements(trimmed)) {
-    throw new BackupRequiredError(MULTI_STATEMENT_MESSAGE);
+    throw new BackupRequiredError(multiStatementReason(trimmed));
   }
   const leading = firstKeyword(trimmed);
   // A WITH-prefixed write's real keyword sits after its CTE definitions; the
@@ -486,8 +486,10 @@ export function buildWriteBackupPlan(
   }
   const startIndex = withResolved?.index ?? 0;
   const statementSql = trimmed.slice(startIndex);
+  // Checked on the whole statement, so a mismatch reports the count the
+  // user wrote, WITH-clause placeholders included.
+  assertParamArity(trimmed, params);
   const slicedParams = params.slice(countPlaceholders(trimmed.slice(0, startIndex)));
-  assertParamArity(statementSql, slicedParams);
   const plan = dispatchWriteBackupPlan(keyword, statementSql, slicedParams);
   // The audit-trail statementSql records what actually ran, CTE included -
   // restoring the full original costs nothing since dispatch never inspects

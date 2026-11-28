@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 
+import { interruptCleanup } from "./interrupt-cleanup.js";
 import type { HanaBinding } from "./types.js";
 
 const execFileAsync = promisify(execFile);
@@ -147,11 +148,13 @@ export function getRegionKeyForApi(apiEndpoint: string): string | undefined {
 /** Run work inside a fresh temporary CF_HOME. Directory is always cleaned. */
 export async function withCfSession<T>(work: (ctx: CfExecContext) => Promise<T>): Promise<T> {
   const cfHome = await mkdtemp(join(tmpdir(), "saptools-cf-hana-"));
+  const untrack = interruptCleanup.trackDir(cfHome);
   const ctx: CfExecContext = { cfHome };
   try {
     return await work(ctx);
   } finally {
     await rm(cfHome, { recursive: true, force: true });
+    untrack();
   }
 }
 
@@ -497,44 +500,31 @@ function extractVcapSection(stdout: string): string {
   return block.trim();
 }
 
-interface RawHanaCreds {
-  host: string;
-  port: string;
-  user: string;
-  password: string;
-  schema: string;
-  hdi_user: string;
-  hdi_password: string;
-  url: string;
-  database_id: string;
-  certificate: string;
-}
-
 function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
 }
 
-function assertCreds(raw: unknown): RawHanaCreds {
+/**
+ * Read one binding's credentials without requiring every field: a plain
+ * schema binding has no `hdi_user`, and one incomplete binding must not make
+ * the app's other bindings unusable. A missing field reads as "", and the
+ * selected binding is checked for what its role needs when it is used.
+ */
+function mapCreds(raw: unknown): HanaBinding["credentials"] {
   if (!isRecord(raw)) {throw new Error("HANA credentials must be an object");}
-  const req = ["host", "port", "user", "password", "schema", "hdi_user", "hdi_password", "url", "database_id", "certificate"];
-  for (const k of req) {
-    if (typeof raw[k] !== "string") {throw new Error(`Missing/invalid HANA credential field: "${k}"`);}
-  }
-  return raw as unknown as RawHanaCreds;
-}
-
-function mapCreds(raw: RawHanaCreds): HanaBinding["credentials"] {
+  const text = (key: string): string => (typeof raw[key] === "string" ? raw[key] : "");
+  const port = typeof raw["port"] === "number" ? String(raw["port"]) : text("port");
   return {
-    host: raw.host,
-    port: raw.port,
-    user: raw.user,
-    password: raw.password,
-    schema: raw.schema,
-    hdiUser: raw.hdi_user,
-    hdiPassword: raw.hdi_password,
-    ...(raw.url ? { url: raw.url } : {}),
-    databaseId: raw.database_id,
-    certificate: raw.certificate,
+    host: text("host"),
+    port,
+    user: text("user"),
+    password: text("password"),
+    schema: text("schema"),
+    hdiUser: text("hdi_user"),
+    hdiPassword: text("hdi_password"),
+    ...(text("url") === "" ? {} : { url: text("url") }),
+    ...(text("database_id") === "" ? {} : { databaseId: text("database_id") }),
+    certificate: text("certificate"),
   };
 }
 
@@ -554,11 +544,10 @@ export function extractHanaBindingsFromCfEnv(stdout: string): readonly HanaBindi
 
   return hana.map((b: unknown): HanaBinding => {
     if (!isRecord(b)) {throw new Error("HANA binding must be an object");}
-    const credsRaw = assertCreds(b["credentials"]);
     const name = typeof b["name"] === "string" ? b["name"] : undefined;
     return {
       ...(name ? { name } : {}),
-      credentials: mapCreds(credsRaw),
+      credentials: mapCreds(b["credentials"]),
     };
   });
 }

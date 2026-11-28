@@ -226,6 +226,18 @@ describe("result show", () => {
     vi.mocked(resultStore.readResultSession).mockResolvedValue(session());
   });
 
+  it("accepts the ref line --save prints, ref= prefix included", async () => {
+    captureStdout();
+
+    await run("result", "show", "ref=q0000000a");
+    await run("result", "search", "ref=q0000000a", "alpha");
+
+    expect(vi.mocked(resultStore.readResultSession).mock.calls.map(([ref]) => ref)).toEqual([
+      "q0000000a",
+      "q0000000a",
+    ]);
+  });
+
   it("prints a summary when no row is selected", async () => {
     const output = captureStdout();
 
@@ -305,6 +317,75 @@ describe("result show", () => {
   });
 });
 
+describe("result show and search --length", () => {
+  beforeEach(() => {
+    vi.mocked(resultStore.readResultSession).mockResolvedValue(session());
+  });
+
+  it("limits only the cell value of a window, not its type, length, or offset", async () => {
+    const output = captureStdout();
+
+    await run("result", "show", "q0000000a", "--row", "1", "--column", "NOTES", "--length", "2");
+
+    expect(output.text()).toBe("ROW,COLUMN,TYPE,ORIGINAL_LENGTH,OFFSET,VALUE\r\n1,NOTES,text,8,0,lo\n");
+  });
+
+  it("says on stderr how much of a cut value was shown and how to get the rest", async () => {
+    captureStdout();
+    const errors = captureStderr();
+
+    await run("result", "show", "q0000000a", "--row", "1", "--column", "NOTES", "--length", "3");
+
+    expect(errors.text()).toBe(
+      "cf-hana: showing 3 of 8 characters from offset 0; page with --offset and --length, " +
+        "or write the exact value with 'cf-hana result export q0000000a --row 1 --column NOTES --output <file>'\n",
+    );
+  });
+
+  it("prints no note when the whole value fits", async () => {
+    captureStdout();
+    const errors = captureStderr();
+
+    await run("result", "show", "q0000000a", "--row", "1", "--column", "NOTES");
+    await run("result", "show", "q0000000a", "--row", "1", "--column", "BLOB", "--offset", "1", "--length", "2");
+
+    expect(errors.text()).toBe("");
+  });
+
+  it("counts a binary window in bytes", async () => {
+    const output = captureStdout();
+
+    await run("result", "show", "q0000000a", "--row", "1", "--column", "BLOB", "--offset", "1", "--length", "2");
+
+    expect(output.text()).toBe("ROW,COLUMN,TYPE,ORIGINAL_LENGTH,OFFSET,VALUE\r\n1,BLOB,binary,3,1,0x0203\n");
+  });
+
+  it("keeps the full JSON path and type when --length shortens a value", async () => {
+    const output = captureStdout();
+
+    await run("result", "show", "q0000000a", "--row", "1", "--column", "DOC", "--path", "/items/0/name", "--length", "3");
+
+    expect(output.text()).toBe("PATH,TYPE,VALUE\r\n/items/0/name,string,fir\n");
+  });
+
+  it("keeps the summary fields whole", async () => {
+    const output = captureStdout();
+
+    await run("result", "show", "q0000000a", "--length", "3");
+
+    expect(output.text()).toContain("q0000000a,2,8,false,");
+    expect(output.text()).toContain("2026-09-08T00:00:00.000Z");
+  });
+
+  it("keeps the full match path in search output and shortens only the preview", async () => {
+    const output = captureStdout();
+
+    await run("result", "search", "q0000000a", "first", "--length", "3");
+
+    expect(output.text()).toContain("/items/0/name");
+  });
+});
+
 describe("result search", () => {
   it("prints the matches as CSV", async () => {
     vi.mocked(resultStore.readResultSession).mockResolvedValue(session());
@@ -323,6 +404,37 @@ describe("result search", () => {
     await run("result", "search", "q0000000a", "no-such-text-anywhere");
 
     expect(output.text().trim().split("\n")).toHaveLength(1);
+  });
+
+  it("says so on stderr when --limit hid further matches", async () => {
+    vi.mocked(resultStore.readResultSession).mockResolvedValue(session());
+    const output = captureStdout();
+    const errors = captureStderr();
+
+    await run("result", "search", "q0000000a", "a", "--limit", "1");
+
+    expect(output.text().trim().split("\n")).toHaveLength(2);
+    expect(errors.text()).toBe("cf-hana: showing the first 1 match(es); raise --limit to see more\n");
+  });
+
+  it("accepts the largest --limit without its one-match look-ahead overflowing", async () => {
+    vi.mocked(resultStore.readResultSession).mockResolvedValue(session());
+    captureStdout();
+    const errors = captureStderr();
+
+    await run("result", "search", "q0000000a", "alpha", "--limit", String(Number.MAX_SAFE_INTEGER));
+
+    expect(errors.text()).toBe("");
+  });
+
+  it("prints no limit note when every match fits", async () => {
+    vi.mocked(resultStore.readResultSession).mockResolvedValue(session());
+    captureStdout();
+    const errors = captureStderr();
+
+    await run("result", "search", "q0000000a", "alpha", "--limit", "5");
+
+    expect(errors.text()).toBe("");
   });
 });
 
@@ -419,13 +531,13 @@ describe("numeric option validation", () => {
 
   it("rejects a non-integer", async () => {
     await expect(run("result", "show", "q0000000a", "--row", "abc")).rejects.toThrow(
-      /Expected an integer but received "abc"/,
+      /--row must be an integer; received "abc"/,
     );
   });
 
   it("rejects an integer too large to be exact", async () => {
     await expect(run("result", "show", "q0000000a", "--row", "99999999999999999999")).rejects.toThrow(
-      /Expected a safe integer/,
+      /--row must be a safe integer/,
     );
   });
 

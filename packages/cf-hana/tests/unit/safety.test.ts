@@ -1,4 +1,4 @@
-// cspell:words arraywrap NOWAIT
+// cspell:words arraywrap NOWAIT NEXTVAL CURRVAL
 import { performance } from "node:perf_hooks";
 
 import { describe, expect, it } from "vitest";
@@ -547,7 +547,7 @@ describe("evaluateGuard", () => {
       it("allows a HANA anonymous DO block through despite its internal semicolons", () => {
         const decision = evaluateGuard(
           "DO BEGIN DECLARE x INT; SELECT 1 INTO x FROM DUMMY; END;",
-          { readOnly: false, allowDestructive: false },
+          { readOnly: false, allowDestructive: true },
         );
         expect(decision.allowed).toBe(true);
       });
@@ -568,7 +568,133 @@ describe("evaluateGuard", () => {
         expect(decision.allowed).toBe(false);
         expect(decision.violation).toBe("multi-statement");
       });
+
+      it("names the unclosed paren instead of a separator the SQL may not have", () => {
+        const decision = evaluateGuard("SELECT (1 FROM DUMMY", { readOnly: true, allowDestructive: false });
+
+        expect(decision.reason).toBe(
+          "a '(' in the SQL is never closed, so where the statement ends cannot be determined; " +
+            "close it (only one SQL statement per call is allowed)",
+        );
+      });
+
+      it("words the refusal so the CLI prefix is not repeated", () => {
+        const decision = evaluateGuard("SELECT 1 FROM DUMMY; SELECT 2 FROM DUMMY", {
+          readOnly: true,
+          allowDestructive: false,
+        });
+
+        expect(decision.reason).toBe(
+          "only one SQL statement per call is allowed; additional content was found after a ';' " +
+            "separator - remove it, or run each statement as a separate call",
+        );
+      });
     });
+  });
+});
+
+describe("evaluateGuard: statements whose writes the guard cannot see", () => {
+  const DEFAULT_GUARD = { readOnly: false, allowDestructive: false };
+
+  it.each(["DO BEGIN DELETE FROM T; END", "DO BEGIN TRUNCATE TABLE T; END;", "{call APP.REFRESH()}", "  { CALL APP.REFRESH() }"])(
+    "requires --allow-destructive for %j, like CALL",
+    (sql) => {
+      expect(evaluateGuard(sql, DEFAULT_GUARD)).toMatchObject({ allowed: false, violation: "destructive" });
+      expect(evaluateGuard(sql, { readOnly: false, allowDestructive: true }).allowed).toBe(true);
+    },
+  );
+});
+
+describe("evaluateGuard: statements without a leading keyword", () => {
+  const DEFAULT_GUARD = { readOnly: false, allowDestructive: false };
+
+  it.each([
+    "; DELETE FROM T",
+    ";;UPDATE T SET A = 1",
+    ";{call P()}",
+    "; DO BEGIN DELETE FROM T; END",
+    "\u0085DELETE FROM T",
+  ])("refuses %j in default mode instead of treating it as harmless", (sql) => {
+    expect(evaluateGuard(sql, DEFAULT_GUARD).allowed).toBe(false);
+  });
+
+  it.each([
+    "(SELECT 1 AS A FROM DUMMY)",
+    "(SELECT 1 FROM DUMMY) UNION ALL (SELECT 2 FROM DUMMY)",
+    " /* note */ ( ( WITH X AS (SELECT 1 AS A FROM DUMMY) SELECT A FROM X ) )",
+  ])("still runs the parenthesized read %j in default mode", (sql) => {
+    expect(evaluateGuard(sql, DEFAULT_GUARD).allowed).toBe(true);
+  });
+
+  it("requires --allow-destructive for a routine chain that also runs a DO block", () => {
+    const sql =
+      "CREATE PROCEDURE P AS BEGIN SELECT 1 FROM DUMMY; END; DO BEGIN DELETE FROM T; END";
+
+    expect(evaluateGuard(sql, DEFAULT_GUARD)).toMatchObject({ allowed: false, violation: "destructive" });
+    expect(evaluateGuard(sql, { readOnly: false, allowDestructive: true }).allowed).toBe(true);
+  });
+
+  it("names CALL and DO among the statements it blocks", () => {
+    expect(evaluateGuard("CALL APP.REFRESH()", DEFAULT_GUARD).reason).toBe(
+      "destructive statement blocked (DROP/TRUNCATE/ALTER, unscoped UPDATE/DELETE, " +
+        "unconditional matched MERGE DELETE, or CALL, DO and other statements whose writes " +
+        "cannot be checked); allow destructive statements explicitly to run it",
+    );
+  });
+});
+
+describe("evaluateGuard: reads with side effects in read-only mode", () => {
+  it.each(["SELECT * INTO T2 FROM T1", "WITH X AS (SELECT 1 AS A FROM DUMMY) SELECT A INTO T2 FROM X"])(
+    "refuses %j, which writes its result",
+    (sql) => {
+      expect(evaluateGuard(sql, { readOnly: true, allowDestructive: false })).toMatchObject({
+        allowed: false,
+        violation: "read-only",
+        reason: "read-only mode blocks SELECT ... INTO, which writes its result",
+      });
+    },
+  );
+
+  const READ_ONLY = { readOnly: true, allowDestructive: false };
+
+  it.each([
+    "SELECT * FROM ORDERS FOR UPDATE",
+    "SELECT * FROM ORDERS WHERE ID = 1 FOR UPDATE NOWAIT",
+    "select * from orders\nfor update of status ignore locked",
+    "SELECT * FROM ORDERS FOR SHARE LOCK",
+    "WITH O AS (SELECT * FROM ORDERS) SELECT * FROM O FOR UPDATE",
+  ])("refuses the row-locking read %j", (sql) => {
+    expect(evaluateGuard(sql, READ_ONLY)).toMatchObject({
+      allowed: false,
+      violation: "read-only",
+      reason: "read-only mode blocks SELECT ... FOR UPDATE/FOR SHARE LOCK, which locks the rows it reads",
+    });
+  });
+
+  it.each(["SELECT ORDER_SEQ.NEXTVAL FROM DUMMY", 'SELECT "APP"."ORDER_SEQ" . nextval AS N FROM DUMMY'])(
+    "refuses %j, which advances a sequence",
+    (sql) => {
+      expect(evaluateGuard(sql, READ_ONLY)).toMatchObject({
+        allowed: false,
+        violation: "read-only",
+        reason: "read-only mode blocks NEXTVAL, which advances the sequence",
+      });
+    },
+  );
+
+  it.each([
+    "SELECT 'FOR UPDATE' AS NOTE, 'S.NEXTVAL' AS T FROM DUMMY",
+    "SELECT * FROM ORDERS -- FOR UPDATE\n",
+    "SELECT ORDER_SEQ.CURRVAL FROM DUMMY",
+    "SELECT * FROM ORDERS FOR JSON",
+  ])("still allows the plain read %j", (sql) => {
+    expect(evaluateGuard(sql, READ_ONLY).allowed).toBe(true);
+  });
+
+  it("leaves locking reads to the other guards when read-only mode is off", () => {
+    expect(evaluateGuard("SELECT * FROM ORDERS FOR UPDATE", { readOnly: false, allowDestructive: false }).allowed).toBe(
+      true,
+    );
   });
 });
 
@@ -605,6 +731,12 @@ describe("applyAutoLimit", () => {
       applied: true,
       requestedLimit: 100,
     });
+  });
+
+  it("places the LIMIT before WITH PARAMETERS, where HANA requires it", () => {
+    expect(applyAutoLimit("SELECT 1 AS A FROM DUMMY WITH PARAMETERS ('LOCALE' = 'en')", 10).sql).toBe(
+      "SELECT 1 AS A FROM DUMMY LIMIT 11 WITH PARAMETERS ('LOCALE' = 'en')",
+    );
   });
 
   it("strips a trailing semicolon before appending LIMIT", () => {

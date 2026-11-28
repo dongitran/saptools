@@ -95,6 +95,48 @@ describe("printEmptyTablesHint", () => {
   });
 });
 
+describe("empty listings under --role hdi", () => {
+  const HDI_NOTE =
+    "cf-hana: --role hdi connects as the HDI design-time user, which usually cannot see the " +
+    "objects in schema APP_SCHEMA; leave out --role hdi to list them as the runtime user";
+
+  function hdiClient(): HanaClient {
+    const pool = new ConnectionPool(new FakeHanaDriver(() => ({})), sampleConnectionConfig());
+    return new HanaClient(pool, { ...CLIENT_INFO, role: "hdi" }, "DB_USER_DT");
+  }
+
+  it("explains an empty table listing of the binding's own schema", async () => {
+    const stderr = captureStderr();
+    const client = hdiClient();
+
+    await printEmptyTablesHint(client, "APP_SCHEMA");
+
+    expect(stderr.text()).toContain('no tables visible in schema "APP_SCHEMA"');
+    expect(stderr.text()).toContain(HDI_NOTE);
+    await client.close();
+  });
+
+  it("explains an empty column listing in the binding's own schema", async () => {
+    const stderr = captureStderr();
+    const client = hdiClient();
+
+    await printEmptyColumnsHint(client, "APP_SCHEMA", "ORDERS");
+
+    expect(stderr.text()).toContain(HDI_NOTE);
+    await client.close();
+  });
+
+  it("says nothing about the role for the runtime user", async () => {
+    const stderr = captureStderr();
+    const client = clientWith(() => ({}));
+
+    await printEmptyTablesHint(client, "APP_SCHEMA");
+
+    expect(stderr.text()).not.toContain("--role hdi");
+    await client.close();
+  });
+});
+
 describe("printEmptyColumnsHint", () => {
   it("suggests nearby tables and views in the same schema", async () => {
     const stderr = captureStderr();

@@ -54,10 +54,17 @@ export function hasTopLevelKeyword(sql: string, keyword: string): boolean {
   return topLevelKeywordIndex(sql, keyword) !== undefined;
 }
 
-/** Shared explanation for why a multi-statement SQL string is refused. */
+/**
+ * Shared explanation for why a multi-statement SQL string is refused. It
+ * does not start with the CLI name, which the CLI already puts in front.
+ */
 export const MULTI_STATEMENT_MESSAGE =
-  "cf-hana executes exactly one SQL statement per call; additional content was found " +
-  "after a ';' separator - remove it, or run each statement as a separate call.";
+  "only one SQL statement per call is allowed; additional content was found after a ';' " +
+  "separator - remove it, or run each statement as a separate call";
+
+const UNCLOSED_PAREN_MESSAGE =
+  "a '(' in the SQL is never closed, so where the statement ends cannot be determined; " +
+  "close it (only one SQL statement per call is allowed)";
 
 /**
  * Split `sql` into top-level statements at genuine (unquoted, uncommented,
@@ -118,6 +125,11 @@ function hasUnbalancedParens(masked: string): boolean {
     }
   }
   return depth !== 0;
+}
+
+/** Why `sql` counts as more than one statement: an unclosed paren, or real content after a ';'. */
+export function multiStatementReason(sql: string): string {
+  return hasUnbalancedParens(maskIgnoredSqlText(sql)) ? UNCLOSED_PAREN_MESSAGE : MULTI_STATEMENT_MESSAGE;
 }
 
 /**
@@ -367,10 +379,7 @@ export function countPlaceholders(sql: string): number {
     }
 
     if (char === "-" && sql[index + 1] === "-") {
-      index += 2;
-      while (index < length && sql[index] !== "\n") {
-        index += 1;
-      }
+      index = skipLineComment(sql, index);
       continue;
     }
 
