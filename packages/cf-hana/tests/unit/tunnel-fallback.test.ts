@@ -519,7 +519,29 @@ describe("connectWithTunnelFallback: shortened direct timeout", () => {
       { host: config.host, port: config.port, certificate: config.certificate, timeoutMs: 3_000 },
     ]);
     expect(statuses.join("\n")).toContain("skipped the SSH tunnel fallback");
+    expect(statuses.join("\n")).toContain("ran out during connection setup");
     expect(statuses.join("\n")).toContain("--tunnel");
+  });
+
+  it.each([
+    [DEFAULT_TUNNEL_CANDIDATE_TIMEOUT_MS, false],
+    [DEFAULT_TUNNEL_CANDIDATE_TIMEOUT_MS - 1, true],
+  ])("probes only below the timeout that keeps the fallback (connectTimeoutMs %i -> probed %s)", async (
+    connectTimeoutMs,
+    probed,
+  ) => {
+    const driver = new FakeHanaDriver();
+    driver.connectErrors.push(connectTimeoutError(connectTimeoutMs));
+    const root = await tempRoot();
+    const reachability = probeRecorder(false);
+
+    const connection = await connectWithTunnelFallback(driver, ambientConfig({ connectTimeoutMs }), {
+      ...successOverrides(root),
+      reachability: reachability.probe,
+    });
+
+    expect(connection).toBeDefined();
+    expect(reachability.calls).toHaveLength(probed ? 1 : 0);
   });
 
   it("still falls back to a tunnel when the host does not complete a TLS handshake either", async () => {
@@ -560,7 +582,7 @@ describe("connectWithTunnelFallback: shortened direct timeout", () => {
     driver.connectErrors.push(connectTimeoutError(300));
     const root = await tempRoot();
     const closedPort = await allocateLocalPort();
-    const config = ambientConfig({ host: "127.0.0.1", port: closedPort, connectTimeoutMs: 300 });
+    const config = ambientConfig({ host: "localhost", port: closedPort, connectTimeoutMs: 300 });
 
     const connection = await connectWithTunnelFallback(driver, config, successOverrides(root));
 

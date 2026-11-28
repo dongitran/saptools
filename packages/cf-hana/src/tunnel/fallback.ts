@@ -361,9 +361,10 @@ async function isShortenedTimeoutOnReachableHost(
 
 function shortenedTimeoutNotice(host: string, timeoutMs: number): string {
   return (
-    `${host} completed a TLS handshake, so the ${String(timeoutMs)}ms connect timeout most likely ` +
-    "ran out during HANA authentication; skipped the SSH tunnel fallback. Raise --timeout " +
-    `(${String(fullFallbackTimeoutMs())}ms or more keeps the fallback) or pass --tunnel.`
+    `${host} completed a TLS handshake within ${String(REACHABILITY_PROBE_TIMEOUT_MS)}ms, so the ` +
+    `${String(timeoutMs)}ms connect timeout ran out during connection setup; skipped the SSH tunnel ` +
+    `fallback. Raise --timeout (${String(fullFallbackTimeoutMs())}ms or more keeps the fallback) or ` +
+    "pass --tunnel."
   );
 }
 
