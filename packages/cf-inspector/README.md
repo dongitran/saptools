@@ -121,7 +121,9 @@ selected raw target. Breakpoints are mirrored to workers that attach later, the
 first matching pause wins, and JSON/human output identifies the winning
 `isolate` as either `{"kind":"main"}` or
 `{"kind":"worker","workerId":"…"}`. Losing isolates that also paused are
-resumed before the command continues or exits.
+resumed before the command continues or exits. The "did not bind to any loaded
+script" warning considers every isolate attached at start: a location that
+binds in one isolate is not reported for the isolates that never load its file.
 
 Use `--worker-id <id>` to pin a stable live worker ID from `list-targets`,
 `--worker <index>` for the legacy positional selector, `--target <index>` to
@@ -278,7 +280,28 @@ Repeated `watch` and `log` events default to `4096`. All four accept
 
 `pausedDurationMs` measures the client-observed time from receiving the matching
 pause event until `Debugger.resume` completes. With `--keep-paused`, it is `null`
-because resume is intentionally skipped.
+because resume is intentionally skipped. It is a client-side measurement: the
+inspector socket can hold a response back for a few tens of milliseconds, so the
+target may resume slightly before the number suggests.
+
+Before resuming the winning isolate, `snapshot` queues the removal of every
+breakpoint it set ahead of `Debugger.resume`. V8 handles both while still
+paused, so a busy line cannot pause the target again between the resume and
+the cleanup. `watch` does the same on its last event, and `exception` switches
+pause-on-exceptions off before it resumes.
+
+Capture expressions run in a dedicated object group that is released after each
+capture, so a long `watch` does not keep captured values alive in the
+inspectee. With the V8 side-effect guard on, captures, stack captures, scopes,
+and the exception value are read concurrently, which shortens the pause over a
+high-latency tunnel. With `--allow-mutation` they keep their sequential order.
+
+`--hit-count` counts hits inside the inspectee, in `globalThis.__CFI_HITS` (or
+`globalThis.__CFI_LOG_HITS` for `log`), under a key that is new for every run,
+so an earlier run never satisfies a later run's count. The keys are removed when
+the command finishes. `--condition` is evaluated directly in the paused frame,
+with or without `--hit-count`: `this`, `arguments`, and locals refer to the
+frame.
 
 If the target pauses somewhere else first, for example another debugger's
 breakpoint or a `debugger;` statement, `snapshot` does not resume it by default.
@@ -298,6 +321,14 @@ readiness keeps the 180-second default.
 Set a non-pausing logpoint and stream the evaluated expression each time the
 line executes. The inspectee does not pause, but the expression and condition
 still execute against live state and can mutate it.
+
+The expression and condition are evaluated in the paused frame: `this`,
+`arguments`, and locals refer to that frame, as with `snapshot --capture`.
+Each event is delivered only to this inspector session, through a CDP binding
+(`Runtime.addBinding`). Nothing is written to the inspectee's console or
+stdout, so logpoint values never appear in the application's own log stream.
+The binding leaves a no-op global function, `__cfiLogpoint`, in every isolate
+that ran a logpoint.
 
 ```bash
 # Stream user IDs hitting handler.ts:42 for 30 seconds
@@ -451,6 +482,13 @@ compatibility.
 cf-inspector eval --port 9229 --expr 'process.uptime()'
 ```
 
+`eval` connects without enabling the Debugger and Runtime domains, so it does
+not stream the list of loaded scripts or the console history before it
+evaluates. That saves seconds on a large application behind a tunnel, and a
+`debugger` statement in the expression does not pause the target.
+Programmatic callers get the same connection with
+`connectInspector({ port, enableDomains: false })`.
+
 ### 📜 `cf-inspector list-scripts`
 
 Print every script known by the main isolate and each currently attached
@@ -579,6 +617,11 @@ zero. `RemoteObjectInfo.completeness` is `truncated` for logical values stored i
 ordinary objects. `waitForPause` accepts an `AbortSignal` and cleans its event listener and timer
 on success, timeout, abort, or session close. The same layer exports `stepInto`, `stepOver`,
 `stepOut`, `releaseObject`, and `releaseObjectGroup` for bounded controllers.
+
+`evaluateOnFrame` and `getProperties` accept `generatePreview: false` when the caller never reads
+object previews, which keeps responses small for large arrays. A `setBreakpoint` call with
+`hitCount` returns the counter's `hitCountKey`; after removing the breakpoint, pass it to
+`clearHitCounters(session, [key])` to delete the counter from the inspectee.
 
 Programmatic Cloud Foundry tunnels can select the same process instance and Node PID used for both
 the remote signal and SSH forwarding:
