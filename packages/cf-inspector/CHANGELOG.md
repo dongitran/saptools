@@ -31,7 +31,7 @@
 - Logpoint values:
   - `NaN`, `Infinity`, `-Infinity`, and `-0` arrive as such instead of `null` and `0`, also inside an object or array, where JSON has no form for them and they are written as text;
   - a BigInt inside an object is written as `"<digits>n"`, and a reference back to an enclosing object as `"[Circular]"`, instead of an error;
-  - objects and arrays are rendered only a little past `--max-value-length`. A long string inside them is cut before it is serialized, and an array, typed array, or object with more entries than can show is read only as far as it shows, so the getters of the rest do not run. A large value, a long nested string, or a graph of shared references used to be serialized in full on every hit before it was cut. For a value longer than the limit, `originalLength` now counts what was rendered;
+  - objects and arrays are written by a serializer of the logpoint's own that stops once the text passes `--max-value-length`. A long string or property name is cut before it is escaped, and an array, typed array, or object is read only as far as its entries still show, so the getters of the rest do not run. A large value, a long nested string, or a graph of shared references used to be serialized in full on every hit before it was cut. The text is otherwise what JSON.stringify writes. For a value longer than the limit, `originalLength` now counts what was rendered;
   - getters on the value run once;
   - error messages are cut to `--max-value-length` inside the inspectee, as values are.
 - `--remote-root` paths of two segments, such as `/opt/ms`, `/srv/gm`, or `/data/v`, are paths. A `/pattern/flags` value is a regex only when the pattern uses regex syntax.
@@ -52,6 +52,7 @@
 ### Known limitations
 
 - Strings inside an array of 1000 elements or fewer, or inside an object, are still read in full, as is every property of an object. A capture of such a value can pause the target for seconds and can exceed the 512 MiB message limit. Capture a narrower expression for it, such as `items.length` or `items.slice(0, 5)`.
+- A logpoint on an object with hundreds of thousands of properties still lists all their names on every hit, which V8 does before any of them can be read: about 30 ms for 200,000 names.
 
 ## 0.10.1
 

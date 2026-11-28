@@ -1,3 +1,5 @@
+import { runInNewContext } from "node:vm";
+
 import { describe, expect, it, vi } from "vitest";
 
 import type { InspectorSession } from "../../src/inspector/index.js";
@@ -155,6 +157,31 @@ describe("buildLogpointCondition", () => {
     expect(evaluation.results[0]).toBeLessThan(200);
     const event = JSON.parse(evaluation.payloads[0] ?? "{}") as Record<string, unknown>;
     expect(String(event["v"]).startsWith("{\"wide\":{\"k0\":0,\"k1\":1,")).toBe(true);
+  });
+
+  it("cuts a long property name before it is serialized", () => {
+    const named = "(() => { const o = {}; o[\"k\".repeat(1_000_000)] = 1; return o; })()";
+    const [event] = payloadsOf(buildLogpointCondition(sentinel, named, { maxValueLength: 100 }));
+    expect(String(event?.["v"])).toBe(`{"${"k".repeat(98)}`);
+    expect(Number(event?.["n"])).toBeLessThan(1_000);
+  });
+
+  it("renders ordinary values exactly as JSON.stringify does", () => {
+    const cases = [
+      "({ b: 1, a: [1, \"two\", null, true], 2: \"two\", 1: \"one\", nested: { deep: { x: 0.1 } } })",
+      "({ when: new Date(0), skip: undefined, fn() { return 1; }, sym: Symbol(\"s\"), list: [undefined, () => 1, Symbol(\"t\")] })",
+      "({ custom: { toJSON(key) { return \"key:\" + key; } }, boxed: [new Number(3), new String(\"s\"), new Boolean(false)] })",
+      "(() => { const sparse = [1]; sparse[3] = 4; return { sparse, typed: new Uint8Array([1, 2]), map: new Map([[1, 2]]) }; })()",
+      "(() => { const bare = Object.create(null); bare.z = 1; bare.y = \"é\\n\\u0001😀\"; return [bare, {}, [], \"\"]; })()",
+      "(() => { class Point { constructor() { this.x = 1; } get y() { return 2; } } return new Point(); })()",
+      "(() => { const tagged = [1, 2]; tagged.extra = 3; return { tagged, error: new Error(\"boom\") }; })()",
+      "true",
+      "null",
+    ];
+    for (const expression of cases) {
+      const expected = JSON.stringify(runInNewContext(expression) as unknown);
+      expect(payloadsOf(buildLogpointCondition(sentinel, expression))[0]?.["v"], expression).toBe(expected);
+    }
   });
 
   it("keeps NaN, infinities, and -0 inside a value as text", () => {

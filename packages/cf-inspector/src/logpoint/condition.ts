@@ -56,7 +56,7 @@ function buildReporter(sentinel: string, bindingName: string, maxValueLength: nu
     "((read) => {",
     `const globalObject = ${GLOBAL_OBJECT};`,
     "const { JSON: json, Date: date, String: text, Number: numbers, Object: objects } = globalObject;",
-    "const { Array: list, ArrayBuffer: buffers, Map: lookup } = globalObject;",
+    "const { Array: list, ArrayBuffer: buffers, Boolean: booleans } = globalObject;",
     ...buildRenderer(maxValueLength),
     "let payload;",
     "try {",
@@ -78,9 +78,12 @@ function buildReporter(sentinel: string, bindingName: string, maxValueLength: nu
 
 /**
  * Source of `render`, which turns any value into the text sent as `v`. Objects
- * go through JSON.stringify with a replacer that writes BigInt values and the
- * numbers JSON cannot hold as text, marks a reference back to an enclosing
- * object as "[Circular]", and keeps to the rendering budget.
+ * are written as JSON.stringify writes them, by a serializer of its own that
+ * stops once the text is longer than the limit: a long string or property name
+ * is cut before it is escaped, and an array, typed array, or object is read
+ * only as far as its entries still show, so the getters of the rest never run.
+ * BigInt values and the numbers JSON cannot hold are written as text, and a
+ * reference back to an enclosing object as "[Circular]".
  */
 function buildRenderer(maxValueLength: number | undefined): readonly string[] {
   return [
@@ -90,71 +93,99 @@ function buildRenderer(maxValueLength: number | undefined): readonly string[] {
     "if (kind === \"string\") { return value; }",
     "if (kind === \"bigint\") { return text(value) + \"n\"; }",
     "if (kind === \"number\") { return numberText(value); }",
+    "const parts = [];",
     "const ancestors = [];",
-    // The head that stands in for a long array or object, mapped to it.
-    "const heads = new lookup();",
-    // `room` counts characters the rendering has at least produced: one per
-    // value, and a string's length. Whatever comes after the budget would land
-    // beyond the cut anyway, so it is left out, and a long string is cut to
-    // what can still show. That bounds a large value, a long nested string,
-    // and a graph whose shared references would expand without end.
+    // How many characters may still be written; see renderBudget.
     `let room = ${renderBudget(maxValueLength)};`,
-    ...buildHeadCopy(),
-    "return json.stringify(value, function (key, item) {",
-    ...buildReplacerBody(),
-    "}) ?? text(value);",
+    "const emit = (token) => { parts.push(token); room -= token.length; };",
+    "const emitString = (string) => { emit(json.stringify(string.length > room ? string.slice(0, room) : string)); };",
+    "const resolve = (item, key) => item !== null && (typeof item === \"object\" || typeof item === \"bigint\")",
+    "  && typeof item.toJSON === \"function\" ? item.toJSON(key) : item;",
+    "const writable = (item) => item === null || (item !== undefined && typeof item !== \"function\" && typeof item !== \"symbol\");",
+    ...buildValueWriter(),
+    ...buildContainerWriters(),
+    "const top = resolve(value, \"\");",
+    "if (!writable(top)) { return text(value); }",
+    "write(top);",
+    "return parts.join(\"\");",
     "};",
   ];
 }
 
-/**
- * Source of `headOf`. JSON.stringify reads every element of an array, and
- * every property of an object, before the replacer can leave it out, and it
- * writes null for each array slot left out. So an array, typed array, or
- * object with more entries than the budget can show is replaced by a copy of
- * its first entries: the rest is never read, and no getter of it runs.
- */
-function buildHeadCopy(): readonly string[] {
+/** Source of `write`, which writes one value that JSON can hold. */
+function buildValueWriter(): readonly string[] {
   return [
-    "const headOf = (item) => {",
-    "const indexed = list.isArray(item) || (buffers.isView(item) && typeof item.length === \"number\");",
-    "const names = indexed ? undefined : objects.keys(item);",
-    "if (!((indexed ? item.length : names.length) > room)) { return item; }",
-    // A null prototype keeps an own property named __proto__ a property.
-    "const head = list.isArray(item) ? [] : (indexed ? {} : objects.create(null));",
-    "for (let i = 0; i < room; i += 1) { const name = indexed ? i : names[i]; head[name] = item[name]; }",
-    "heads.set(head, item);",
-    "return head;",
-    "};",
-  ];
-}
-
-/** Source of the replacer that `render` passes to JSON.stringify. */
-function buildReplacerBody(): readonly string[] {
-  return [
-    "if (room <= 0) { return undefined; }",
-    "if (typeof item === \"string\") {",
-    "const shown = item.length > room ? item.slice(0, room) : item;",
-    "room -= shown.length + 1;",
-    "return shown;",
+    "const write = (item) => {",
+    "if (item === null) { emit(\"null\"); return; }",
+    "if (item instanceof numbers || item instanceof text || item instanceof booleans) { write(item.valueOf()); return; }",
+    "const type = typeof item;",
+    "if (type === \"string\") { emitString(item); return; }",
+    "if (type === \"boolean\") { emit(item ? \"true\" : \"false\"); return; }",
+    "if (type === \"number\") {",
+    "emit(numbers.isFinite(item) && !(item === 0 && 1 / item < 0) ? text(item) : json.stringify(numberText(item)));",
+    "return;",
     "}",
-    "room -= 1;",
-    "if (typeof item === \"number\") { return numbers.isFinite(item) && !(item === 0 && 1 / item < 0) ? item : numberText(item); }",
-    "if (typeof item === \"bigint\") { return text(item) + \"n\"; }",
-    "if (typeof item !== \"object\" || item === null) { return item; }",
-    "const holder = heads.get(this) ?? this;",
-    "while (ancestors.length > 0 && ancestors[ancestors.length - 1] !== holder) { ancestors.pop(); }",
-    "if (ancestors.includes(item)) { return \"[Circular]\"; }",
+    "if (type === \"bigint\") { emitString(text(item) + \"n\"); return; }",
+    "if (ancestors.includes(item)) { emitString(\"[Circular]\"); return; }",
     "ancestors.push(item);",
-    "return headOf(item);",
+    "if (list.isArray(item)) { writeArray(item); }",
+    "else if (buffers.isView(item) && typeof item.length === \"number\") { writeTyped(item); }",
+    "else { writeObject(item); }",
+    "ancestors.pop();",
+    "};",
   ];
 }
 
 /**
- * The rendering budget, as source text: a value starts no earlier than the
- * characters counted before it, so with one more character than the limit the
- * text kept after the cut is complete. Without a limit there is no budget
- * (`1 / 0`, which no local name can shadow, unlike `Infinity`).
+ * Source of the writers of arrays, typed arrays, and objects. Each stops as
+ * soon as nothing more can show; a typed array is written as JSON.stringify
+ * writes it, as an object keyed by index.
+ */
+function buildContainerWriters(): readonly string[] {
+  return [
+    "const writeArray = (array) => {",
+    "emit(\"[\");",
+    "for (let i = 0; i < array.length && room > 0; i += 1) {",
+    "if (i > 0) { emit(\",\"); }",
+    "const element = resolve(array[i], text(i));",
+    "if (writable(element)) { write(element); } else { emit(\"null\"); }",
+    "}",
+    "emit(\"]\");",
+    "};",
+    "const writeTyped = (typed) => {",
+    "emit(\"{\");",
+    "for (let i = 0; i < typed.length && room > 0; i += 1) {",
+    "emit((i > 0 ? \",\" : \"\") + json.stringify(text(i)) + \":\");",
+    "write(resolve(typed[i], text(i)));",
+    "}",
+    "emit(\"}\");",
+    "};",
+    "const owns = objects.prototype.hasOwnProperty;",
+    "const writeObject = (object) => {",
+    "emit(\"{\");",
+    "let first = true;",
+    "for (const name in object) {",
+    "if (room <= 0) { break; }",
+    "if (!owns.call(object, name)) { continue; }",
+    "const member = resolve(object[name], name);",
+    "if (!writable(member)) { continue; }",
+    "if (!first) { emit(\",\"); }",
+    "first = false;",
+    "emitString(name);",
+    "emit(\":\");",
+    "write(member);",
+    "}",
+    "emit(\"}\");",
+    "};",
+  ];
+}
+
+/**
+ * The rendering budget, as source text: how many characters may be written.
+ * Writing stops once the text is one character longer than the limit, so the
+ * text kept after the cut is complete, and a value longer than the limit is
+ * still seen as cut. Without a limit there is no budget (`1 / 0`, which no
+ * local name can shadow, unlike `Infinity`).
  */
 function renderBudget(maxValueLength: number | undefined): string {
   return maxValueLength === undefined ? "1 / 0" : (maxValueLength + 1).toString();

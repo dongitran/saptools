@@ -376,13 +376,15 @@ Each event's `value` is what the expression returned:
 `type` is the value's `typeof`. A value or error message longer than
 `--max-value-length` is cut inside the inspectee, before it crosses the tunnel,
 and reported with `truncated: true` and its full `originalLength`. An object
-or array is rendered only a little past the limit: a long string inside it is
-cut before it is serialized, and an array or object with more entries than can
-show is read only as far as it shows, so the getters of the rest do not run.
+or array is written by the logpoint's own serializer, which writes what
+JSON.stringify writes but stops once the text passes the limit: a long string
+or property name is cut before it is escaped, and an array or object is read
+only as far as its entries still show, so the getters of the rest do not run.
 For a value longer than the limit, `originalLength` therefore counts what was
 rendered rather than the whole value; a large value, a long nested string, or
 a graph of shared references would otherwise be serialized in full on every
-hit. `at` is the
+hit. Listing the property names of an object with hundreds of thousands of
+properties still takes time on every hit, since V8 lists them all first. `at` is the
 `--at` location as given; when V8 moves the breakpoint to another line, the
 command warns about it once it is armed.
 
