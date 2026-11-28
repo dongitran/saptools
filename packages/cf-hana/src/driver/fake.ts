@@ -68,6 +68,32 @@ function throwEarlyFixtureError(upperSql: string): void {
   }
 }
 
+const FAKE_SCHEMA = "APP_SCHEMA";
+
+/** Catalog reads bind the schema (and table) as parameters; other schemas are empty, like HANA. */
+function isFakeSchemaParam(params: readonly SqlParam[]): boolean {
+  return params[0] === FAKE_SCHEMA;
+}
+
+function isKnownObjectParam(params: readonly SqlParam[]): boolean {
+  return (
+    isFakeSchemaParam(params) &&
+    catalogObjects().some((object) => object.OBJECT_NAME === params[1])
+  );
+}
+
+function schemasResult(): DriverExecResult {
+  return {
+    rows: [{ SCHEMA_NAME: FAKE_SCHEMA }, { SCHEMA_NAME: "SYS" }],
+    columns: [{ name: "SCHEMA_NAME", typeName: "NVARCHAR" }],
+    affectedRows: 0,
+  };
+}
+
+function emptyResult(source: DriverExecResult): DriverExecResult {
+  return { ...source, rows: [] };
+}
+
 function catalogObjectsResult(): DriverExecResult {
   return {
     rows: catalogObjects(),
@@ -110,19 +136,28 @@ function tableColumnsResult(): DriverExecResult {
   };
 }
 
-function matchCatalogFixture(upperSql: string): DriverExecResult | undefined {
+function matchCatalogFixture(
+  upperSql: string,
+  params: readonly SqlParam[],
+): DriverExecResult | undefined {
   if (upperSql.includes("SYS.TABLES") && upperSql.includes("SYS.VIEWS")) {
     if (readEnv(envName("FAKE_FAIL_CATALOG_ONCE")) === "1" && !catalogFailureInjected) {
       catalogFailureInjected = true;
       throw new QueryError("fake transient catalog metadata failure");
     }
-    return catalogObjectsResult();
+    const objects = catalogObjectsResult();
+    return isFakeSchemaParam(params) ? objects : emptyResult(objects);
+  }
+  if (upperSql.includes("SYS.SCHEMAS")) {
+    return schemasResult();
   }
   if (upperSql.includes("SYS.TABLES")) {
-    return tablesResult();
+    const tables = tablesResult();
+    return isFakeSchemaParam(params) ? tables : emptyResult(tables);
   }
   if (upperSql.includes("SYS.TABLE_COLUMNS")) {
-    return tableColumnsResult();
+    const columns = tableColumnsResult();
+    return isKnownObjectParam(params) ? columns : emptyResult(columns);
   }
   return void 0;
 }
@@ -130,6 +165,19 @@ function matchCatalogFixture(upperSql: string): DriverExecResult | undefined {
 function throwLateFixtureError(upperSql: string): void {
   if (upperSql.includes("MISSING_TABLE") || upperSql.includes("MISSING_TABLES")) {
     throw new QueryError("invalid table name: MISSING_TABLE", { sqlState: "42S02" });
+  }
+  // HANA Cloud wording for the same two failures (error codes 259 and 264).
+  if (upperSql.includes("STATUS_ITEMS_ARCHIVE")) {
+    throw new QueryError(
+      "invalid table name:  Could not find table/view STATUS_ITEMS_ARCHIVE in schema APP_SCHEMA: line 1 col 15 (at pos 14)",
+      { databaseCode: 259, sqlState: "HY000" },
+    );
+  }
+  if (upperSql.includes("LOB_CLOUD_ORDER")) {
+    throw new QueryError(
+      'invalid datatype: "LOG_CONTENT" LOB type in ORDER BY clause: line 1 col 40 (at pos 39)',
+      { databaseCode: 264, sqlState: "HY000" },
+    );
   }
   if (upperSql.includes("ISACTIVE")) {
     throw new QueryError("invalid column name: ISACTIVE: line 1 col 8 (at pos 7)", { databaseCode: 260 });
@@ -201,12 +249,12 @@ function defaultResult(kind: StatementKind): DriverExecResult {
   return { rows: [], columns: [], affectedRows: 0 };
 }
 
-function fakeExec(sql: string): DriverExecResult {
+function fakeExec(sql: string, params: readonly SqlParam[]): DriverExecResult {
   const kind = classifyStatement(sql);
   throwForcedFailure(kind);
   const upperSql = sql.toUpperCase();
   throwEarlyFixtureError(upperSql);
-  const catalogFixture = matchCatalogFixture(upperSql);
+  const catalogFixture = matchCatalogFixture(upperSql, params);
   if (catalogFixture !== undefined) {
     return catalogFixture;
   }
@@ -232,7 +280,7 @@ class FakeConnection implements DriverConnection {
 
   async exec(sql: string, params: readonly SqlParam[]): Promise<DriverExecResult> {
     await traceFakeExec(sql, params);
-    return fakeExec(sql);
+    return fakeExec(sql, params);
   }
 
   setAutoCommit(_enabled: boolean): Promise<void> {

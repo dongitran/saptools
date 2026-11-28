@@ -318,6 +318,17 @@ export class HanaClient {
     });
   }
 
+  /**
+   * Run `SELECT 1 FROM DUMMY` on a pooled connection and return the elapsed
+   * milliseconds. The first call includes opening the connection; later calls
+   * reuse it and measure the round trip. Helper SQL stays out of SQL history.
+   */
+  async ping(): Promise<number> {
+    const started = Date.now();
+    await this.runQuery("SELECT 1 FROM DUMMY", [], { autoLimit: false });
+    return Date.now() - started;
+  }
+
   /** Close every pooled connection. The client must not be used afterwards. */
   async close(): Promise<void> {
     await this.pool.drain();

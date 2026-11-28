@@ -1,13 +1,13 @@
 import type { SapCredentials } from "./config.js";
 import type { DriverConnection, HanaDriver } from "./driver/types.js";
-import { CfHanaError, DestructiveStatementError, ReadOnlyViolationError } from "./errors.js";
-import { applyAutoLimit, evaluateGuard } from "./safety.js";
+import { CfHanaError } from "./errors.js";
+import { normalizeResultRows } from "./result-normalize.js";
+import { applyAutoLimit, assertGuardAllows } from "./safety.js";
 import { assertParamArity, classifyStatement } from "./statements.js";
 import { connectWithTunnelFallback } from "./tunnel/fallback.js";
 import type {
   QueryOptions,
   QueryResult,
-  QueryResultColumn,
   QueryRow,
   SelectorSource,
   SqlParam,
@@ -68,68 +68,6 @@ function boundedRows(
     rows: rows.slice(0, requestedLimit),
     truncated: rows.length > requestedLimit,
   };
-}
-
-function isBooleanColumn(column: QueryResultColumn): boolean {
-  return column.typeName.trim().toUpperCase() === "BOOLEAN";
-}
-
-function normalizeBooleanCell(value: SqlParam): SqlParam {
-  if (value === 0) {
-    return false;
-  }
-  if (value === 1) {
-    return true;
-  }
-  if (typeof value !== "string") {
-    return value;
-  }
-
-  const normalized = value.trim().toLowerCase();
-  if (normalized === "0") {
-    return false;
-  }
-  if (normalized === "1") {
-    return true;
-  }
-  if (normalized === "false") {
-    return false;
-  }
-  if (normalized === "true") {
-    return true;
-  }
-  return value;
-}
-
-function normalizeBooleanRow(
-  row: Record<string, SqlParam>,
-  columns: readonly QueryResultColumn[],
-): Record<string, SqlParam> {
-  let normalizedRow: Record<string, SqlParam> | undefined;
-  for (const column of columns) {
-    const value = row[column.name];
-    if (value === undefined) {
-      continue;
-    }
-    const normalizedValue = normalizeBooleanCell(value);
-    if (normalizedValue === value) {
-      continue;
-    }
-    normalizedRow ??= { ...row };
-    normalizedRow[column.name] = normalizedValue;
-  }
-  return normalizedRow ?? row;
-}
-
-function normalizeBooleanRows(
-  rows: readonly Record<string, SqlParam>[],
-  columns: readonly QueryResultColumn[],
-): readonly Record<string, SqlParam>[] {
-  const booleanColumns = columns.filter(isBooleanColumn);
-  if (booleanColumns.length === 0 || rows.length === 0) {
-    return rows;
-  }
-  return rows.map((row) => normalizeBooleanRow(row, booleanColumns));
 }
 
 async function withTimeout<T>(
@@ -246,7 +184,7 @@ export class Connection {
       },
     );
     const elapsedMs = Date.now() - started;
-    const normalizedRows = normalizeBooleanRows(execResult.rows, execResult.columns);
+    const normalizedRows = normalizeResultRows(execResult.rows, execResult.columns);
     const selected = boundedRows(normalizedRows, limited.requestedLimit);
 
     return {
@@ -268,20 +206,9 @@ export class Connection {
   }
 
   private evaluateSafety(sql: string, options: QueryOptions): void {
-    const decision = evaluateGuard(sql, {
+    assertGuardAllows(sql, {
       readOnly: this.config.readOnly,
       allowDestructive: options.allowDestructive ?? this.config.allowDestructive,
     });
-    if (decision.allowed) {
-      return;
-    }
-    if (decision.violation === "read-only") {
-      throw new ReadOnlyViolationError(
-        decision.reason ?? "read-only mode blocks this statement",
-      );
-    }
-    throw new DestructiveStatementError(
-      decision.reason ?? "destructive statement blocked",
-    );
   }
 }

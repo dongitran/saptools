@@ -2,6 +2,8 @@ import { attachSelfUpdate, registerSelfUpdateCommand } from "@saptools/core";
 import { Command } from "commander";
 
 import { connect } from "./api.js";
+import { buildWriteBackupPlan } from "./backup.js";
+import { printEmptyColumnsHint, printEmptyTablesHint } from "./cli-catalog-hints.js";
 import {
   enrichAndRethrowQueryError,
   rethrowWithPrivilegeHint,
@@ -21,7 +23,8 @@ import { CfHanaError, errorMessage } from "./errors.js";
 import { formatCompactCsv, formatResult, formatTable } from "./format.js";
 import { createResultSession, tryCreateResultSession } from "./result-store.js";
 import type { ResultSession } from "./result-store.js";
-import { classifyStatement } from "./statements.js";
+import { assertGuardAllows, skipsAutoLimitForDocument } from "./safety.js";
+import { assertParamArity, classifyStatement } from "./statements.js";
 import type {
   ConnectOptions,
   DbUserRole,
@@ -263,15 +266,24 @@ async function printSelectResult(
   }
 }
 
-function rowsToResult(rows: readonly QueryRow[]): QueryResult {
-  const first = rows[0];
-  const columns =
-    first === undefined
-      ? []
-      : Object.keys(first).map((name) => ({ name, typeName: "" }));
+/** The automatic cap never applies to a FOR JSON/FOR XML document; say so, since the default suggests otherwise. */
+function printUncappedDocumentNote(sql: string, opts: QueryCliOptions): void {
+  if (!opts.autoLimit || !skipsAutoLimitForDocument(sql)) {
+    return;
+  }
+  process.stderr.write(
+    `${CLI_NAME}: FOR JSON/FOR XML output is not row-capped; add LIMIT <n> before FOR JSON/FOR XML to bound it\n`,
+  );
+}
+
+const TABLE_LISTING_COLUMNS = ["SCHEMA", "TABLE", "TYPE"];
+const COLUMN_LISTING_COLUMNS = ["COLUMN", "TYPE", "LENGTH", "NULLABLE", "POSITION"];
+
+/** Catalog listings keep their header even when empty, so an empty listing never reads as a DML count. */
+function rowsToResult(rows: readonly QueryRow[], columnNames: readonly string[]): QueryResult {
   return {
     rows,
-    columns,
+    columns: columnNames.map((name) => ({ name, typeName: "" })),
     rowCount: rows.length,
     statement: "select",
     truncated: false,
@@ -279,7 +291,16 @@ function rowsToResult(rows: readonly QueryRow[]): QueryResult {
   };
 }
 
+function bindingLabel(info: HanaClientInfo): string | undefined {
+  if (info.bindingName !== undefined) {
+    return info.bindingName;
+  }
+  return info.bindingIndex === undefined ? undefined : `#${String(info.bindingIndex)}`;
+}
+
 function formatInfo(info: HanaClientInfo): string {
+  const binding = bindingLabel(info);
+  const available = info.availableBindingNames ?? [];
   return [
     `selector           ${info.selector}`,
     `app                ${info.appName}`,
@@ -288,7 +309,35 @@ function formatInfo(info: HanaClientInfo): string {
     `role               ${info.role}`,
     `driver             ${info.driver}`,
     `credential source  ${info.credentialSource}`,
+    ...(binding === undefined ? [] : [`binding            ${binding}`]),
+    ...(available.length > 1 ? [`bindings           ${available.join(", ")}`] : []),
   ].join("\n");
+}
+
+/**
+ * Refuse a statement the write-backup planner, the safety guard, or the
+ * parameter count would reject before any Cloud Foundry lookup or database
+ * session, in exactly the order the connected flow checks them: a backed-up
+ * write is planned and guarded before its full parameter count is checked,
+ * any other statement has its count checked before the guard. The client
+ * repeats every check, so this only moves the failure earlier.
+ */
+function assertStatementRunnable(
+  sql: string,
+  params: readonly string[],
+  options: ConnectOptions,
+): void {
+  const guard = {
+    readOnly: options.readOnly ?? false,
+    allowDestructive: options.allowDestructive ?? false,
+  };
+  if (buildWriteBackupPlan(sql, params) === undefined) {
+    assertParamArity(sql, params);
+    assertGuardAllows(sql, guard);
+    return;
+  }
+  assertGuardAllows(sql, guard);
+  assertParamArity(sql, params);
 }
 
 function withConnectionOptions(command: Command): Command {
@@ -328,9 +377,11 @@ async function runQuery(selector: string, sql: string, command: Command): Promis
   assertQueryOptions(sql, opts);
   const cellLimit = resolveCellLimit(opts.cellLimit);
   const format = opts.format === undefined ? void 0 : parseFormat(opts.format);
-  const client = await connectForCli(selector, toConnectOptions(opts));
+  const connectOptions = toConnectOptions(opts);
+  const params = opts.param ?? [];
+  assertStatementRunnable(sql, params, connectOptions);
+  const client = await connectForCli(selector, connectOptions);
   try {
-    const params = opts.param ?? [];
     let backup: Awaited<ReturnType<HanaClient["backupWriteStatement"]>>;
     try {
       backup = await client.backupWriteStatement(sql, params);
@@ -346,6 +397,7 @@ async function runQuery(selector: string, sql: string, command: Command): Promis
     );
     if (result.statement === "select") {
       await printSelectResult(result, client.info, opts, cellLimit, format);
+      printUncappedDocumentNote(sql, opts);
       return;
     }
     print(formatTable(result));
@@ -372,7 +424,10 @@ async function runTables(
       TABLE: table.name,
       TYPE: table.type,
     }));
-    print(formatResult(rowsToResult(rows), format, "TABLE"));
+    print(formatResult(rowsToResult(rows, TABLE_LISTING_COLUMNS), format, "TABLE"));
+    if (rows.length === 0) {
+      await printEmptyTablesHint(client, resolvedSchema);
+    }
   } finally {
     await client.close();
   }
@@ -394,7 +449,10 @@ async function runColumns(selector: string, target: string, command: Command): P
       NULLABLE: column.nullable,
       POSITION: column.position,
     }));
-    print(formatResult(rowsToResult(rows), format, "COLUMN"));
+    print(formatResult(rowsToResult(rows, COLUMN_LISTING_COLUMNS), format, "COLUMN"));
+    if (rows.length === 0) {
+      await printEmptyColumnsHint(client, schema, table);
+    }
   } finally {
     await client.close();
   }
@@ -414,17 +472,24 @@ async function runCount(selector: string, target: string, command: Command): Pro
   }
 }
 
+async function pingTwice(client: HanaClient): Promise<readonly [number, number]> {
+  const firstMs = await client.ping();
+  return [firstMs, await client.ping()];
+}
+
 async function runPing(selector: string, command: Command): Promise<void> {
   const opts = command.opts<ConnectionCliOptions>();
   const client = await connectForCli(selector, toConnectOptions(opts));
   try {
-    const started = Date.now();
-    await client.query("SELECT 1 FROM DUMMY").catch((error: unknown): never =>
+    // The first statement also opens the pooled connection (TLS and HANA
+    // authentication); the second one measures a statement on an open
+    // connection. The stdout line keeps its shape; the connect time is a note.
+    const [firstMs, latencyMs] = await pingTwice(client).catch((error: unknown): never =>
       rethrowWithPrivilegeHint(error, client, client.info.schema),
     );
-    print(
-      `OK  ${client.info.host}  schema=${client.info.schema}  ` +
-        `${String(Date.now() - started)}ms`,
+    print(`OK  ${client.info.host}  schema=${client.info.schema}  ${String(latencyMs)}ms`);
+    process.stderr.write(
+      `${CLI_NAME}: first statement, including opening the connection: ${String(firstMs)}ms\n`,
     );
   } finally {
     await client.close();
@@ -490,7 +555,7 @@ function registerCatalogCommands(program: Command): void {
   );
   const columns = program
     .command("columns <selector> <schema.table>")
-    .description("list the columns of a table")
+    .description("list the columns of a table or view")
     .addHelpText("after", COLUMNS_OUTPUT_HELP);
   withFormattedConnectionOptions(columns).action(
     async (selector: string, target: string, _options: unknown, action: Command) => {
@@ -506,7 +571,7 @@ function registerConnectionCommands(program: Command): void {
     await runCount(selector, target, command);
   });
   withConnectionOptions(
-    program.command("ping <selector>").description("connect and measure round-trip latency"),
+    program.command("ping <selector>").description("connect and measure statement latency"),
   ).action(async (selector: string, _options: unknown, command: Command) => {
     await runPing(selector, command);
   });

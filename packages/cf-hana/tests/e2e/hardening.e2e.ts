@@ -564,3 +564,169 @@ test("User keeps a saved result that cf-hana cannot read, and prune says so", as
   expect(shown.exitCode).toBe(1);
   expect(shown.stderr).toContain("not in a format this version of cf-hana understands");
 });
+
+test("User gets table suggestions for HANA Cloud's missing-object wording", async () => {
+  const result = await runCli(["query", SELECTOR, "SELECT * FROM STATUS_ITEMS_ARCHIVE"], fakeEnv());
+
+  expect(result.exitCode).toBe(1);
+  expect(result.stdout).toBe("");
+  expect(result.stderr).toContain("Did you mean:\n  APP_SCHEMA.STATUS_ITEMS (TABLE)");
+});
+
+test("User gets the LOB hint for HANA Cloud's LOB ORDER BY error", async () => {
+  const result = await runCli(
+    ["query", SELECTOR, "SELECT * FROM LOB_CLOUD_ORDER ORDER BY LOG_CONTENT"],
+    fakeEnv(),
+  );
+
+  expect(result.exitCode).toBe(1);
+  expect(result.stderr).toContain("TO_VARCHAR(<column>)");
+});
+
+test("User keeps a trailing hint clause valid when the automatic row cap applies", async () => {
+  const result = await runCli(
+    ["query", SELECTOR, "SELECT * FROM ORDERS WITH HINT(IGNORE_PLAN_CACHE)"],
+    fakeEnv(),
+  );
+
+  expect(result.exitCode).toBe(0);
+  await expect(readFakeTraceEntries(home)).resolves.toEqual([
+    { sql: "SELECT * FROM ORDERS LIMIT 101 WITH HINT(IGNORE_PLAN_CACHE)", paramCount: 0 },
+  ]);
+});
+
+test("User is refused a read-only violation before any Cloud Foundry lookup", async () => {
+  const write = await runCli(
+    [
+      "query",
+      SELECTOR,
+      "UPDATE ORDERS SET STATUS = ? WHERE ID = ?",
+      "--param",
+      "DONE",
+      "--param",
+      "7",
+      "--read-only",
+    ],
+    fakeEnv(),
+  );
+  const call = await runCli(["query", "app-demo", "CALL REFRESH_TOTALS()", "--read-only"], fakeEnv());
+
+  expect(write.exitCode).toBe(1);
+  expect(write.stderr).toContain("read-only mode blocks DML");
+  expect(call.exitCode).toBe(1);
+  expect(call.stderr).toContain("read-only mode only permits SELECT/WITH statements");
+  await expect(readFakeCfTraceEntries(home)).resolves.toEqual([]);
+  await expect(readFakeTraceEntries(home)).resolves.toEqual([]);
+});
+
+test("User sees the CLI flags and the available choices for an ambiguous or unknown binding", async () => {
+  const ambiguous = await runCli(["info", "app-demo"], fakeEnv({ multipleBindings: true }));
+  const unknownName = await runCli(
+    ["info", "app-demo", "--binding", "hana-third"],
+    fakeEnv({ multipleBindings: true }),
+  );
+  const unknownIndex = await runCli(
+    ["info", "app-demo", "--binding-index", "5"],
+    fakeEnv({ multipleBindings: true }),
+  );
+
+  expect(ambiguous.exitCode).toBe(1);
+  expect(ambiguous.stderr).toContain("--binding <name> or --binding-index <n>");
+  expect(unknownName.stderr).toContain(
+    'No HANA binding named "hana-third"; available: hana-primary, hana-secondary',
+  );
+  expect(unknownIndex.stderr).toContain("No HANA binding at index 5; valid indexes: 0-1");
+});
+
+test("User sees which HANA binding info resolved and which others exist", async () => {
+  const result = await runCli(
+    ["info", "app-demo", "--binding", "hana-secondary"],
+    fakeEnv({ multipleBindings: true }),
+  );
+
+  expect(result.exitCode).toBe(0);
+  expect(result.stdout).toContain("binding            hana-secondary\n");
+  expect(result.stdout).toContain("bindings           hana-primary, hana-secondary");
+});
+
+test("User sees no binding list for an app with a single HANA binding", async () => {
+  const result = await runCli(["info", "app-demo"], fakeEnv());
+
+  expect(result.exitCode).toBe(0);
+  expect(result.stdout).toContain("binding            hana-primary");
+  expect(result.stdout).not.toContain("bindings ");
+});
+
+test("User sees a backup refusal first for a write whose shape cannot be determined", async () => {
+  const result = await runCli(
+    ["query", SELECTOR, "WITH X AS (SELECT 1 A FROM DUMMY), SELECT * FROM X"],
+    fakeEnv(),
+  );
+
+  expect(result.exitCode).toBe(1);
+  expect(result.stderr).toContain("WITH write refused: cannot determine the statement's real trailing keyword");
+  expect(result.stderr).not.toContain("destructive statement blocked");
+  await expect(readFakeCfTraceEntries(home)).resolves.toEqual([]);
+});
+
+test("User gets headers and a case hint instead of a DML message for empty catalog listings", async () => {
+  const tables = await runCli(["tables", SELECTOR, "app_schema"], fakeEnv());
+  const tablesCsv = await runCli(["tables", SELECTOR, "app_schema", "--format", "csv"], fakeEnv());
+  const columns = await runCli(["columns", SELECTOR, "APP_SCHEMA.existing_table"], fakeEnv());
+
+  expect(tables.exitCode).toBe(0);
+  expect(tables.stdout).toContain("SCHEMA | TABLE | TYPE");
+  expect(tables.stdout).not.toContain("row(s) affected");
+  expect(tables.stderr).toContain('no tables visible in schema "app_schema"');
+  expect(tables.stderr).toContain('did you mean "APP_SCHEMA"?');
+  expect(tablesCsv.stdout).toBe("SCHEMA,TABLE,TYPE\n");
+  expect(columns.exitCode).toBe(0);
+  expect(columns.stdout).toContain("COLUMN | TYPE | LENGTH | NULLABLE | POSITION");
+  expect(columns.stdout).not.toContain("row(s) affected");
+  expect(columns.stderr).toContain('no table or view "existing_table" visible in schema "APP_SCHEMA"');
+  expect(columns.stderr).toContain("Did you mean:\n  APP_SCHEMA.EXISTING_TABLE (TABLE)");
+});
+
+test("User keeps the ping line shape while the first statement's connect time moves to stderr", async () => {
+  const result = await runCli(["ping", SELECTOR], fakeEnv());
+
+  expect(result.exitCode).toBe(0);
+  expect(result.stdout).toMatch(/^OK {2}hana\.example\.internal {2}schema=APP_SCHEMA {2}\d+ms\n$/);
+  expect(result.stderr).toMatch(/cf-hana: first statement, including opening the connection: \d+ms\n/);
+  await expect(readFakeTraceEntries(home)).resolves.toEqual([
+    { sql: "SELECT 1 FROM DUMMY", paramCount: 0 },
+    { sql: "SELECT 1 FROM DUMMY", paramCount: 0 },
+  ]);
+});
+
+test("User sees early refusals in the order the connected flow reports them", async () => {
+  // A write is backed up and guarded before its full parameter count is checked...
+  const write = await runCli(
+    ["query", SELECTOR, "WITH C AS (SELECT ? AS X FROM DUMMY) DELETE FROM ORDERS WHERE ID = 1", "--read-only"],
+    fakeEnv(),
+  );
+  // ...while any other statement has its parameter count checked first.
+  const call = await runCli(["query", SELECTOR, "CALL REFRESH_TOTALS(?)", "--read-only"], fakeEnv());
+
+  expect(write.exitCode).toBe(1);
+  expect(write.stderr).toContain("read-only mode blocks DML statements");
+  expect(call.exitCode).toBe(1);
+  expect(call.stderr).toContain("SQL expects 1 bound parameter(s) but received 0 value(s)");
+  await expect(readFakeCfTraceEntries(home)).resolves.toEqual([]);
+});
+
+test("User is told when a FOR JSON or FOR XML document runs without the row cap", async () => {
+  const uncapped = await runCli(["query", SELECTOR, "SELECT * FROM ORDERS FOR JSON"], fakeEnv());
+  const capped = await runCli(["query", SELECTOR, "SELECT * FROM ORDERS LIMIT 5 FOR JSON"], fakeEnv());
+  const disabled = await runCli(
+    ["query", SELECTOR, "SELECT * FROM ORDERS FOR XML", "--no-auto-limit"],
+    fakeEnv(),
+  );
+
+  expect(uncapped.exitCode).toBe(0);
+  expect(uncapped.stderr).toContain(
+    "FOR JSON/FOR XML output is not row-capped; add LIMIT <n> before FOR JSON/FOR XML to bound it",
+  );
+  expect(capped.stderr).not.toContain("not row-capped");
+  expect(disabled.stderr).not.toContain("not row-capped");
+});

@@ -1,3 +1,5 @@
+import { DestructiveStatementError, ReadOnlyViolationError } from "./errors.js";
+import { isIdentifierChar, skipLineComment, skipWhitespace } from "./sql-scan.js";
 import {
   classifyStatement,
   firstKeyword,
@@ -53,40 +55,64 @@ function isMalformedReplace(sql: string): boolean {
   );
 }
 
-function trailingLineCommentIndex(sql: string): number | undefined {
+/** Index just past the last SQL token that is not whitespace, a comment, or a `;`. */
+function lastCodeEnd(sql: string): number {
+  let codeEnd = 0;
   let index = 0;
   while (index < sql.length) {
-    const char = sql[index];
+    const char = sql.charAt(index);
     if (char === "'" || char === '"') {
       index = skipQuotedText(sql, index);
+      codeEnd = index;
       continue;
     }
-    if (char === "/" && sql[index + 1] === "*") {
+    if (char === "-" && sql.charAt(index + 1) === "-") {
+      index = skipLineComment(sql, index);
+      continue;
+    }
+    if (char === "/" && sql.charAt(index + 1) === "*") {
       index = skipBlockComment(sql, index);
       continue;
     }
-    if (char === "-" && sql[index + 1] === "-") {
-      const lineEnd = sql.indexOf("\n", index + 2);
-      if (lineEnd === -1 || sql.slice(lineEnd + 1).trim().length === 0) {
-        return index;
-      }
-      index = lineEnd + 1;
+    index += 1;
+    if (char !== ";" && char.trim().length > 0) {
+      codeEnd = index;
+    }
+  }
+  return codeEnd;
+}
+
+/** The comments after `start` with their spacing, statement separators dropped. */
+function trailingComments(sql: string, start: number): string {
+  let comments = "";
+  let index = start;
+  while (index < sql.length) {
+    const char = sql.charAt(index);
+    const isLineComment = char === "-" && sql.charAt(index + 1) === "-";
+    if (isLineComment || (char === "/" && sql.charAt(index + 1) === "*")) {
+      const end = isLineComment ? skipLineComment(sql, index) : skipBlockComment(sql, index);
+      comments += sql.slice(index, end);
+      index = end;
       continue;
+    }
+    if (char !== ";") {
+      comments += char;
     }
     index += 1;
   }
-  return undefined;
+  return comments.trim();
 }
 
+/**
+ * Append the LIMIT right after the last real token: trailing `;` separators are
+ * dropped and every trailing comment follows the LIMIT, so a `--` comment can
+ * never swallow it.
+ */
 function appendLimit(sql: string, limit: number): string {
-  const trimmed = sql.replace(/(?<![\s;])[\s;]+$/, "");
-  const commentIndex = trailingLineCommentIndex(trimmed);
-  if (commentIndex === undefined) {
-    return `${trimmed} LIMIT ${String(limit)}`;
-  }
-  const beforeComment = trimmed.slice(0, commentIndex).replace(/(?<![\s;])[\s;]+$/, "");
-  const comment = trimmed.slice(commentIndex);
-  return `${beforeComment} LIMIT ${String(limit)} ${comment}`;
+  const codeEnd = lastCodeEnd(sql);
+  const comments = trailingComments(sql, codeEnd);
+  const limited = `${sql.slice(0, codeEnd)} LIMIT ${String(limit)}`;
+  return comments.length === 0 ? limited : `${limited} ${comments}`;
 }
 
 /** Inspect a statement's kind and whether it is destructive. */
@@ -190,19 +216,174 @@ export function evaluateGuard(sql: string, config: GuardConfig): GuardDecision {
   };
 }
 
-/** Append a `LIMIT` clause to a bare SELECT that has no row cap of its own. */
+/** Throw the matching error when the guard refuses `sql` under `config`. */
+export function assertGuardAllows(sql: string, config: GuardConfig): void {
+  const decision = evaluateGuard(sql, config);
+  if (decision.allowed) {
+    return;
+  }
+  if (decision.violation === "read-only") {
+    throw new ReadOnlyViolationError(decision.reason ?? "read-only mode blocks this statement");
+  }
+  throw new DestructiveStatementError(decision.reason ?? "destructive statement blocked");
+}
+
+interface TopLevelWord {
+  readonly word: string;
+  readonly start: number;
+  readonly end: number;
+}
+
+/** Upper-cased words at parenthesis depth 0 of already-masked SQL. */
+function topLevelWords(masked: string): readonly TopLevelWord[] {
+  const words: TopLevelWord[] = [];
+  let depth = 0;
+  let index = 0;
+  while (index < masked.length) {
+    const char = masked.charAt(index);
+    if (char === "(") {
+      depth += 1;
+      index += 1;
+      continue;
+    }
+    if (char === ")") {
+      depth = Math.max(0, depth - 1);
+      index += 1;
+      continue;
+    }
+    if (!isIdentifierChar(char)) {
+      index += 1;
+      continue;
+    }
+    let end = index + 1;
+    while (end < masked.length && isIdentifierChar(masked.charAt(end))) {
+      end += 1;
+    }
+    if (depth === 0) {
+      words.push({ word: masked.slice(index, end).toUpperCase(), start: index, end });
+    }
+    index = end;
+  }
+  return words;
+}
+
+function nextNonSpaceChar(masked: string, start: number): string {
+  return masked.charAt(skipWhitespace(masked, start));
+}
+
+const SET_OPERATORS = new Set(["UNION", "INTERSECT", "EXCEPT", "MINUS"]);
+const LOCK_CLAUSE_WORDS = new Set(["UPDATE", "SHARE"]);
+const DOCUMENT_CLAUSE_WORDS = new Set(["JSON", "XML"]);
+
+function isTopCap(masked: string, words: readonly TopLevelWord[], index: number): boolean {
+  const entry = words[index];
+  if (entry?.word !== "TOP" || words[index - 1]?.word !== "SELECT") {
+    return false;
+  }
+  const next = nextNonSpaceChar(masked, entry.end);
+  return next === "?" || /\d/.test(next);
+}
+
+/**
+ * HANA only accepts `TOP` directly after `SELECT` (`SELECT TOP n [DISTINCT]`),
+ * with a number or a `?` parameter. A `LIMIT` or `TOP` inside parentheses caps
+ * only that subquery or CTE, and a `TOP` in one branch of a set operation caps
+ * only that branch; neither caps the rows this statement returns.
+ */
+function hasTopLevelRowCap(masked: string, words: readonly TopLevelWord[]): boolean {
+  if (words.some((entry) => entry.word === "LIMIT")) {
+    return true;
+  }
+  if (words.some((entry) => SET_OPERATORS.has(entry.word))) {
+    return false;
+  }
+  return words.some((_entry, index) => isTopCap(masked, words, index));
+}
+
+interface TrailingClause {
+  readonly start: number;
+  /** `FOR JSON`/`FOR XML` fold every row into one document cell. */
+  readonly isDocument: boolean;
+}
+
+/**
+ * HANA requires `LIMIT` before a statement's trailing lock, JSON/XML, and hint
+ * clauses (`... LIMIT 5 FOR UPDATE`, `... LIMIT 5 WITH HINT(...)`); appending it
+ * after them is a syntax error. Only clauses after the main SELECT count, so a
+ * CTE that happens to be named `HINT` is never mistaken for one.
+ */
+function trailingClause(
+  masked: string,
+  words: readonly TopLevelWord[],
+  bodyStart: number,
+): TrailingClause | undefined {
+  for (let index = 0; index < words.length; index += 1) {
+    const entry = words[index];
+    const next = words[index + 1];
+    if (entry === undefined || next === undefined || entry.start < bodyStart) {
+      continue;
+    }
+    if (entry.word === "FOR" && (LOCK_CLAUSE_WORDS.has(next.word) || DOCUMENT_CLAUSE_WORDS.has(next.word))) {
+      return { start: entry.start, isDocument: DOCUMENT_CLAUSE_WORDS.has(next.word) };
+    }
+    if (entry.word === "WITH" && next.word === "HINT" && nextNonSpaceChar(masked, next.end) === "(") {
+      return { start: entry.start, isDocument: false };
+    }
+  }
+  return undefined;
+}
+
+function insertLimitBefore(sql: string, index: number, limit: number): string {
+  const before = sql.slice(0, index);
+  const separator = before.length === 0 || /\s/.test(before.charAt(before.length - 1)) ? "" : " ";
+  return `${before}${separator}LIMIT ${String(limit)} ${sql.slice(index)}`;
+}
+
+type AutoLimitPlan =
+  | { readonly kind: "none" }
+  | { readonly kind: "document" }
+  | { readonly kind: "append" }
+  | { readonly kind: "insert"; readonly start: number };
+
+/** How the automatic row cap applies to `sql`, independent of the limit value. */
+function planAutoLimit(sql: string): AutoLimitPlan {
+  if (classifyStatement(sql) !== "select") {
+    return { kind: "none" };
+  }
+  const masked = maskIgnoredSqlText(sql);
+  const words = topLevelWords(masked);
+  if (hasTopLevelRowCap(masked, words)) {
+    return { kind: "none" };
+  }
+  const bodyStart = firstKeyword(sql) === "WITH" ? (resolveWithStatement(sql)?.index ?? 0) : 0;
+  const clause = trailingClause(masked, words, bodyStart);
+  if (clause === undefined) {
+    return { kind: "append" };
+  }
+  // A LIMIT would cap the rows inside a FOR JSON/FOR XML document while the
+  // result keeps one row, so the cut could never be reported as truncation.
+  return clause.isDocument ? { kind: "document" } : { kind: "insert", start: clause.start };
+}
+
+/** Whether a SELECT runs without the automatic row cap because it folds its rows into a FOR JSON/FOR XML document. */
+export function skipsAutoLimitForDocument(sql: string): boolean {
+  return planAutoLimit(sql).kind === "document";
+}
+
+/** Add a `LIMIT` to a SELECT whose returned rows have no cap of their own. */
 export function applyAutoLimit(sql: string, limit: number | false): AutoLimitResult {
-  if (limit === false || classifyStatement(sql) !== "select") {
+  if (limit === false) {
     return { sql, applied: false };
   }
-
-  const stripped = maskIgnoredSqlText(sql);
-  if (/\blimit\b/i.test(stripped) || /\btop\s+\d/i.test(stripped)) {
+  const plan = planAutoLimit(sql);
+  if (plan.kind === "none" || plan.kind === "document") {
     return { sql, applied: false };
   }
-
   return {
-    sql: appendLimit(sql, limit + 1),
+    sql:
+      plan.kind === "append"
+        ? appendLimit(sql, limit + 1)
+        : insertLimitBefore(sql, plan.start, limit + 1),
     applied: true,
     requestedLimit: limit,
   };

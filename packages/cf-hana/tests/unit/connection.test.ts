@@ -1,3 +1,4 @@
+// cspell:words SMALLDECIMAL
 import { describe, expect, it } from "vitest";
 
 import type { ConnectionConfig } from "../../src/connection.js";
@@ -49,6 +50,42 @@ describe("Connection", () => {
     expect(result.rows).toEqual([
       { ID: 1, ACTIVE: true, DELETED: false, PUBLISHED: true, ARCHIVED: false, COUNT: 0 },
     ]);
+  });
+
+  it("renders floating DECIMAL values in plain decimal notation", async () => {
+    // hdb prints floating decimals (CDS Decimal without precision, SMALLDECIMAL) in exponent form.
+    const { connection } = await openConn(() => ({
+      rows: [
+        { THRESHOLD: "8e+1", RATE: "5e-1", DELTA: "-4.275e+1", ZERO: "0e+0", FIXED: "123.4500" },
+      ],
+      columns: [
+        { name: "THRESHOLD", typeName: "DECIMAL" },
+        { name: "RATE", typeName: "DECIMAL" },
+        { name: "DELTA", typeName: "DECIMAL" },
+        { name: "ZERO", typeName: "DECIMAL" },
+        { name: "FIXED", typeName: "DECIMAL" },
+      ],
+    }));
+
+    const result = await connection.query("SELECT THRESHOLD, RATE, DELTA, ZERO, FIXED FROM RULES");
+
+    expect(result.rows).toEqual([
+      { THRESHOLD: "80", RATE: "0.5", DELTA: "-42.75", ZERO: "0", FIXED: "123.4500" },
+    ]);
+  });
+
+  it("leaves exponent-looking text in non-DECIMAL columns untouched", async () => {
+    const { connection } = await openConn(() => ({
+      rows: [{ CODE: "8e+1", SCORE: 1.5 }],
+      columns: [
+        { name: "CODE", typeName: "NVARCHAR" },
+        { name: "SCORE", typeName: "DOUBLE" },
+      ],
+    }));
+
+    const result = await connection.query("SELECT CODE, SCORE FROM RULES");
+
+    expect(result.rows).toEqual([{ CODE: "8e+1", SCORE: 1.5 }]);
   });
 
   it("runs a DML statement and reports affected rows", async () => {

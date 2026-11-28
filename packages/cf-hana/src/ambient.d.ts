@@ -49,3 +49,25 @@ declare module "hdb" {
 
   export function createClient(options: HdbClientOptions): HdbClient;
 }
+
+/**
+ * hdb's socket factory, which every hdb client connection goes through. With
+ * `ca` set it appends hdb's bundled HANA Cloud root CAs and defaults
+ * `servername` to `host`. It mutates the options object it receives.
+ */
+declare module "hdb/lib/protocol/tcp.js" {
+  import type { TLSSocket } from "node:tls";
+
+  export interface HdbTcpConnectOptions {
+    host: string;
+    port: number;
+    ca?: string | readonly string[];
+    useTLS?: boolean;
+    servername?: string;
+  }
+
+  const tcp: {
+    connect(options: HdbTcpConnectOptions, onSecureConnect: () => void): TLSSocket;
+  };
+  export default tcp;
+}

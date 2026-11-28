@@ -1,3 +1,4 @@
+// cspell:words ALPHANUM LONGDATE SECONDDATE DAYDATE SECONDTIME
 import { createClient } from "hdb";
 import type { HdbClient, HdbColumnMetadata, HdbStatement } from "hdb";
 
@@ -39,11 +40,28 @@ const TYPE_NAMES: Readonly<Record<number, string>> = {
   47: "DECIMAL",
   51: "TEXT",
   52: "SHORTTEXT",
-  62: "DECIMAL",
+  55: "ALPHANUM",
+  61: "LONGDATE",
+  62: "SECONDDATE",
+  63: "DAYDATE",
+  64: "SECONDTIME",
 };
 
-function typeName(code: number): string {
-  return TYPE_NAMES[code] ?? `TYPE_${String(code)}`;
+const TINYINT_TYPE_CODE = 1;
+/**
+ * hdb negotiates data format version 1, where the server sends BOOLEAN with
+ * the TINYINT type code. The column length still tells them apart: a genuine
+ * TINYINT always reports 3, while BOOLEAN reports 5 for columns and functions
+ * and 1 for literals. Any other length stays TINYINT, which keeps the values
+ * numeric exactly as before.
+ */
+const BOOLEAN_AS_TINYINT_LENGTHS = new Set([1, 5]);
+
+function typeName(column: HdbColumnMetadata): string {
+  if (column.dataType === TINYINT_TYPE_CODE && BOOLEAN_AS_TINYINT_LENGTHS.has(column.length)) {
+    return "BOOLEAN";
+  }
+  return TYPE_NAMES[column.dataType] ?? `TYPE_${String(column.dataType)}`;
 }
 
 function extractSqlState(error: Error): string | undefined {
@@ -69,7 +87,7 @@ function toColumns(
   }
   return metadata.map((column) => ({
     name: column.columnDisplayName ?? column.columnName ?? "",
-    typeName: typeName(column.dataType),
+    typeName: typeName(column),
   }));
 }
 

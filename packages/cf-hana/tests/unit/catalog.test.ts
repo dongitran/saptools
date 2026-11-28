@@ -107,6 +107,52 @@ describe("catalog", () => {
     ]);
   });
 
+  it("lists the columns of a view, which SYS.TABLE_COLUMNS does not describe", async () => {
+    const driver = new FakeHanaDriver((sql, params) => {
+      // Mirrors HANA: only SYS.VIEW_COLUMNS knows a view's columns.
+      const viewLookup = sql.includes("SYS.VIEW_COLUMNS") && params.includes("ORDER_VIEW");
+      return {
+        rows: viewLookup
+          ? [
+              {
+                COLUMN_NAME: "ID",
+                DATA_TYPE_NAME: "INTEGER",
+                LENGTH: 10,
+                SCALE: 0,
+                IS_NULLABLE: "FALSE",
+                POSITION: 1,
+              },
+              {
+                COLUMN_NAME: "IS_OPEN",
+                DATA_TYPE_NAME: "BOOLEAN",
+                LENGTH: 2,
+                SCALE: null,
+                IS_NULLABLE: "TRUE",
+                POSITION: 2,
+              },
+            ]
+          : [],
+        columns: [],
+      };
+    });
+    const connection = await Connection.open(driver, sampleConnectionConfig());
+
+    await expect(listColumns(connection, "APP", "ORDER_VIEW")).resolves.toEqual([
+      { name: "ID", dataType: "INTEGER", length: 10, scale: 0, nullable: false, position: 1 },
+      {
+        name: "IS_OPEN",
+        dataType: "BOOLEAN",
+        length: 2,
+        scale: undefined,
+        nullable: true,
+        position: 2,
+      },
+    ]);
+    const call = driver.connections[0]?.execCalls[0];
+    expect(call?.sql).toContain("SYS.TABLE_COLUMNS");
+    expect(call?.params).toEqual(["APP", "ORDER_VIEW", "APP", "ORDER_VIEW"]);
+  });
+
   it("describes a table together with its columns", async () => {
     const { connection } = await openCatalogConnection();
     const description = await describeTable(connection, "APP", "ORDERS");

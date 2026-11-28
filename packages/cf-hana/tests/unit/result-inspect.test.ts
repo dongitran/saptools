@@ -131,6 +131,53 @@ describe("saved result inspection", () => {
     ]);
   });
 
+  it("resolves a JSON Pointer inside a text LOB buffer", () => {
+    const value = Buffer.from('{"service":"core","context":{"tenant":"t-1"}}', "utf8");
+
+    expect(inspectJsonCell(value, "/context", 128, "NCLOB")).toEqual([
+      { path: "/context/tenant", type: "string", value: "t-1" },
+    ]);
+    expect(inspectJsonCell(value, "/service", 128, "CLOB")).toEqual([
+      { path: "/service", type: "string", value: "core" },
+    ]);
+  });
+
+  it("reports a JSON member once when both its key and its value match", () => {
+    const base = session();
+    const matches = searchResultSession(
+      {
+        ...base,
+        result: {
+          ...base.result,
+          rows: [{ PAYLOAD: '{"event":"orders/event/created","other":"x"}' }],
+          columns: [{ name: "PAYLOAD", typeName: "NVARCHAR" }],
+          rowCount: 1,
+        },
+      },
+      "event",
+      { limit: 10 },
+    );
+
+    expect(matches).toEqual([
+      { row: 1, column: "PAYLOAD", path: "/event", preview: "orders/event/created" },
+    ]);
+  });
+
+  it("keeps RFC 6901 meaning for '/' and explains how to address the whole document", () => {
+    expect(inspectJsonCell('{"":"empty key"}', "/", 128)).toEqual([
+      { path: "/", type: "string", value: "empty key" },
+    ]);
+    expect(() => inspectJsonCell('{"a":1}', "/", 128)).toThrow(
+      'JSON Pointer path "/" not found; "/" names the member with an empty key - use an empty --path "" for the whole document',
+    );
+  });
+
+  it("still refuses a JSON Pointer into a binary buffer", () => {
+    expect(() => inspectJsonCell(Buffer.from('{"a":1}', "utf8"), "/a", 128, "BLOB")).toThrow(
+      "JSON Pointer requires a text cell",
+    );
+  });
+
   it("supports escaped JSON Pointer tokens", () => {
     const rows = inspectJsonCell('{"a/b":{"m~n":"value"}}', "/a~1b/m~0n", 128);
 

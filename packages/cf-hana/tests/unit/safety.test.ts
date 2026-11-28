@@ -1,8 +1,16 @@
+// cspell:words arraywrap NOWAIT
 import { performance } from "node:perf_hooks";
 
 import { describe, expect, it } from "vitest";
 
-import { applyAutoLimit, evaluateGuard, inspectStatement } from "../../src/safety.js";
+import { DestructiveStatementError, ReadOnlyViolationError } from "../../src/errors.js";
+import {
+  applyAutoLimit,
+  assertGuardAllows,
+  evaluateGuard,
+  inspectStatement,
+  skipsAutoLimitForDocument,
+} from "../../src/safety.js";
 
 describe("inspectStatement", () => {
   it("flags DROP/TRUNCATE/ALTER as destructive DDL", () => {
@@ -564,6 +572,32 @@ describe("evaluateGuard", () => {
   });
 });
 
+describe("assertGuardAllows", () => {
+  it("throws a read-only violation for a write in read-only mode", () => {
+    expect(() => {
+      assertGuardAllows("UPDATE T SET A = 1 WHERE ID = 2", { readOnly: true, allowDestructive: false });
+    }).toThrow(ReadOnlyViolationError);
+  });
+
+  it("throws a destructive-statement error for an unscoped write or a smuggled second statement", () => {
+    expect(() => {
+      assertGuardAllows("DELETE FROM T", { readOnly: false, allowDestructive: false });
+    }).toThrow(DestructiveStatementError);
+    expect(() => {
+      assertGuardAllows("DELETE FROM T WHERE ID = 1; DROP TABLE U", {
+        readOnly: false,
+        allowDestructive: true,
+      });
+    }).toThrow(DestructiveStatementError);
+  });
+
+  it("returns quietly for an allowed statement", () => {
+    expect(() => {
+      assertGuardAllows("SELECT * FROM T", { readOnly: true, allowDestructive: false });
+    }).not.toThrow();
+  });
+});
+
 describe("applyAutoLimit", () => {
   it("appends LIMIT to a bare SELECT", () => {
     expect(applyAutoLimit("SELECT * FROM T", 100)).toEqual({
@@ -610,11 +644,100 @@ describe("applyAutoLimit", () => {
     });
   });
 
+  it.each([
+    ["SELECT ID FROM T WITH HINT(IGNORE_PLAN_CACHE)", "SELECT ID FROM T LIMIT 101 WITH HINT(IGNORE_PLAN_CACHE)"],
+    ["SELECT ID FROM T WITH HINT (NO_CS_JOIN);", "SELECT ID FROM T LIMIT 101 WITH HINT (NO_CS_JOIN);"],
+    ["SELECT ID FROM T FOR UPDATE", "SELECT ID FROM T LIMIT 101 FOR UPDATE"],
+    ["SELECT ID FROM T FOR UPDATE NOWAIT", "SELECT ID FROM T LIMIT 101 FOR UPDATE NOWAIT"],
+    ["SELECT ID FROM T FOR SHARE LOCK", "SELECT ID FROM T LIMIT 101 FOR SHARE LOCK"],
+    [
+      "SELECT ID FROM T FOR UPDATE WITH HINT(IGNORE_PLAN_CACHE)",
+      "SELECT ID FROM T LIMIT 101 FOR UPDATE WITH HINT(IGNORE_PLAN_CACHE)",
+    ],
+    ["SELECT ID FROM T -- note\nFOR UPDATE", "SELECT ID FROM T -- note\nLIMIT 101 FOR UPDATE"],
+    ["SELECT ID FROM (SELECT ID FROM T)FOR UPDATE", "SELECT ID FROM (SELECT ID FROM T) LIMIT 101 FOR UPDATE"],
+  ])("places LIMIT before the trailing clause of %s", (sql, expected) => {
+    expect(applyAutoLimit(sql, 100)).toEqual({ sql: expected, applied: true, requestedLimit: 100 });
+  });
+
+  it.each([
+    "SELECT ID FROM T FOR JSON",
+    "select id from t for xml",
+    "SELECT ID FROM T FOR JSON ('arraywrap'='no')",
+    "WITH A AS (SELECT ID FROM T) SELECT * FROM A FOR XML",
+  ])("leaves a FOR JSON/FOR XML document uncapped, since a LIMIT would cut rows inside it: %s", (sql) => {
+    expect(applyAutoLimit(sql, 100)).toEqual({ sql, applied: false });
+  });
+
+  it.each([
+    ["SELECT * FROM T -- c1\n-- c2", "SELECT * FROM T LIMIT 101 -- c1\n-- c2"],
+    ["SELECT * FROM T /* a */ -- b", "SELECT * FROM T LIMIT 101 /* a */ -- b"],
+    ["SELECT * FROM T; -- a;b\n;", "SELECT * FROM T LIMIT 101 -- a;b"],
+    ['SELECT * FROM "T"', 'SELECT * FROM "T" LIMIT 101'],
+    ["SELECT '--' AS DASHES FROM T", "SELECT '--' AS DASHES FROM T LIMIT 101"],
+  ])("keeps the LIMIT outside every trailing comment: %s", (sql, expected) => {
+    expect(applyAutoLimit(sql, 100)).toEqual({ sql: expected, applied: true, requestedLimit: 100 });
+  });
+
+  it.each([
+    "SELECT ID FROM T WHERE ID IN (SELECT ID FROM U LIMIT 1)",
+    "WITH A AS (SELECT TOP 5 ID FROM T) SELECT * FROM A",
+    "SELECT ID FROM T WHERE ID IN (SELECT TOP 4 ID FROM U)",
+    "WITH A AS (SELECT ID FROM T LIMIT 5) SELECT * FROM A",
+    "SELECT ID FROM BIG UNION ALL SELECT TOP 1 ID FROM SMALL",
+    "SELECT TOP 1 ID FROM SMALL UNION ALL SELECT ID FROM BIG",
+    "SELECT TOP 1 ID FROM A EXCEPT SELECT ID FROM B",
+    "SELECT TOP 1 ID FROM A INTERSECT SELECT ID FROM B",
+    "SELECT TOP 1 ID FROM A MINUS SELECT ID FROM B",
+  ])("still caps the outer query when only a nested query or one branch limits rows: %s", (sql) => {
+    expect(applyAutoLimit(sql, 100)).toEqual({
+      sql: `${sql} LIMIT 101`,
+      applied: true,
+      requestedLimit: 100,
+    });
+  });
+
+  it.each([
+    "SELECT TOP 5 ID FROM T",
+    "select top 5 distinct id from t",
+    "SELECT TOP ? ID FROM T",
+    "SELECT 1 FROM DUMMY UNION ALL SELECT 2 FROM DUMMY LIMIT 1",
+    "WITH A AS (SELECT ID FROM T) SELECT TOP 3 * FROM A",
+    "WITH A AS (SELECT 1 AS X FROM DUMMY UNION ALL SELECT 2 FROM DUMMY) SELECT TOP 1 X FROM A",
+    "SELECT ID FROM T LIMIT 5 WITH HINT(IGNORE_PLAN_CACHE)",
+  ])("respects a row cap the caller already wrote at the top level: %s", (sql) => {
+    expect(applyAutoLimit(sql, 100)).toEqual({ sql, applied: false });
+  });
+
+  it.each([
+    "WITH HINT AS (SELECT 1 AS X FROM DUMMY) SELECT X FROM HINT",
+    "SELECT 'FOR UPDATE' AS NOTE, \"WITH HINT\" FROM T",
+    "SELECT SUBSTRING(NOTE FROM 1 FOR 3) FROM T",
+  ])("does not mistake clause-like text elsewhere for a trailing clause: %s", (sql) => {
+    expect(applyAutoLimit(sql, 100).sql).toBe(`${sql} LIMIT 101`);
+  });
+
   it("does not limit non-SELECT statements", () => {
     expect(applyAutoLimit("INSERT INTO T VALUES (1)", 100).applied).toBe(false);
   });
 
   it("is disabled when the limit is false", () => {
     expect(applyAutoLimit("SELECT * FROM T", false).applied).toBe(false);
+  });
+});
+
+describe("skipsAutoLimitForDocument", () => {
+  it.each([
+    ["SELECT ID FROM T FOR JSON", true],
+    ["select id from t for xml", true],
+    ["WITH A AS (SELECT ID FROM T) SELECT * FROM A FOR JSON", true],
+    ["SELECT ID FROM T LIMIT 5 FOR JSON", false],
+    ["SELECT TOP 5 ID FROM T FOR XML", false],
+    ["SELECT ID FROM T FOR UPDATE", false],
+    ["SELECT 'FOR JSON' AS NOTE FROM T", false],
+    ["SELECT ID FROM T", false],
+    ["INSERT INTO T VALUES (1)", false],
+  ])("reports whether %s runs uncapped because it builds a document", (sql, expected) => {
+    expect(skipsAutoLimitForDocument(sql)).toBe(expected);
   });
 });
