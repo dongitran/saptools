@@ -63,6 +63,9 @@ cf-hana result search q7f3a9c2b "ready"
 cf-hana result export q7f3a9c2b --row 1 --column CONTENT --output content.txt
 ```
 
+`--path` reads JSON in text cells, including `NCLOB`/`CLOB`; use `--path ""` for the
+whole document (`/` means a member with an empty key).
+
 Use `query` for explicit writes; there is no separate `update` command. Do not pass `--read-only` for writes:
 
 ```bash
@@ -74,7 +77,9 @@ The CLI backs up `UPDATE`, `UPSERT`, `REPLACE`, matched `MERGE`, and `DELETE`
 pre-images before executing. One of those writes is refused if its required
 pre-image cannot be derived or stored, even with `--allow-destructive`.
 
-Use `tables` and `columns` for schema discovery. Use `json-compact` for flat name lists:
+Use `tables` and `columns` for schema discovery; `columns` describes tables and views.
+Schema and object names are case-sensitive as stored (usually upper case); an empty
+listing prints a stderr note with a did-you-mean. Use `json-compact` for flat name lists:
 
 ```bash
 cf-hana tables eu10/example-org/space-demo/app-demo APP_SCHEMA --format json
@@ -133,3 +138,7 @@ from a prior command in this session to need a tunnel, pass `--tunnel` to
 skip the direct attempt and its connect-timeout cost. If every candidate app
 fails too, the original connection error is preserved unchanged; do not
 retry with a different selector without checking with the user first.
+
+If a short `--timeout` expires while the host still accepts TCP connections,
+the CLI says so and skips the tunnel; raise `--timeout` (the handshake needs a
+few seconds from distant regions) rather than adding `--tunnel`.

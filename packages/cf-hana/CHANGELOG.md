@@ -1,6 +1,57 @@
 # Changelog
 
-<!-- cspell:words VARCHAR -->
+<!-- cspell:words SMALLDECIMAL VARCHAR -->
+
+## Unreleased
+
+Every item below was reproduced against a live SAP HANA Cloud 4.00 database before it was fixed.
+
+### Fixed
+
+- `columns` now lists the columns of a view. It read only `SYS.TABLE_COLUMNS`, so for a view (most CAP
+  entities are exposed as views) it printed `(0 row(s) affected)`. The same lookup feeds the
+  invalid-column hint, which therefore never fired for a query against a view either.
+- Missing table and view hints work against HANA Cloud. Error 259 there reads `invalid table name:
+  Could not find table/view <name> in schema <schema>`, and the name extractor took the word `Could`
+  as the object name, so no `Did you mean:` list was ever printed.
+- The LOB hint fires for HANA Cloud's wording: error 264 `invalid datatype: "<column>" LOB type in
+  ORDER BY clause` (also `GROUP BY` and `distinct select`). Only the older 266/274 wording was matched.
+- `BOOLEAN` columns come back as `true`/`false`. hdb negotiates a data format in which the server sends
+  `BOOLEAN` with the `TINYINT` type code, so the 0.3.5 normalization (keyed on a `BOOLEAN` type name)
+  never ran against a real database. The driver now tells them apart by column length: a genuine
+  `TINYINT` always reports 3, a `BOOLEAN` 5 (columns, functions) or 1 (literals).
+- Floating `DECIMAL` values (CDS `Decimal` without precision, `SMALLDECIMAL`) are printed as plain
+  decimal text: `80`, `0.5`, `-42.75` instead of hdb's `8e+1`, `5e-1`, `-4.275e+1`. The rewrite moves
+  the decimal point in the digit string, so no precision is lost; fixed-scale decimals are unchanged.
+- The automatic row cap no longer breaks valid SQL: the `LIMIT` is placed before trailing
+  `FOR UPDATE`, `FOR SHARE LOCK`, `FOR JSON`, `FOR XML`, and `WITH HINT(...)` clauses instead of after
+  them, which HANA rejected as a syntax error.
+- The automatic row cap is no longer switched off by a `LIMIT` or `TOP` inside a subquery or CTE, which
+  caps only that subquery: such a query returned every row with no row-limit notice.
+- `result show --column <c> --path <pointer>` works on `CLOB`/`NCLOB` cells, which the driver returns as
+  bytes; it failed with `JSON Pointer requires a text cell` while `result search` read the same cell.
+  `result search` also reports a JSON member once when both its key and its value match.
+- A `--timeout` shorter than the 15 s tunnel ceiling no longer opens SSH sessions when the database host
+  is reachable. A handshake that outlived the short timeout was classified as lost connectivity, so the
+  fallback tried `cf ssh` through the target app and then through other apps in the space before
+  reporting the same timeout about 27 s later. cf-hana now checks whether the host accepts a plain TCP
+  connection first and, if it does, reports the timeout with a note to raise `--timeout`.
+
+### Changed
+
+- `query` refuses a statement that `--read-only`, the destructive-statement guard, or the `?`
+  parameter count would reject before resolving bindings or opening a database session.
+- Binding selection errors name the CLI flags (`--binding <name>`, `--binding-index <n>`) and list the
+  available binding names or the valid index range.
+- `info` prints the selected `binding` and, when the app has several, all binding names.
+- An empty `tables` or `columns` listing keeps its header instead of printing `(0 row(s) affected)`,
+  and stderr says nothing was found, with a did-you-mean when a schema or object differs only in case.
+- `ping` prints the round trip of a statement on an open connection, followed by the time of the
+  first statement, which includes opening the connection; the single number it printed before was
+  mostly connection setup. Its `SELECT 1 FROM DUMMY` is no longer recorded in SQL history, like other
+  helper SQL. New `HanaClient.ping()`.
+- `result show --path /` explains that `/` names the member with an empty key and that `--path ""`
+  addresses the whole document.
 
 ## 0.7.0
 

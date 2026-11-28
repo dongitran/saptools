@@ -1,3 +1,5 @@
+<!-- cspell:words SMALLDECIMAL -->
+
 # @saptools/cf-hana
 
 > Run SQL directly against SAP HANA Cloud databases bound to a Cloud Foundry app — addressed by a `region/org/space/app` selector.
@@ -21,8 +23,10 @@ password re-authentication.
 - **Transactions** — `transaction(work)` commits on success, rolls back on throw.
 - **Query-builder shorthands** — `selectFrom`, `count`, `insertInto`, `update`,
   `deleteFrom` — query a table by name without writing SQL.
-- **Schema introspection** — list schemas, tables, and columns.
+- **Schema introspection** — list schemas, tables, and the columns of a table or view.
 - **Table-name recovery** — failed CLI queries for missing tables/views show nearby schema-local suggestions on stderr.
+- **Faithful values** — `BOOLEAN` columns come back as `true`/`false`, and floating
+  `DECIMAL`/`SMALLDECIMAL` values as plain decimal text (`80`, not `8e+1`).
 - **Privilege recovery** — HANA error 258 identifies the active schema,
   technical user, binding, and any sibling bindings worth trying explicitly.
 - **Local SQL history** — direct SQL calls are appended to dated JSONL files
@@ -125,12 +129,23 @@ region is unconfirmed instead of presenting `current/...` as a usable pin.
 ```
 cf-hana query   <selector> <sql>            Run a single SQL statement
 cf-hana tables  <selector> [schema]         List tables in a schema
-cf-hana columns <selector> <schema.table>   List the columns of a table
+cf-hana columns <selector> <schema.table>   List the columns of a table or view
 cf-hana count   <selector> <schema.table>   Count rows in a table
 cf-hana ping    <selector>                  Connect and measure round-trip latency
 cf-hana info    <selector>                  Print the resolved connection metadata
 cf-hana result  <command>                   Inspect saved query refs
 ```
+
+`ping` prints the round trip of a statement on an already open connection, then the
+time of the first statement, which also opened the connection:
+`OK  <host>  schema=<schema>  <round-trip>ms  (first query incl. connect: <n>ms)`.
+`info` also prints the selected `binding` and, when the app has several, every
+binding name. Schema and table names are matched exactly as stored (HANA upper-cases
+only unquoted SQL identifiers); an empty `tables` or `columns` listing keeps its
+header and adds a stderr note, with a did-you-mean when the name differs only in case.
+
+Statements that `--read-only`, the destructive-statement guard, or the `?` parameter
+count would refuse are rejected before any Cloud Foundry lookup or database session.
 
 Common options: `--refresh` (deprecated compatibility flag; binding discovery is already live), `--role <runtime|hdi>`, `--binding <name>` /
 `--binding-index <n>`, `--timeout <ms>`, `--read-only`, `--allow-destructive`,
@@ -219,6 +234,10 @@ cf-hana result prune
 cf-hana result clear
 ```
 
+`--path` takes an RFC 6901 JSON Pointer into JSON stored in a text cell, including
+`CLOB`/`NCLOB` columns (CAP `LargeString`); `--path ""` addresses the whole document,
+while `/` names a member whose key is empty.
+
 `--save` is available only for `SELECT` and `WITH` statements and remains a
 hard failure if the result cannot be stored. The programmatic API keeps
 returning full-fidelity `QueryResult` values and does not write result refs.
@@ -282,7 +301,7 @@ query error and simply omits suggestions.
 | `connect(selector, options?)` | Open a reusable, pooled `HanaClient`. |
 | `query(selector, sql, params?, options?)` | One-shot: connect, query, close. |
 | `withConnection(selector, work, options?)` | Run `work` with a client that auto-closes. |
-| `HanaClient` | `query`, `execute`, `backupWriteStatement`, `selectFrom`, `count`, `insertInto`, `update`, `deleteFrom`, `transaction`, `listSchemas`, `listTables`, `listCatalogObjects`, `listColumns`, `explain`, `close`. |
+| `HanaClient` | `query`, `execute`, `backupWriteStatement`, `selectFrom`, `count`, `insertInto`, `update`, `deleteFrom`, `transaction`, `listSchemas`, `listTables`, `listCatalogObjects`, `listColumns`, `explain`, `ping`, `close`. |
 | `createDriver`, `formatResult`, `build*` | Lower-level building blocks. |
 
 `ConnectOptions` highlights: `role` (`runtime` | `hdi`), `bindingName` /
@@ -419,9 +438,12 @@ mode `0600`.
   leading with any keyword this guard's classifier does not recognize is
   already treated as non-destructive regardless of any routine/trigger
   wrapper.
-- **Auto-limit** appends a `LIMIT` to bare `SELECT` statements (default 100);
-  `QueryResult.truncated` reports when it clipped the result. Disable with
-  `autoLimit: false` / `--no-auto-limit`.
+- **Auto-limit** adds a `LIMIT` to a `SELECT` whose own top-level clauses do not
+  already cap the returned rows (default 100); a `LIMIT` or `TOP` inside a subquery
+  or CTE does not count. The `LIMIT` goes before trailing `FOR UPDATE`,
+  `FOR SHARE LOCK`, `FOR JSON`, `FOR XML`, and `WITH HINT(...)` clauses, where HANA
+  requires it. `QueryResult.truncated` reports when it clipped the result. Disable
+  with `autoLimit: false` / `--no-auto-limit`.
 
 The guard is a convenience, not a security control: always pass values as bound
 parameters.
@@ -476,6 +498,14 @@ connection would otherwise consume its entire configured timeout before the
 tunnel path got a chance at all. This only ever shortens an
 otherwise-hanging attempt; it never affects a host that refuses quickly, or
 a configured timeout that is already shorter.
+
+A configured timeout below that ceiling (for example `--timeout 300`) can run
+out during the TLS and HANA handshake of a host that is perfectly reachable;
+a tunnel cannot speed that up. So when such a shortened direct attempt times
+out, `cf-hana` first checks whether the host accepts a plain TCP connection
+(up to 3s). If it does, the timeout is reported as-is with a stderr note to
+raise `--timeout`, and no SSH session is opened; if it does not, the tunnel
+fallback runs as before.
 
 `cf-hana` also disables SAP HANA Cloud's reactive mid-auth redirect (used
 for per-node/pod locality routing) on every connection, direct or tunneled:
