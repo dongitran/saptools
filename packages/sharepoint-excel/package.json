@@ -56,7 +56,7 @@
     "url": "https://github.com/dongitran/saptools/issues"
   },
   "dependencies": {
-    "@napi-rs/keyring": "^1.3.0",
+    "@napi-rs/keyring": "^2.1.2",
     "commander": "^13.0.0",
     "exceljs": "^4.4.0",
     "zod": "^4.4.3"
