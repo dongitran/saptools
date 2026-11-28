@@ -12,6 +12,9 @@ const DECIMAL = 5;
 const REAL = 6;
 const DOUBLE = 7;
 const NVARCHAR = 11;
+const DATE = 14;
+const TIME = 15;
+const TIMESTAMP = 16;
 const INPUT = 1;
 const IN_OUT = 2;
 const OUTPUT = 4;
@@ -103,6 +106,23 @@ describe("bindParameters", () => {
     const date = new Date(0);
     expect(bindParameters(["0.7", "1.50", null, true, buffer, date], inputs(NVARCHAR, DECIMAL, INTEGER, INTEGER, INTEGER, INTEGER))).toEqual(
       ["0.7", "1.50", null, true, buffer, date],
+    );
+  });
+
+  it("binds a Date as the text hdb accepts for the placeholder's date or time type, in UTC", () => {
+    const at = new Date("2026-09-18T17:14:28.021Z");
+
+    expect(bindParameters([at, at, at, at], inputs(TIMESTAMP, DATE, TIME, NVARCHAR))).toEqual([
+      "2026-09-18T17:14:28.021Z",
+      "2026-09-18",
+      "17:14:28.021",
+      "2026-09-18T17:14:28.021Z",
+    ]);
+  });
+
+  it("refuses an invalid Date", () => {
+    expect(bindError(() => bindParameters([new Date(Number.NaN)], inputs(TIMESTAMP))).message).toBe(
+      "Parameter 1 must be a valid date for a TIMESTAMP placeholder; received Invalid Date",
     );
   });
 

@@ -30,6 +30,38 @@ describe("buildSelect", () => {
     );
     expect(built.params).toEqual([]);
   });
+
+  it("filters a null value with IS NULL, since = NULL never matches", () => {
+    expect(buildSelect({ schema: "APP", table: "ORDERS", where: { TASK: null, STATUS: "OPEN" } })).toEqual({
+      sql: 'SELECT * FROM "APP"."ORDERS" WHERE "TASK" IS NULL AND "STATUS" = ?',
+      params: ["OPEN"],
+    });
+    expect(buildCount({ schema: "APP", table: "ORDERS", where: { TASK: null } }).sql).toBe(
+      'SELECT COUNT(*) AS "COUNT" FROM "APP"."ORDERS" WHERE "TASK" IS NULL',
+    );
+    expect(buildDelete("APP", "ORDERS", { TASK: null })).toEqual({
+      sql: 'DELETE FROM "APP"."ORDERS" WHERE "TASK" IS NULL',
+      params: [],
+    });
+  });
+
+  it.each([
+    [{ limit: Number.NaN }, "limit must be a whole number of 0 or more; received NaN"],
+    [{ limit: -1 }, "limit must be a whole number of 0 or more; received -1"],
+    [{ limit: 2.5 }, "limit must be a whole number of 0 or more; received 2.5"],
+    [{ limit: 10, offset: -5 }, "offset must be a whole number of 0 or more; received -5"],
+    [{ offset: 60 }, "offset needs a limit: HANA accepts OFFSET only after LIMIT"],
+  ])("refuses the paging values %j instead of pasting them into the SQL", (paging, message) => {
+    expect(() => buildSelect({ schema: "APP", table: "ORDERS", ...paging })).toThrow(message);
+  });
+
+  it("refuses a limit given as text, which would otherwise be pasted into the SQL", () => {
+    const limit = "1 UNION ALL SELECT PASSWORD FROM USERS" as unknown as number;
+
+    expect(() => buildSelect({ schema: "APP", table: "ORDERS", limit })).toThrow(
+      'limit must be a whole number of 0 or more; received "1 UNION ALL SELECT PASSWORD FROM USERS"',
+    );
+  });
 });
 
 describe("buildCount", () => {

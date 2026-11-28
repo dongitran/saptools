@@ -15,11 +15,27 @@ function buildWhere(where: Readonly<Record<string, SqlParam>> | undefined): Wher
   if (entries.length === 0) {
     return { clause: "", params: [] };
   }
-  const conditions = entries.map(([column]) => `${quoteIdentifier(column)} = ?`);
+  // `= NULL` is never true in SQL, so a null filter value needs IS NULL.
+  const conditions = entries.map(([column, value]) =>
+    value === null ? `${quoteIdentifier(column)} IS NULL` : `${quoteIdentifier(column)} = ?`,
+  );
   return {
     clause: ` WHERE ${conditions.join(" AND ")}`,
-    params: entries.map(([, value]) => value),
+    params: entries.flatMap(([, value]) => (value === null ? [] : [value])),
   };
+}
+
+/**
+ * LIMIT and OFFSET are written into the SQL text, not bound, so only a
+ * non-negative whole number may reach it; anything else (a string from an
+ * untyped caller, NaN) would be pasted in verbatim.
+ */
+function pagingValue(name: "limit" | "offset", value: unknown): string {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
+    const shown = typeof value === "string" ? JSON.stringify(value) : String(value);
+    throw new QueryError(`${name} must be a whole number of 0 or more; received ${shown}`);
+  }
+  return String(value);
 }
 
 /** Build a parameterized `SELECT` statement from a typed spec. */
@@ -37,10 +53,13 @@ export function buildSelect(spec: SelectSpec): BuiltStatement {
     clauses.push(`ORDER BY ${spec.orderBy.map((column) => quoteIdentifier(column)).join(", ")}`);
   }
   if (spec.limit !== undefined) {
-    clauses.push(`LIMIT ${String(spec.limit)}`);
+    clauses.push(`LIMIT ${pagingValue("limit", spec.limit)}`);
   }
   if (spec.offset !== undefined) {
-    clauses.push(`OFFSET ${String(spec.offset)}`);
+    if (spec.limit === undefined) {
+      throw new QueryError("offset needs a limit: HANA accepts OFFSET only after LIMIT");
+    }
+    clauses.push(`OFFSET ${pagingValue("offset", spec.offset)}`);
   }
 
   return { sql: clauses.join(" "), params: where.params };

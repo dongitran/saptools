@@ -31,6 +31,12 @@ export interface DriverConnection {
   rollback(): Promise<void>;
   close(): Promise<void>;
   isClosed(): boolean;
+  /**
+   * Drop the connection at once, abandoning a running statement. `close()`
+   * waits for that statement first, so a timed-out statement would keep
+   * running on the server; the connection calls this instead when present.
+   */
+  destroy?(): void;
 }
 
 /** A pluggable HANA driver — the seam that isolates the database library. */

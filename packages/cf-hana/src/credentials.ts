@@ -342,6 +342,23 @@ export function toConnectionTarget(
   role: DbUserRole,
 ): SelectedConnectionTarget {
   const credentials = binding.credentials;
+  const label = binding.name === undefined ? "HANA binding" : `HANA binding "${binding.name}"`;
+  const required: readonly (readonly [string, string])[] = [
+    ["host", credentials.host],
+    ["port", credentials.port],
+    ["user", credentials.user],
+    ["password", credentials.password],
+    ["schema", credentials.schema],
+  ];
+  const missing = required.find(([, value]) => value === "");
+  if (missing !== undefined) {
+    throw new CredentialsNotFoundError(`${label} has no ${missing[0]} in its credentials`);
+  }
+  if (role === "hdi" && (credentials.hdiUser === "" || credentials.hdiPassword === "")) {
+    throw new CredentialsNotFoundError(
+      `${label} has no HDI design-time user (hdi_user); leave out --role hdi to connect as its runtime user`,
+    );
+  }
   const port = Number.parseInt(credentials.port, 10);
   if (!Number.isInteger(port) || port <= 0) {
     throw new CfHanaError("CONFIG", `Invalid HANA port in binding: "${credentials.port}"`);

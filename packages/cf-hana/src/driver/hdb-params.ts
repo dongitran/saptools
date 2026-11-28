@@ -26,6 +26,13 @@ const FLOAT_TYPE_NAMES: ReadonlyMap<number, string> = new Map([
   [6, "REAL"],
   [7, "DOUBLE"],
 ]);
+const DATE_TYPE_CODE = 14;
+const TIME_TYPE_CODE = 15;
+const DATE_TYPE_NAMES: ReadonlyMap<number, string> = new Map([
+  [DATE_TYPE_CODE, "DATE"],
+  [TIME_TYPE_CODE, "TIME"],
+  [16, "TIMESTAMP"],
+]);
 const INTEGER_TEXT = /^[+-]?\d+$/;
 const NUMBER_TEXT = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/;
 const MAX_SHOWN_VALUE_LENGTH = 40;
@@ -46,8 +53,9 @@ function article(typeName: string): string {
   return typeName === "INTEGER" ? "an" : "a";
 }
 
-function refuse(position: number, requirement: string, value: string | number): QueryError {
-  return new QueryError(`Parameter ${String(position)} ${requirement}; received ${shownValue(value)}`);
+/** `shown` is the received value as printed: quoted text, a number, or `Invalid Date`. */
+function refuse(position: number, requirement: string, shown: string): QueryError {
+  return new QueryError(`Parameter ${String(position)} ${requirement}; received ${shown}`);
 }
 
 function integerRequirement(type: IntegerType): string {
@@ -61,7 +69,7 @@ function checkRange(value: bigint, type: IntegerType, position: number, shown: s
     throw refuse(
       position,
       `is outside the ${type.name} range ${String(type.min)} to ${String(type.max)}`,
-      shown,
+      shownValue(shown),
     );
   }
 }
@@ -76,7 +84,7 @@ function checkRange(value: bigint, type: IntegerType, position: number, shown: s
 function bindInteger(value: SqlParam, type: IntegerType, position: number): SqlParam {
   if (typeof value === "number") {
     if (!Number.isInteger(value)) {
-      throw refuse(position, integerRequirement(type), value);
+      throw refuse(position, integerRequirement(type), shownValue(value));
     }
     checkRange(BigInt(value), type, position, value);
     return value;
@@ -92,7 +100,7 @@ function bindInteger(value: SqlParam, type: IntegerType, position: number): SqlP
     }
   }
   if (!INTEGER_TEXT.test(text)) {
-    throw refuse(position, integerRequirement(type), value);
+    throw refuse(position, integerRequirement(type), shownValue(value));
   }
   const parsed = BigInt(text);
   checkRange(parsed, type, position, value);
@@ -102,9 +110,27 @@ function bindInteger(value: SqlParam, type: IntegerType, position: number): SqlP
 function bindFloatText(value: string, typeName: string, position: number): string {
   const text = value.trim();
   if (!NUMBER_TEXT.test(text)) {
-    throw refuse(position, `must be a number for a ${typeName} placeholder`, value);
+    throw refuse(position, `must be a number for a ${typeName} placeholder`, shownValue(value));
   }
   return text;
+}
+
+/**
+ * hdb writes date and time placeholders from text only, so a `Date` (a
+ * declared `SqlParam`) failed with "Wrong input for TIMESTAMP type". Bind
+ * it as the UTC text hdb parses: the date part for DATE, the time part for
+ * TIME, and the full ISO timestamp otherwise.
+ */
+function bindDate(value: Date, dataType: number, position: number): string {
+  if (Number.isNaN(value.getTime())) {
+    const typeName = DATE_TYPE_NAMES.get(dataType) ?? "date";
+    throw refuse(position, `must be a valid date for a ${typeName} placeholder`, "Invalid Date");
+  }
+  const iso = value.toISOString();
+  if (dataType === DATE_TYPE_CODE) {
+    return iso.slice(0, 10);
+  }
+  return dataType === TIME_TYPE_CODE ? iso.slice(11, 23) : iso;
 }
 
 function bindParameter(value: SqlParam, dataType: number, position: number): SqlParam {
@@ -116,7 +142,7 @@ function bindParameter(value: SqlParam, dataType: number, position: number): Sql
   if (floatTypeName !== undefined && typeof value === "string") {
     return bindFloatText(value, floatTypeName, position);
   }
-  return value;
+  return value instanceof Date ? bindDate(value, dataType, position) : value;
 }
 
 /**

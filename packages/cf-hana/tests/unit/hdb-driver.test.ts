@@ -1,4 +1,4 @@
-// cspell:words SECONDDATE
+// cspell:words SECONDDATE CESU
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { DriverConnectParams, DriverConnection } from "../../src/driver/types.js";
@@ -44,6 +44,7 @@ interface MockClient {
   rollback(callback: (error: Error | null) => void): void;
   disconnect(callback: (error: Error | null) => void): MockClient;
   close(): void;
+  destroy(): void;
   on(event: string, listener: (...args: unknown[]) => void): MockClient;
   emit(event: string, ...args: unknown[]): void;
 }
@@ -63,6 +64,10 @@ interface HdbMockState {
   execCalls: { readonly values: readonly unknown[]; readonly options: MockExecOptions }[];
   /** Leave statements running forever, as hdb does when its socket closes mid-reply. */
   execHangs?: boolean;
+  /** Hold the login back until the test finishes it through `pendingConnect`. */
+  connectDelayed?: boolean;
+  pendingConnect?: (error: Error | null) => void;
+  destroyCount?: number;
 }
 
 const connectParams: DriverConnectParams = {
@@ -122,6 +127,10 @@ function createMockClient(state: HdbMockState): MockClient {
       }
     },
     connect(callback): MockClient {
+      if (state.connectDelayed === true) {
+        state.pendingConnect = callback;
+        return client;
+      }
       client.readyState = "connected";
       callback(null);
       return client;
@@ -157,6 +166,11 @@ function createMockClient(state: HdbMockState): MockClient {
       state.closeCount += 1;
       client.readyState = "closed";
       client.emit("close", false);
+    },
+    destroy(): void {
+      state.destroyCount = (state.destroyCount ?? 0) + 1;
+      client.readyState = "closed";
+      client.emit("close", true);
     },
   };
   return client;
@@ -402,6 +416,33 @@ describe("hdb driver", () => {
 
     await expect(connection.close()).resolves.toBeUndefined();
     expect(connection.isClosed()).toBe(true);
+  });
+
+  it("drops the socket at once on destroy, without waiting for the running statement", async () => {
+    const state = mockState({ execHangs: true });
+    const connection = await openMockConnection(state);
+    const running = connection.exec("SELECT ID FROM T", []);
+
+    connection.destroy?.();
+
+    expect(state.destroyCount).toBe(1);
+    expect(state.disconnectCount).toBe(0);
+    expect(connection.isClosed()).toBe(true);
+    void running.catch(() => undefined);
+  });
+
+  it("closes a login that completes after the connect timeout gave up on it", async () => {
+    const state = mockState({ connectDelayed: true });
+    mockHdbLibrary(state);
+    const { createHdbDriver } = await import("../../src/driver/hdb.js");
+
+    await expect(createHdbDriver().connect({ ...connectParams, connectTimeoutMs: 5 })).rejects.toMatchObject({
+      code: "TIMEOUT",
+    });
+    const closesAtTimeout = state.closeCount;
+    state.pendingConnect?.(null);
+
+    expect(state.closeCount).toBe(closesAtTimeout + 1);
   });
 
   it("returns NCLOB text that HANA sent as CESU-8 as UTF-8 bytes", async () => {

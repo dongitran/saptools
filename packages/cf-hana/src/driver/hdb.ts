@@ -189,6 +189,11 @@ class HdbConnection implements DriverConnection {
     this.client.close();
   }
 
+  destroy(): void {
+    this.closed = true;
+    this.client.destroy();
+  }
+
   isClosed(): boolean {
     return (
       this.closed ||
@@ -281,6 +286,11 @@ function openClient(client: HdbClient, timeoutMs: number): Promise<void> {
     timer.unref();
     client.connect((error) => {
       if (settled) {
+        // The login finished after the timeout gave up on it. Nothing will
+        // use this session, and left open it would keep the process alive.
+        if (!error) {
+          client.close();
+        }
         return;
       }
       settled = true;
