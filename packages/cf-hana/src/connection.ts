@@ -1,8 +1,8 @@
 import type { SapCredentials } from "./config.js";
 import type { DriverConnection, HanaDriver } from "./driver/types.js";
-import { CfHanaError, DestructiveStatementError, ReadOnlyViolationError } from "./errors.js";
+import { CfHanaError } from "./errors.js";
 import { normalizeResultRows } from "./result-normalize.js";
-import { applyAutoLimit, evaluateGuard } from "./safety.js";
+import { applyAutoLimit, assertGuardAllows } from "./safety.js";
 import { assertParamArity, classifyStatement } from "./statements.js";
 import { connectWithTunnelFallback } from "./tunnel/fallback.js";
 import type {
@@ -206,20 +206,9 @@ export class Connection {
   }
 
   private evaluateSafety(sql: string, options: QueryOptions): void {
-    const decision = evaluateGuard(sql, {
+    assertGuardAllows(sql, {
       readOnly: this.config.readOnly,
       allowDestructive: options.allowDestructive ?? this.config.allowDestructive,
     });
-    if (decision.allowed) {
-      return;
-    }
-    if (decision.violation === "read-only") {
-      throw new ReadOnlyViolationError(
-        decision.reason ?? "read-only mode blocks this statement",
-      );
-    }
-    throw new DestructiveStatementError(
-      decision.reason ?? "destructive statement blocked",
-    );
   }
 }

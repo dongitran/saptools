@@ -1,8 +1,15 @@
+// cspell:words NOWAIT
 import { performance } from "node:perf_hooks";
 
 import { describe, expect, it } from "vitest";
 
-import { applyAutoLimit, evaluateGuard, inspectStatement } from "../../src/safety.js";
+import { DestructiveStatementError, ReadOnlyViolationError } from "../../src/errors.js";
+import {
+  applyAutoLimit,
+  assertGuardAllows,
+  evaluateGuard,
+  inspectStatement,
+} from "../../src/safety.js";
 
 describe("inspectStatement", () => {
   it("flags DROP/TRUNCATE/ALTER as destructive DDL", () => {
@@ -564,6 +571,32 @@ describe("evaluateGuard", () => {
   });
 });
 
+describe("assertGuardAllows", () => {
+  it("throws a read-only violation for a write in read-only mode", () => {
+    expect(() => {
+      assertGuardAllows("UPDATE T SET A = 1 WHERE ID = 2", { readOnly: true, allowDestructive: false });
+    }).toThrow(ReadOnlyViolationError);
+  });
+
+  it("throws a destructive-statement error for an unscoped write or a smuggled second statement", () => {
+    expect(() => {
+      assertGuardAllows("DELETE FROM T", { readOnly: false, allowDestructive: false });
+    }).toThrow(DestructiveStatementError);
+    expect(() => {
+      assertGuardAllows("DELETE FROM T WHERE ID = 1; DROP TABLE U", {
+        readOnly: false,
+        allowDestructive: true,
+      });
+    }).toThrow(DestructiveStatementError);
+  });
+
+  it("returns quietly for an allowed statement", () => {
+    expect(() => {
+      assertGuardAllows("SELECT * FROM T", { readOnly: true, allowDestructive: false });
+    }).not.toThrow();
+  });
+});
+
 describe("applyAutoLimit", () => {
   it("appends LIMIT to a bare SELECT", () => {
     expect(applyAutoLimit("SELECT * FROM T", 100)).toEqual({
@@ -608,6 +641,56 @@ describe("applyAutoLimit", () => {
       applied: true,
       requestedLimit: 100,
     });
+  });
+
+  it.each([
+    ["SELECT ID FROM T WITH HINT(IGNORE_PLAN_CACHE)", "SELECT ID FROM T LIMIT 101 WITH HINT(IGNORE_PLAN_CACHE)"],
+    ["SELECT ID FROM T WITH HINT (NO_CS_JOIN);", "SELECT ID FROM T LIMIT 101 WITH HINT (NO_CS_JOIN);"],
+    ["SELECT ID FROM T FOR UPDATE", "SELECT ID FROM T LIMIT 101 FOR UPDATE"],
+    ["SELECT ID FROM T FOR UPDATE NOWAIT", "SELECT ID FROM T LIMIT 101 FOR UPDATE NOWAIT"],
+    ["SELECT ID FROM T FOR SHARE LOCK", "SELECT ID FROM T LIMIT 101 FOR SHARE LOCK"],
+    ["SELECT ID FROM T FOR JSON", "SELECT ID FROM T LIMIT 101 FOR JSON"],
+    ["select id from t for xml", "select id from t LIMIT 101 for xml"],
+    [
+      "SELECT ID FROM T FOR UPDATE WITH HINT(IGNORE_PLAN_CACHE)",
+      "SELECT ID FROM T LIMIT 101 FOR UPDATE WITH HINT(IGNORE_PLAN_CACHE)",
+    ],
+    ["SELECT ID FROM T -- note\nFOR UPDATE", "SELECT ID FROM T -- note\nLIMIT 101 FOR UPDATE"],
+    ["SELECT ID FROM (SELECT ID FROM T)FOR UPDATE", "SELECT ID FROM (SELECT ID FROM T) LIMIT 101 FOR UPDATE"],
+  ])("places LIMIT before the trailing clause of %s", (sql, expected) => {
+    expect(applyAutoLimit(sql, 100)).toEqual({ sql: expected, applied: true, requestedLimit: 100 });
+  });
+
+  it.each([
+    "SELECT ID FROM T WHERE ID IN (SELECT ID FROM U LIMIT 1)",
+    "WITH A AS (SELECT TOP 5 ID FROM T) SELECT * FROM A",
+    "SELECT ID FROM T WHERE ID IN (SELECT TOP 4 ID FROM U)",
+    "WITH A AS (SELECT ID FROM T LIMIT 5) SELECT * FROM A",
+  ])("still caps the outer query when only a nested query limits rows: %s", (sql) => {
+    expect(applyAutoLimit(sql, 100)).toEqual({
+      sql: `${sql} LIMIT 101`,
+      applied: true,
+      requestedLimit: 100,
+    });
+  });
+
+  it.each([
+    "SELECT TOP 5 ID FROM T",
+    "select top 5 distinct id from t",
+    "SELECT TOP ? ID FROM T",
+    "SELECT 1 FROM DUMMY UNION ALL SELECT 2 FROM DUMMY LIMIT 1",
+    "WITH A AS (SELECT ID FROM T) SELECT TOP 3 * FROM A",
+    "SELECT ID FROM T LIMIT 5 WITH HINT(IGNORE_PLAN_CACHE)",
+  ])("respects a row cap the caller already wrote at the top level: %s", (sql) => {
+    expect(applyAutoLimit(sql, 100)).toEqual({ sql, applied: false });
+  });
+
+  it.each([
+    "WITH HINT AS (SELECT 1 AS X FROM DUMMY) SELECT X FROM HINT",
+    "SELECT 'FOR UPDATE' AS NOTE, \"WITH HINT\" FROM T",
+    "SELECT SUBSTRING(NOTE FROM 1 FOR 3) FROM T",
+  ])("does not mistake clause-like text elsewhere for a trailing clause: %s", (sql) => {
+    expect(applyAutoLimit(sql, 100).sql).toBe(`${sql} LIMIT 101`);
   });
 
   it("does not limit non-SELECT statements", () => {

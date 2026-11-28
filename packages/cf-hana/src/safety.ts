@@ -1,3 +1,5 @@
+import { DestructiveStatementError, ReadOnlyViolationError } from "./errors.js";
+import { isIdentifierChar, skipWhitespace } from "./sql-scan.js";
 import {
   classifyStatement,
   firstKeyword,
@@ -190,19 +192,132 @@ export function evaluateGuard(sql: string, config: GuardConfig): GuardDecision {
   };
 }
 
-/** Append a `LIMIT` clause to a bare SELECT that has no row cap of its own. */
+/** Throw the matching error when the guard refuses `sql` under `config`. */
+export function assertGuardAllows(sql: string, config: GuardConfig): void {
+  const decision = evaluateGuard(sql, config);
+  if (decision.allowed) {
+    return;
+  }
+  if (decision.violation === "read-only") {
+    throw new ReadOnlyViolationError(decision.reason ?? "read-only mode blocks this statement");
+  }
+  throw new DestructiveStatementError(decision.reason ?? "destructive statement blocked");
+}
+
+interface TopLevelWord {
+  readonly word: string;
+  readonly start: number;
+  readonly end: number;
+}
+
+/** Upper-cased words at parenthesis depth 0 of already-masked SQL. */
+function topLevelWords(masked: string): readonly TopLevelWord[] {
+  const words: TopLevelWord[] = [];
+  let depth = 0;
+  let index = 0;
+  while (index < masked.length) {
+    const char = masked.charAt(index);
+    if (char === "(") {
+      depth += 1;
+      index += 1;
+      continue;
+    }
+    if (char === ")") {
+      depth = Math.max(0, depth - 1);
+      index += 1;
+      continue;
+    }
+    if (!isIdentifierChar(char)) {
+      index += 1;
+      continue;
+    }
+    let end = index + 1;
+    while (end < masked.length && isIdentifierChar(masked.charAt(end))) {
+      end += 1;
+    }
+    if (depth === 0) {
+      words.push({ word: masked.slice(index, end).toUpperCase(), start: index, end });
+    }
+    index = end;
+  }
+  return words;
+}
+
+function nextNonSpaceChar(masked: string, start: number): string {
+  return masked.charAt(skipWhitespace(masked, start));
+}
+
+/**
+ * HANA only accepts `TOP` directly after `SELECT` (`SELECT TOP n [DISTINCT]`),
+ * with a number or a `?` parameter. A `LIMIT` or `TOP` inside parentheses caps
+ * only that subquery or CTE, never the rows this statement returns.
+ */
+function hasTopLevelRowCap(masked: string, words: readonly TopLevelWord[]): boolean {
+  return words.some((entry, index) => {
+    if (entry.word === "LIMIT") {
+      return true;
+    }
+    if (entry.word !== "TOP" || words[index - 1]?.word !== "SELECT") {
+      return false;
+    }
+    const next = nextNonSpaceChar(masked, entry.end);
+    return next === "?" || /\d/.test(next);
+  });
+}
+
+/**
+ * HANA requires `LIMIT` before a statement's trailing lock, JSON/XML, and hint
+ * clauses (`... LIMIT 5 FOR UPDATE`, `... LIMIT 5 WITH HINT(...)`); appending it
+ * after them is a syntax error. Only clauses after the main SELECT count, so a
+ * CTE that happens to be named `HINT` is never mistaken for one.
+ */
+function trailingClauseStart(
+  masked: string,
+  words: readonly TopLevelWord[],
+  bodyStart: number,
+): number | undefined {
+  for (let index = 0; index < words.length; index += 1) {
+    const entry = words[index];
+    const next = words[index + 1];
+    if (entry === undefined || next === undefined || entry.start < bodyStart) {
+      continue;
+    }
+    const isLockOrFormat =
+      entry.word === "FOR" && ["UPDATE", "SHARE", "JSON", "XML"].includes(next.word);
+    const isHint =
+      entry.word === "WITH" && next.word === "HINT" && nextNonSpaceChar(masked, next.end) === "(";
+    if (isLockOrFormat || isHint) {
+      return entry.start;
+    }
+  }
+  return undefined;
+}
+
+function insertLimitBefore(sql: string, index: number, limit: number): string {
+  const before = sql.slice(0, index);
+  const separator = before.length === 0 || /\s/.test(before.charAt(before.length - 1)) ? "" : " ";
+  return `${before}${separator}LIMIT ${String(limit)} ${sql.slice(index)}`;
+}
+
+/** Add a `LIMIT` to a SELECT whose returned rows have no cap of their own. */
 export function applyAutoLimit(sql: string, limit: number | false): AutoLimitResult {
   if (limit === false || classifyStatement(sql) !== "select") {
     return { sql, applied: false };
   }
 
-  const stripped = maskIgnoredSqlText(sql);
-  if (/\blimit\b/i.test(stripped) || /\btop\s+\d/i.test(stripped)) {
+  const masked = maskIgnoredSqlText(sql);
+  const words = topLevelWords(masked);
+  if (hasTopLevelRowCap(masked, words)) {
     return { sql, applied: false };
   }
 
+  const bodyStart = firstKeyword(sql) === "WITH" ? (resolveWithStatement(sql)?.index ?? 0) : 0;
+  const clauseStart = trailingClauseStart(masked, words, bodyStart);
   return {
-    sql: appendLimit(sql, limit + 1),
+    sql:
+      clauseStart === undefined
+        ? appendLimit(sql, limit + 1)
+        : insertLimitBefore(sql, clauseStart, limit + 1),
     applied: true,
     requestedLimit: limit,
   };
