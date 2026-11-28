@@ -90,18 +90,25 @@ function parseHierarchicalUrl(raw: string): URL | undefined {
   }
 }
 
+// A value the URL parser rejects (an invalid port, a password containing "?" or "#") keeps only its
+// scheme and its host, read after the last "@"; userinfo and any path, query, or fragment after the
+// host are replaced, because their boundaries cannot be trusted.
+function redactUnparsedEndpoint(raw: string): string {
+  const schemeEnd = raw.indexOf("//");
+  const authorityStart = schemeEnd === -1 ? 0 : schemeEnd + 2;
+  const at = raw.lastIndexOf("@");
+  const hostStart = at >= authorityStart ? at + 1 : authorityStart;
+  const hostLength = raw.slice(hostStart).search(/[/?#]/);
+  const host = hostLength === -1 ? raw.slice(hostStart) : raw.slice(hostStart, hostStart + hostLength);
+  const userinfo = at >= authorityStart ? "<redacted>@" : "";
+  const tail = hostLength === -1 ? "" : "<redacted>";
+  return `${raw.slice(0, authorityStart)}${userinfo}${host}${tail}`;
+}
+
 function redactEndpointUserinfo(raw: string): string {
   const parsed = parseHierarchicalUrl(raw);
   if (parsed === undefined) {
-    // Not a URL with a host (for example a password containing "?" or "#" cuts the authority
-    // short): hide everything before the last "@", the usual place for embedded credentials.
-    const at = raw.lastIndexOf("@");
-    if (at === -1) {
-      return raw;
-    }
-    const schemeEnd = raw.indexOf("//");
-    const start = schemeEnd === -1 || schemeEnd > at ? 0 : schemeEnd + 2;
-    return `${raw.slice(0, start)}<redacted>${raw.slice(at)}`;
+    return redactUnparsedEndpoint(raw);
   }
   const userinfo = parsed.username === "" && parsed.password === "" ? "" : "<redacted>@";
   const path = parsed.pathname.length > 1 ? "/<redacted>" : "";

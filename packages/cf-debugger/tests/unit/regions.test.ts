@@ -158,6 +158,8 @@ describe("resolveApiEndpoint", () => {
     ["a password containing #", "https://user:s3cret#value@api.example.com"],
     ["a token in the path", "https://api.example.com/token/s3cret-value"],
     ["scheme-less userinfo", "user:s3cret-value@api.example.com"],
+    ["a query behind an invalid port", "https://api.cf.eu10.hana.ondemand.com:99999?token=s3cret-value"],
+    ["a path behind an invalid port", "https://api.example.com:99999/token/s3cret-value"],
   ])("never echoes embedded credentials when rejecting %s", (_name, endpoint) => {
     let message = "";
     try {
