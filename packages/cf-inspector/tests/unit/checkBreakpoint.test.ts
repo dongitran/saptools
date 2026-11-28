@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { CdpClient } from "../../src/cdp/client.js";
 import { internalsForTesting } from "../../src/cli/commands/checkBreakpoint.js";
 import type { InspectorSession } from "../../src/inspector/types.js";
+import { buildBreakpointUrlRegex, parseRemoteRoot } from "../../src/pathMapper.js";
 
 function sessionWithScript(response: unknown): InspectorSession {
   return {
@@ -50,5 +51,14 @@ describe("breakpoint precheck", () => {
     const session = sessionWithScript({ locations: [] });
     await expect(internalsForTesting.checkSession(session, /missing\.js$/u, 42))
       .resolves.toEqual([]);
+  });
+
+  it("matches scripts the way V8 matches a urlRegex, without the unicode flag", () => {
+    const urlRegex = buildBreakpointUrlRegex({
+      file: "dist/handler.js",
+      remoteRoot: parseRemoteRoot(String.raw`regex:^/home\-vcap/app`),
+    });
+    const matcher = internalsForTesting.compileScriptMatcher(urlRegex);
+    expect(matcher.test("file:///home-vcap/app/dist/handler.js")).toBe(true);
   });
 });

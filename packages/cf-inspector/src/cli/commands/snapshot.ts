@@ -11,7 +11,7 @@ import {
   waitForPause,
 } from "../../inspector/index.js";
 import type { InspectorSession } from "../../inspector/types.js";
-import { parseBreakpointSpec, parseRemoteRoot } from "../../pathMapper.js";
+import { parseBreakpointSpec } from "../../pathMapper.js";
 import { captureSnapshot } from "../../snapshot/capture.js";
 import { DEFAULT_MAX_VALUE_LENGTH } from "../../snapshot/values.js";
 import { CfInspectorError } from "../../types.js";
@@ -25,6 +25,7 @@ import { parsePositiveInt, resolveTargetWithCurrentCfTarget, withSessions } from
 import type { ProgressReporter } from "../target.js";
 import {
   enforceNativeConditionMutationPolicy,
+  parseRemoteRootOption,
   pauseEndedAt,
   roundDurationMs,
   warnOnCaptureMutationRisk,
@@ -97,7 +98,7 @@ function prepareSnapshotCommand(opts: SnapshotCommandOptions, target: Target): P
     setupEvals,
     breakpoints: opts.bp.map((spec) => parseBreakpointSpec(spec)),
     captures: parseCaptureList(opts.capture),
-    remoteRoot: parseRemoteRoot(opts.remoteRoot),
+    remoteRoot: parseRemoteRootOption(opts.remoteRoot),
     timeoutMs: timeoutSec * 1000,
     ...(condition === undefined ? {} : { condition }),
     maxValueLength,

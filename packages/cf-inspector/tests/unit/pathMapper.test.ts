@@ -114,6 +114,48 @@ describe("parseRemoteRoot", () => {
   it("still accepts a normal, non-nested-quantifier regex pattern", () => {
     expect(() => parseRemoteRoot("regex:^/example-root-[a-z]+$")).not.toThrow();
   });
+
+  it("reads a path whose last segment looks like regex flags as a literal path", () => {
+    // An unescaped "/" cannot occur inside a /pattern/flags literal.
+    expect(parseRemoteRoot("/home/vcap/app/node_modules/ms")).toEqual({
+      kind: "literal",
+      value: "/home/vcap/app/node_modules/ms",
+    });
+    expect(parseRemoteRoot("/srv/opt/ui")).toEqual({ kind: "literal", value: "/srv/opt/ui" });
+  });
+
+  it("keeps a slash-delimited regex whose slashes are escaped or inside a class", () => {
+    expect(parseRemoteRoot("/^\\/home\\/vcap\\/app$/i")).toEqual({
+      kind: "regex",
+      pattern: "^\\/home\\/vcap\\/app$",
+      flags: "i",
+    });
+    expect(parseRemoteRoot("/app[/]v2/u")).toEqual({ kind: "regex", pattern: "app[/]v2", flags: "u" });
+  });
+
+  it("rejects a regex that does not compile with INVALID_REMOTE_ROOT", () => {
+    for (const value of ["regex:[unclosed", "regex:(open", "/[unclosed/i"]) {
+      expect(() => parseRemoteRoot(value)).toThrow(expect.objectContaining({ code: "INVALID_REMOTE_ROOT" }));
+    }
+  });
+});
+
+describe("buildBreakpointUrlRegex relative paths", () => {
+  function tailOf(file: string): RegExp {
+    return new RegExp(buildBreakpointUrlRegex({ file, remoteRoot: { kind: "none" } }));
+  }
+
+  it("keeps the leading dot of a directory such as .next", () => {
+    const regex = tailOf(".next/server/page.js");
+    expect(regex.test("file:///app/.next/server/page.js")).toBe(true);
+    expect(regex.test("file:///app/next/server/page.js")).toBe(false);
+  });
+
+  it("still drops ./, ../, and a leading slash", () => {
+    expect(tailOf("./src/handler.ts").test("file:///app/src/handler.js")).toBe(true);
+    expect(tailOf("../lib/util.js").test("file:///app/lib/util.js")).toBe(true);
+    expect(tailOf("/srv/app/src/x.ts").test("file:///srv/app/src/x.js")).toBe(true);
+  });
 });
 
 describe("buildBreakpointUrlRegex", () => {

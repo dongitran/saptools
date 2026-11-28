@@ -2,10 +2,33 @@ import { performance } from "node:perf_hooks";
 import process from "node:process";
 
 import type { InspectorSession } from "../inspector/types.js";
+import { parseRemoteRoot } from "../pathMapper.js";
 import { CfInspectorError } from "../types.js";
-import type { BreakpointHandle, PauseEvent, SnapshotCaptureResult, SnapshotResult } from "../types.js";
+import type {
+  BreakpointHandle,
+  PauseEvent,
+  RemoteRootSetting,
+  SnapshotCaptureResult,
+  SnapshotResult,
+} from "../types.js";
 
 import { looksLikeMutation } from "./captureParser.js";
+
+/**
+ * Parses `--remote-root`, warning when a `/pattern/flags` value carries flags:
+ * V8 matches script URLs case-sensitively and without flags, so they have no
+ * effect.
+ */
+export function parseRemoteRootOption(value: string | undefined): RemoteRootSetting {
+  const setting = parseRemoteRoot(value);
+  if (setting.kind === "regex" && setting.flags.length > 0) {
+    process.stderr.write(
+      `[cf-inspector] warning: --remote-root regex flags "${setting.flags}" are ignored; ` +
+        "V8 matches script URLs case-sensitively and without flags.\n",
+    );
+  }
+  return setting;
+}
 
 export function warnOnCaptureMutationRisk(
   expressions: readonly string[],

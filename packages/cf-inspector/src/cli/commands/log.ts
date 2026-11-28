@@ -5,15 +5,17 @@ import { validateExpression } from "../../inspector/runtime.js";
 import type { InspectorSession, InspectorSessionGroup } from "../../inspector/types.js";
 import type { LogpointStreamResult } from "../../logpoint/stream.js";
 import { streamLogpoint } from "../../logpoint/stream.js";
-import { parseBreakpointSpec, parseRemoteRoot } from "../../pathMapper.js";
+import { parseBreakpointSpec } from "../../pathMapper.js";
 import { DEFAULT_STREAM_MAX_VALUE_LENGTH } from "../../snapshot/values.js";
 import { CfInspectorError } from "../../types.js";
+import type { RemoteRootSetting } from "../../types.js";
 import type { LogCommandOptions } from "../commandTypes.js";
 import { writeArmedEvent, writeLogEvent } from "../output.js";
 import { isAbortedBy, withTerminationSignal } from "../signals.js";
 import { parsePositiveInt, resolveTargetWithCurrentCfTarget, withSessions } from "../target.js";
 import {
   InitialArmingWarnings,
+  parseRemoteRootOption,
   warnOnBoundBreakpointWithoutHit,
   warnOnMutationRisk,
 } from "../warnings.js";
@@ -21,7 +23,7 @@ import {
 export async function handleLog(opts: LogCommandOptions): Promise<void> {
   const target = await resolveTargetWithCurrentCfTarget(opts);
   const location = parseBreakpointSpec(opts.at);
-  const remoteRoot = parseRemoteRoot(opts.remoteRoot);
+  const remoteRoot = parseRemoteRootOption(opts.remoteRoot);
   const durationSec = parsePositiveInt(opts.duration, "--duration");
   const maxEvents = parsePositiveInt(opts.maxEvents, "--max-events");
   const hitCount = parsePositiveInt(opts.hitCount, "--hit-count");
@@ -72,7 +74,7 @@ export async function handleLog(opts: LogCommandOptions): Promise<void> {
 interface LogGroupOptions {
   readonly location: ReturnType<typeof parseBreakpointSpec>;
   readonly expression: string;
-  readonly remoteRoot: ReturnType<typeof parseRemoteRoot>;
+  readonly remoteRoot: RemoteRootSetting;
   readonly durationMs?: number;
   readonly maxEvents?: number;
   readonly hitCount?: number;
