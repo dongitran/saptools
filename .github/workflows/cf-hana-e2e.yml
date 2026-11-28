@@ -7,6 +7,7 @@ on:
       - main
     paths:
       - "pnpm-lock.yaml"
+      - ".github/actions/setup-cf-cli/**"
       - ".github/workflows/cf-hana-e2e.yml"
       - "packages/cf-hana/package.json"
       - "packages/cf-hana/src/**"
@@ -20,6 +21,7 @@ on:
       - main
     paths:
       - "pnpm-lock.yaml"
+      - ".github/actions/setup-cf-cli/**"
       - ".github/workflows/cf-hana-e2e.yml"
       - "packages/cf-hana/package.json"
       - "packages/cf-hana/src/**"
@@ -42,7 +44,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     if: >-
-      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork == false) &&
+      (github.event_name != 'pull_request' ||
+      (github.event.pull_request.head.repo.fork == false &&
+      github.event.pull_request.user.login != 'dependabot[bot]')) &&
       vars.CF_HANA_E2E_TARGET != ''
     env:
       SAP_EMAIL: ${{ secrets.SAP_EMAIL }}
@@ -72,13 +76,7 @@ jobs:
             exit 1
           fi
 
-      - name: Install Cloud Foundry CLI v8
-        run: |
-          wget -q -O - https://packages.cloudfoundry.org/debian/cli.cloudfoundry.org.key | sudo gpg --dearmor -o /usr/share/keyrings/cli.cloudfoundry.org.gpg
-          echo "deb [signed-by=/usr/share/keyrings/cli.cloudfoundry.org.gpg] https://packages.cloudfoundry.org/debian stable main" | sudo tee /etc/apt/sources.list.d/cloudfoundry-cli.list
-          sudo apt-get update
-          sudo apt-get install -y cf8-cli
-          cf version
+      - uses: ./.github/actions/setup-cf-cli
 
       - name: Build workspace deps and cf-hana
         run: pnpm --filter @saptools/cf-hana... build

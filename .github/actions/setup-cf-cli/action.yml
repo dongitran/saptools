@@ -1,0 +1,15 @@
+# cspell:words mktemp buildx
+name: Setup Cloud Foundry CLI
+description: Install the pinned Cloud Foundry CLI on a Linux x64 runner
+
+runs:
+  using: composite
+  steps:
+    - name: Export CF CLI from its upstream image
+      shell: bash
+      run: |
+        bin_dir="$(mktemp -d "$RUNNER_TEMP/cf-cli.XXXXXX")"
+        docker buildx build --output "type=local,dest=$bin_dir" "$GITHUB_ACTION_PATH"
+        ln -s cf8 "$bin_dir/cf"
+        "$bin_dir/cf" version
+        printf '%s\n' "$bin_dir" >> "$GITHUB_PATH"
