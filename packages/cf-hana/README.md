@@ -131,7 +131,7 @@ cf-hana query   <selector> <sql>            Run a single SQL statement
 cf-hana tables  <selector> [schema]         List tables in a schema
 cf-hana columns <selector> <schema.table>   List the columns of a table or view
 cf-hana count   <selector> <schema.table>   Count rows in a table
-cf-hana ping    <selector>                  Connect and measure round-trip latency
+cf-hana ping    <selector>                  Connect and measure statement latency
 cf-hana info    <selector>                  Print the resolved connection metadata
 cf-hana result  <command>                   Inspect saved query refs
 ```
@@ -446,11 +446,12 @@ mode `0600`.
   or CTE does not count, and neither does a `TOP` in one branch of a `UNION`,
   `INTERSECT`, `EXCEPT`, or `MINUS`; a top-level `LIMIT` does. The `LIMIT` goes
   before trailing `FOR UPDATE`, `FOR SHARE LOCK`, and `WITH HINT(...)` clauses,
-  where HANA requires it, so such a statement locks at most the capped rows. A
-  `FOR JSON` or `FOR XML` statement is left alone: its single result row holds the
-  whole document, and a `LIMIT` would cut rows inside it without any sign of
-  truncation. `QueryResult.truncated` reports when the cap clipped the result.
-  Disable with `autoLimit: false` / `--no-auto-limit`.
+  where HANA requires it, so such a statement locks at most one row more than the
+  cap (the extra row detects truncation). A `FOR JSON` or `FOR XML` statement is
+  left alone: its single result row holds the whole document, and a `LIMIT` would
+  cut rows inside it without any sign of truncation; the CLI says so on stderr.
+  `QueryResult.truncated` reports when the cap clipped the result. Disable with
+  `autoLimit: false` / `--no-auto-limit`.
 
 The guard is a convenience, not a security control: always pass values as bound
 parameters.
@@ -507,11 +508,13 @@ otherwise-hanging attempt; it never affects a host that refuses quickly, or
 a configured timeout that is already shorter.
 
 A timeout you shorten below both the default and that ceiling (for example
-`--timeout 300`) can run out during the HANA handshake of a host that is
-perfectly reachable; a tunnel cannot speed that up. So when such a shortened
-direct attempt times out, `cf-hana` first checks, for up to 3s, whether the host
-completes a TLS handshake verified against the binding's certificate (no data is
-sent). If it does, the timeout is reported as-is with a stderr note, and no SSH
+`--timeout 300`) can run out while a perfectly reachable host is still setting up
+the connection; a tunnel cannot speed that up. So when such a shortened direct
+attempt times out, `cf-hana` first checks, for up to 3s, whether the host
+completes a TLS handshake opened exactly like the driver's own connection: the
+same socket factory, the binding's certificate plus the driver's bundled HANA
+Cloud root certificates, the same SNI and certificate checks, and no application
+data. If it does, the timeout is reported as-is with a stderr note, and no SSH
 session is opened; raise `--timeout` (15000 or more keeps the fallback) or pass
 `--tunnel`. A host that does not complete the handshake — including a proxy or
 firewall that accepts TCP but never answers TLS — gets the tunnel fallback as

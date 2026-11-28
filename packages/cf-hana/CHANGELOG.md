@@ -27,7 +27,7 @@ Every item below was reproduced against a live SAP HANA Cloud 4.00 database befo
   `FOR UPDATE`, `FOR SHARE LOCK`, and `WITH HINT(...)` clauses instead of after them, which HANA
   rejected as a syntax error. `FOR JSON` and `FOR XML` statements are no longer capped at all: their
   single result row holds the whole document, so a `LIMIT` would cut rows inside it with no
-  truncation notice.
+  truncation notice. The CLI says on stderr that such output is not row-capped.
 - The automatic row cap is no longer switched off by a `LIMIT` or `TOP` inside a subquery or CTE, or by
   a `TOP` in one branch of a `UNION`/`INTERSECT`/`EXCEPT`/`MINUS`, each of which caps only its own
   part: such a query returned every row with no row-limit notice. A statement ending in two `--`
@@ -39,15 +39,18 @@ Every item below was reproduced against a live SAP HANA Cloud 4.00 database befo
   is reachable. A handshake that outlived the short timeout was classified as lost connectivity, so the
   fallback tried `cf ssh` through the target app and then through other apps in the space before
   reporting the same timeout about 27 s later. When the caller shortened the timeout, cf-hana now first
-  checks whether the host completes a TLS handshake verified against the binding's certificate and, if
-  it does, reports the timeout with a note to raise `--timeout` or pass `--tunnel`. A host that does not
-  complete the handshake, and any default or longer timeout, keep the tunnel fallback.
+  checks whether the host completes a TLS handshake opened exactly like the driver's own connection
+  (the driver's socket factory, so the binding's certificate plus the driver's bundled HANA Cloud
+  roots, the same SNI and checks) and, if it does, reports the timeout with a note to raise
+  `--timeout` or pass `--tunnel`. A host that does not complete the handshake, and any default or
+  longer timeout, keep the tunnel fallback.
 
 ### Changed
 
 - `query` refuses a statement that the write-backup planner, `--read-only`, the destructive-statement
   guard, or the `?` parameter count would reject before resolving bindings or opening a database
-  session, in the same order the connected flow reports them.
+  session, in the same order the connected flow reports them (a backed-up write is guarded before its
+  full parameter count is checked; any other statement has its count checked first).
 - Binding selection errors name the CLI flags (`--binding <name>`, `--binding-index <n>`) and list the
   available binding names or the valid index range.
 - `info` prints the selected `binding` and, when the app has several, all binding names.

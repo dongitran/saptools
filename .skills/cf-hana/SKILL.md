@@ -131,6 +131,7 @@ current technical user and sibling bindings. Retry with an explicit
 CLI does not retry automatically.
 
 If a query is too broad, add a `WHERE` clause or use `--limit <n>`. Keep `--read-only` enabled unless the user explicitly requests a write.
+`FOR JSON`/`FOR XML` queries are never auto-capped; write `LIMIT <n>` before `FOR JSON`/`FOR XML` to bound the document.
 
 If a direct connection fails (e.g. an IP-allowlisted HANA Cloud instance),
 `cf-hana` automatically retries through an SSH tunnel via another app in the
