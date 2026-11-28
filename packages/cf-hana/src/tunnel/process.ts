@@ -100,9 +100,18 @@ export function probeLocalPort(
   port: number,
   timeoutMs: number = DEFAULT_PORT_PROBE_TIMEOUT_MS,
 ): Promise<boolean> {
+  return probeTcpEndpoint("127.0.0.1", port, timeoutMs);
+}
+
+/**
+ * True once a plain TCP connection to `host:port` opens. No bytes are sent and
+ * the socket is closed immediately; a refused connection, a DNS failure, or no
+ * answer within `timeoutMs` all resolve `false`.
+ */
+export function probeTcpEndpoint(host: string, port: number, timeoutMs: number): Promise<boolean> {
   return new Promise((resolve) => {
     let settled = false;
-    const socket = netConnect({ host: "127.0.0.1", port });
+    const socket = netConnect({ host, port });
     const finish = (result: boolean): void => {
       if (settled) {
         return;

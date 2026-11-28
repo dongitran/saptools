@@ -12,6 +12,7 @@ import {
   allocateLocalPort,
   killTunnelProcess,
   probeLocalPort,
+  probeTcpEndpoint,
   spawnTunnel,
   withScopedCfSession,
 } from "../../src/tunnel/process.js";
@@ -80,6 +81,30 @@ describe("probeLocalPort", () => {
       });
     });
     await expect(probeLocalPort(port)).resolves.toBe(false);
+  });
+});
+
+describe("probeTcpEndpoint", () => {
+  it("resolves true for a host name that accepts the connection and false once nothing listens", async () => {
+    const port = await allocateLocalPort();
+    const { createServer } = await import("node:net");
+    const server = createServer((socket) => {
+      socket.destroy();
+    });
+    await new Promise<void>((resolve) => {
+      server.listen(port, "127.0.0.1", resolve);
+    });
+    await expect(probeTcpEndpoint("localhost", port, 2_000)).resolves.toBe(true);
+    await new Promise<void>((resolve) => {
+      server.close(() => {
+        resolve();
+      });
+    });
+    await expect(probeTcpEndpoint("127.0.0.1", port, 2_000)).resolves.toBe(false);
+  });
+
+  it("resolves false for a host name that does not resolve", async () => {
+    await expect(probeTcpEndpoint("cf-hana-probe.invalid", 443, 2_000)).resolves.toBe(false);
   });
 });
 

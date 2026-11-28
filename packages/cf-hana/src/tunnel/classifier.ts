@@ -26,6 +26,15 @@ function hasOpenConnectionCause(cause: unknown, depth: number): boolean {
   return hasOpenConnectionCause(causeOf(cause), depth + 1);
 }
 
+/** True only for the connect-phase timeout, never the query-phase one that shares its code. */
+export function isConnectTimeoutFailure(error: unknown): boolean {
+  return (
+    error instanceof CfHanaError &&
+    error.code === "TIMEOUT" &&
+    error.message.includes(CONNECT_TIMEOUT_MESSAGE)
+  );
+}
+
 /**
  * True only for a failure to establish the initial HANA socket — never for
  * an authentication, privilege, or query failure (all reached structurally
@@ -37,7 +46,7 @@ export function isConnectivityFailure(error: unknown): boolean {
     return false;
   }
   if (error.code === "TIMEOUT") {
-    return error.message.includes(CONNECT_TIMEOUT_MESSAGE);
+    return isConnectTimeoutFailure(error);
   }
   if (error.code !== "CONNECTION") {
     return false;

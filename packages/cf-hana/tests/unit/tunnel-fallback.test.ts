@@ -461,6 +461,105 @@ describe("connectWithTunnelFallback: direct-connect timeout bound", () => {
   });
 });
 
+describe("connectWithTunnelFallback: shortened direct timeout", () => {
+  function connectTimeoutError(ms: number): CfHanaError {
+    return new CfHanaError("TIMEOUT", `HANA connection timed out after ${String(ms)}ms`);
+  }
+
+  function probeRecorder(reachable: boolean): {
+    readonly probe: (host: string, port: number, timeoutMs: number) => Promise<boolean>;
+    readonly calls: { readonly host: string; readonly port: number }[];
+  } {
+    const calls: { readonly host: string; readonly port: number }[] = [];
+    return {
+      probe: (host, port) => {
+        calls.push({ host, port });
+        return Promise.resolve(reachable);
+      },
+      calls,
+    };
+  }
+
+  it("rethrows without any SSH tunnel when the host still accepts TCP connections", async () => {
+    const driver = new FakeHanaDriver();
+    const timeout = connectTimeoutError(300);
+    driver.connectErrors.push(timeout);
+    const root = await tempRoot();
+    const child = new FakeChild(4242);
+    const { spawnProcess, calls: spawnCalls } = fakeSpawnProcess(child);
+    const reachability = probeRecorder(true);
+    const statuses: string[] = [];
+    const config = ambientConfig({
+      connectTimeoutMs: 300,
+      onTunnelStatus: (message) => {
+        statuses.push(message);
+      },
+    });
+
+    await expect(
+      connectWithTunnelFallback(driver, config, {
+        cache: cacheOverrides(root),
+        process: { spawnProcess, allocatePort: () => Promise.resolve(39100) },
+        reachability: reachability.probe,
+      }),
+    ).rejects.toBe(timeout);
+
+    expect(driver.connectCalls).toHaveLength(1);
+    expect(spawnCalls).toEqual([]);
+    expect(cf.cfAppsDirect).not.toHaveBeenCalled();
+    expect(reachability.calls).toEqual([{ host: config.host, port: config.port }]);
+    expect(statuses.join("\n")).toContain("not trying an SSH tunnel");
+  });
+
+  it("still falls back to a tunnel when the host does not accept TCP connections either", async () => {
+    const driver = new FakeHanaDriver();
+    driver.connectErrors.push(connectTimeoutError(300));
+    const root = await tempRoot();
+    const reachability = probeRecorder(false);
+    const config = ambientConfig({ connectTimeoutMs: 300 });
+
+    const connection = await connectWithTunnelFallback(driver, config, {
+      ...successOverrides(root),
+      reachability: reachability.probe,
+    });
+
+    expect(connection).toBeDefined();
+    expect(reachability.calls).toHaveLength(1);
+    expect(driver.connectCalls[1]).toMatchObject({ host: "127.0.0.1", servername: config.host });
+  });
+
+  it("keeps the default behavior: a timeout at the full direct budget goes straight to the tunnel", async () => {
+    const driver = new FakeHanaDriver();
+    driver.connectErrors.push(connectTimeoutError(DEFAULT_TUNNEL_CANDIDATE_TIMEOUT_MS));
+    const root = await tempRoot();
+    const reachability = probeRecorder(true);
+
+    const connection = await connectWithTunnelFallback(driver, ambientConfig({ connectTimeoutMs: 60_000 }), {
+      ...successOverrides(root),
+      reachability: reachability.probe,
+    });
+
+    expect(connection).toBeDefined();
+    expect(reachability.calls).toEqual([]);
+    expect(driver.connectCalls).toHaveLength(2);
+  });
+
+  it("does not probe a refused connection, which already proves the host is unreachable directly", async () => {
+    const driver = new FakeHanaDriver();
+    driver.connectErrors.push(connectivityError());
+    const root = await tempRoot();
+    const reachability = probeRecorder(true);
+
+    const connection = await connectWithTunnelFallback(driver, ambientConfig({ connectTimeoutMs: 300 }), {
+      ...successOverrides(root),
+      reachability: reachability.probe,
+    });
+
+    expect(connection).toBeDefined();
+    expect(reachability.calls).toEqual([]);
+  });
+});
+
 describe("connectWithTunnelFallback: always mode", () => {
   it("never attempts a direct connection", async () => {
     const driver = new FakeHanaDriver();
