@@ -13,7 +13,7 @@ export interface NewestHitsOptions {
   readonly maxTotal: number;
   /**
    * Ask OpenSearch for only these `_source` fields. A full `logs-cfsyslog-*`
-   * document is several times larger than what a log row is built from, and
+   * document is much larger than what a log row is built from, and
    * moving it through the Dashboards console proxy, not the search on the
    * cluster, is most of what a page costs (verified live).
    */
@@ -147,8 +147,8 @@ export async function pitSearchAll<TSource>(
  * Up to `maxTotal` hits, newest first. When they fit in one page, a single
  * plain `_search` answers it: one request already sees one consistent
  * snapshot per shard, so a Point-in-Time adds only its own open and close
- * round trips, which through the console proxy cost several times the
- * search itself (verified live). Larger fetches page through
+ * round trips, which through the console proxy cost more than the search
+ * itself (verified live). Larger fetches page through
  * {@link pitSearchAll}'s Point-in-Time, which keeps each response bounded
  * to `pageSize` hits.
  */

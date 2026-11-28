@@ -150,7 +150,7 @@ cf-log-search trace <vcap-request-id> --with-span
 
 `--with-span` joins on the matched RTR row's own trace id, not on `vcap_request_id` — only an RTR
 row carries a usable trace id (see "The traceId Field" above). A `--with-span` result with no span
-rows and a stderr notice about ingestion lag is normal for a request from the last few minutes;
+rows and a stderr notice about ingestion lag is normal for a very recent request;
 retry shortly rather than assuming correlation failed. `trace` caps how many log rows and
 spans it shows; when more match, a stderr notice says how many there are — use `cf-otel` for a large trace.
 
@@ -209,14 +209,14 @@ message lists every service key and fallback binding tried and why. Pass `--serv
 expected when using a relative `--since` with no `--until` (the default) — each command
 re-resolves "now" independently at the moment it runs, so the query is really "everything from
 (now − duration) onward, with no upper bound." Both edges of that window move between two calls
-issued even a few seconds apart: the lower bound excludes slightly more old documents, while new
+issued only seconds apart: the lower bound excludes slightly more old documents, while new
 ingestion adds slightly more at the top. On a continuously-ingesting tenant this can make the
 **later** call's total come out **either slightly higher or slightly lower** — it is a genuine
 two-sided drift, not a one-directional "always grows" effect. Verified live twice: back-to-back
-calls for the same filters differed by 27 out of ~33,450 (+0.08%) in one sample and by 33 out of
-~35,400 (−0.09%) in another. What indicates a real bug is a *large* discrepancy — much bigger than
-the ingest rate times the few seconds between calls — not the direction of the difference.
+calls for the same filters differed by a tiny fraction of the total, once upwards and once
+downwards. What indicates a real bug is a *large* discrepancy — much bigger than the ingest rate
+times the seconds between calls — not the direction of the difference.
 
 **`trace --with-span` finds the log row but no span**: spans lag log-document availability by a
-real, measured few minutes on this backend. Wait and retry before assuming the trace id is wrong
+real, measured delay on this backend. Wait and retry before assuming the trace id is wrong
 or the request was not sampled.

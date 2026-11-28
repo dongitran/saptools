@@ -49,7 +49,7 @@ test.describe("RTR analytics", () => {
 
     expect(result.exitCode).toBe(0);
     const rows: { BUCKET: string }[] = JSON.parse(result.stdout);
-    expect(rows.some((row) => row.BUCKET === "/SystemConfigService/getBrokerConfig()")).toBe(true);
+    expect(rows.some((row) => row.BUCKET === "/CatalogService/getSettings()")).toBe(true);
     await fakeOpenSearch.close();
   });
 

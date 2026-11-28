@@ -15,7 +15,7 @@ describe("resolveTraceId", () => {
     // a real trace id (verified live: correlation_id
     // "cafecafe-babe-4bad-8bad-deadbeefcafe" -> trace_id
     // "cafecafebabe4bad8baddeadbeefcafe", exact de-hyphenation match) — but a
-    // live 100-row resample on 2026-09-13 found ~42% instead carry a
+    // later live resample found that a sizeable share instead carry a
     // genuinely different, real trace id. This fixture covers the
     // de-hyphenated case; either way the field must never be trusted off an
     // RTR row (see row-mapper.ts's own doc comment on resolveTraceId).
@@ -61,7 +61,7 @@ describe("mapHitToLogRow", () => {
         space_name: "app",
         organization_name: "acme-demo-org",
         method: "GET",
-        request: "/SystemConfigService/getBrokerConfig()",
+        request: "/CatalogService/getSettings()",
         response_status: 200,
         response_time_ms: 16.985,
         vcap_request_id: "11111111-1111-4111-8111-111111111111",
@@ -81,13 +81,13 @@ describe("mapHitToLogRow", () => {
       orgName: "acme-demo-org",
       level: "",
       logger: "",
-      message: "GET /SystemConfigService/getBrokerConfig() -> 200 (17.0ms)",
+      message: "GET /CatalogService/getSettings() -> 200 (17.0ms)",
       correlationId: "22222222-2222-4222-8222-222222222222",
       vcapRequestId: "11111111-1111-4111-8111-111111111111",
       traceId: "deaddeaddeaddeaddeaddeaddeaddead",
       spanId: "beefbeefbeefbeef",
       method: "GET",
-      path: "/SystemConfigService/getBrokerConfig()",
+      path: "/CatalogService/getSettings()",
       responseStatus: 200,
       responseTimeMs: 16.985,
     });
@@ -104,13 +104,13 @@ describe("mapHitToLogRow", () => {
         organization_name: "acme-demo-org",
         level: "debug",
         logger: "remote",
-        msg: "GET <srv_config_system>/SystemConfigService/getBrokerConfig()",
+        msg: "GET <catalog_service>/CatalogService/getSettings()",
         correlation_id: "cafecafe-babe-4bad-8bad-deadbeefcafe",
         trace_id: "cafecafebabe4bad8baddeadbeefcafe",
       },
     });
 
-    expect(row.message).toBe("GET <srv_config_system>/SystemConfigService/getBrokerConfig()");
+    expect(row.message).toBe("GET <catalog_service>/CatalogService/getSettings()");
     expect(row.traceId).toBe("");
     expect(row.spanId).toBe("");
     expect(row.method).toBe("");

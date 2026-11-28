@@ -1,6 +1,6 @@
 export type OutputFormat = "table" | "json" | "json-compact" | "csv";
 
-/** The subset of a raw `logs-cfsyslog-*` `_source` document this package reads. Untyped beyond what is used — the real documents carry ~200 distinct fields across all generations (verified live), most app-specific and not modeled here. */
+/** The subset of a raw `logs-cfsyslog-*` `_source` document this package reads. Untyped beyond what is used — the real documents carry a large and varied set of fields across all generations (verified live), most app-specific and not modeled here. */
 export type RawLogSource = Readonly<Record<string, unknown>>;
 
 export interface LogRow {

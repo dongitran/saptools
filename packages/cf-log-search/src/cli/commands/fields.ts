@@ -47,7 +47,7 @@ function flattenSingleIndexMapping(mappingResponse: unknown, index: string): rea
 
 async function runRawFields(opts: FieldsOpts): Promise<void> {
   if (opts.index === undefined) {
-    throw new Error("--raw requires --index <one-concrete-index-name> (e.g. logs-cfsyslog-000053) — a wildcard mapping fetch on this index family returns a 92,000-line response merging 52 generations");
+    throw new Error("--raw requires --index <one-concrete-index-name> (e.g. logs-cfsyslog-000053) — a wildcard mapping fetch on this index family returns an enormous response merging every backing-index generation");
   }
   if (opts.index.includes("*")) {
     throw new Error(`--index "${opts.index}" must name one concrete index, not a wildcard pattern`);

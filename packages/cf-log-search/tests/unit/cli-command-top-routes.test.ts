@@ -20,7 +20,7 @@ const searchMock = vi.fn(
   ): Promise<{ totalHits: number; hits: never[]; aggregations: Record<string, unknown> | undefined }> => ({
     totalHits: 0,
     hits: [],
-    aggregations: { by_route: { buckets: [{ key: "/SystemConfigService/getBrokerConfig()", doc_count: 1_292_806 }] } },
+    aggregations: { by_route: { buckets: [{ key: "/CatalogService/getSettings()", doc_count: 4_200 }] } },
   }),
 );
 
@@ -43,7 +43,7 @@ describe("top-routes command", () => {
     await program.parseAsync(["node", "cf-log-search", "top-routes", "--format", "json"]);
 
     const printed = JSON.parse(logSpy.mock.calls.map((call) => String(call[0])).join(""));
-    expect(printed).toEqual([{ ROUTE: "/SystemConfigService/getBrokerConfig()", DOC_COUNT: 1_292_806 }]);
+    expect(printed).toEqual([{ ROUTE: "/CatalogService/getSettings()", DOC_COUNT: 4_200 }]);
     logSpy.mockRestore();
   });
 

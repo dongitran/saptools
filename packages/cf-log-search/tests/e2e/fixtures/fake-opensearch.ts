@@ -28,7 +28,7 @@ function rtrDoc(id: string, appName: string, timestamp: string, status: number, 
       space_name: "app",
       organization_name: "acme-demo-org",
       method: "GET",
-      request: "/SystemConfigService/getBrokerConfig()",
+      request: "/CatalogService/getSettings()",
       ...(options.request === undefined ? {} : { request: options.request }),
       response_status: status,
       response_time_ms: options.responseTimeMs ?? 16.9,
@@ -60,8 +60,8 @@ function appLogDoc(id: string, appName: string, timestamp: string, level: string
       correlation_id: correlationId,
       // Regression fixture for the verified trace_id gotcha: on an APP-log
       // document this field is unreliable — sometimes a de-hyphenated
-      // correlation_id as modeled here, sometimes (a live sample found ~42%
-      // of the time) a genuinely different real trace id instead — and the
+      // correlation_id as modeled here, sometimes (a live sample found it
+      // fairly often) a genuinely different real trace id instead — and the
       // row-mapper (unit-tested already) must ignore it either way.
       trace_id: correlationId.replace(/-/g, ""),
       instance_id: "0",
@@ -103,7 +103,7 @@ function buildDataset(): readonly Doc[] {
     rtrDoc("rtr-2", "acme-svc-config", isoOffsetFromNow(rtr2Ago), 500, "44444444-4444-4444-8444-444444444444", "facefacefacefacefacefacefaceface"),
     rtrDoc("rtr-3", "acme-svc-config", isoOffsetFromNow(rtr3Ago), 500, "55555555-5555-4555-8555-555555555555", "0123456789abcdef0123456789abcdef", { responseTimeMs: 10 }),
     rtrDoc("rtr-4", "acme-svc-config", isoOffsetFromNow(rtr4Ago), 500, "77777777-7777-4777-8777-777777777777", "abcdefabcdefabcdefabcdefabcdefab", { responseTimeMs: 200 }),
-    appLogDoc("app-1", "acme-svc-user", isoOffsetFromNow(app1Ago), "debug", "GET SystemConfigService/getBrokerConfig()", "cafecafe-babe-4bad-8bad-deadbeefcafe"),
+    appLogDoc("app-1", "acme-svc-user", isoOffsetFromNow(app1Ago), "debug", "GET CatalogService/getSettings()", "cafecafe-babe-4bad-8bad-deadbeefcafe"),
     appLogDoc("app-2", "acme-svc-user", isoOffsetFromNow(app2Ago), "error", "connection refused talking to db", "66666666-6666-4666-8666-666666666666"),
     rtrDoc("obj-1", "acme-svc-object", isoOffsetFromNow(olderAgo), 200, "88888888-8888-4888-8888-888888888888", "11112222333344445555666677778888", { request: "/ObjectService/Items?$filter=id%20eq%201" }),
     rtrDoc("obj-2", "acme-svc-object", isoOffsetFromNow(olderAgo + 100), 200, "99999999-9999-4999-8999-999999999999", "88887777666655554444333322221111", { request: "/ObjectService/Items?$filter=id%20eq%202" }),
@@ -141,7 +141,7 @@ function spanDoc(id: string, traceId: string, spanId: string, name: string, kind
  * router logged the request.
  */
 const SPAN_DATASET: readonly SpanDoc[] = [
-  spanDoc("span-1", "deaddeaddeaddeaddeaddeaddeaddead", "beefbeefbeefbeef", "GET /SystemConfigService/getBrokerConfig()", "SPAN_KIND_SERVER", 5 * 60_000 - 100, "acme-svc-config"),
+  spanDoc("span-1", "deaddeaddeaddeaddeaddeaddeaddead", "beefbeefbeefbeef", "GET /CatalogService/getSettings()", "SPAN_KIND_SERVER", 5 * 60_000 - 100, "acme-svc-config"),
   spanDoc("span-2", "deaddeaddeaddeaddeaddeaddeaddead", "cafecafecafecafe", "db - SELECT", "SPAN_KIND_CLIENT", 5 * 60_000 - 80, "acme-svc-config"),
 ];
 

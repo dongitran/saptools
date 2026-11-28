@@ -9,7 +9,7 @@ import type { TraceOpts } from "../commandTypes.js";
 import { emitRows, parseFormat, printNotice } from "../output.js";
 import { withCredentialOptions, withFormatOption, withSaveOption, withTargetOptions } from "../shared-options.js";
 
-/** `vcap_request_id` is a per-hop id — in practice this rarely matches more than one or two documents; bounded generously in case an app's logging framework does echo it onto several lines. */
+/** `vcap_request_id` is a per-hop id — in practice this rarely matches many documents; bounded generously in case an app's logging framework does echo it onto several lines. */
 const TRACE_LOG_LIMIT = 50;
 const SPAN_LIMIT = 200;
 /** Router rows looked up when the row cap hid the one to join on; more than one only matters if the newest lacks a trace id. */
@@ -46,7 +46,7 @@ function mapHitToSpanSummary(source: Record<string, unknown>): SpanSummary {
  * kind-fragile (only SPAN_KIND_SERVER spans carry the attribute at all),
  * while a direct `traceId` term match is a plain top-level keyword field on
  * both sides and was confirmed to work reliably once ingestion lag (also
- * verified live, ~a few minutes) has passed.
+ * verified live) has passed.
  */
 async function fetchCorrelatedSpans(
   client: OpenSearchClient,
@@ -65,7 +65,7 @@ async function fetchCorrelatedSpans(
 async function correlatedSpanRows(client: OpenSearchClient, traceId: string): Promise<readonly Record<string, unknown>[]> {
   const { spans, totalHits } = await fetchCorrelatedSpans(client, traceId);
   if (spans.length === 0) {
-    printNotice(`no span found for trace id ${traceId} yet — spans can lag log ingestion by a few minutes (verified live); retry shortly, or this request may not have been sampled/traced.`);
+    printNotice(`no span found for trace id ${traceId} yet — spans can lag log ingestion for a while (verified live); retry shortly, or this request may not have been sampled/traced.`);
   } else if (totalHits > spans.length) {
     printNotice(`showing the first ${String(spans.length)} of ${String(totalHits)} spans of trace id ${traceId} (by start time) — use cf-otel to analyze the whole trace.`);
   }
