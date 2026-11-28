@@ -618,7 +618,7 @@ function registerCatalogCommands(program: Command): void {
 
 function registerConnectionCommands(program: Command): void {
   withConnectionOptions(
-    program.command("count <selector> <schema.table>").description("count rows in a table"),
+    program.command("count <selector> <schema.table>").description("count rows in a table or view"),
   ).action(async (selector: string, target: string, _options: unknown, command: Command) => {
     await runCount(selector, target, command);
   });

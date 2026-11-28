@@ -1,3 +1,4 @@
+// cspell:words NEXTVAL
 import { DestructiveStatementError, ReadOnlyViolationError } from "./errors.js";
 import {
   isIdentifierChar,

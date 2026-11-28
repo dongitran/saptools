@@ -1,4 +1,4 @@
-<!-- cspell:words SMALLDECIMAL -->
+<!-- cspell:words SMALLDECIMAL NEXTVAL -->
 
 # @saptools/cf-hana
 
@@ -117,7 +117,7 @@ Every entry point takes a selector as its first argument:
 
 Every connecting CLI command prints the resolved selector to stderr. A bare
 selector is labeled as inherited from ambient `cf target`; an explicit selector
-is labeled as pinned. For the direct bare-app path, cf-hana verifies the app,
+is labeled `(explicit selector)`. For the direct bare-app path, cf-hana verifies the app,
 API, org, and space embedded in the same `VCAP_APPLICATION` payload as the
 bindings, then reads `cf target` again. Missing or mismatched identity, including
 an A-to-B-to-A target race, is refused before a database connection is opened.
@@ -130,7 +130,7 @@ region is unconfirmed instead of presenting `current/...` as a usable pin.
 cf-hana query   <selector> <sql>            Run a single SQL statement
 cf-hana tables  <selector> [schema]         List tables in a schema
 cf-hana columns <selector> <schema.table>   List the columns of a table or view
-cf-hana count   <selector> <schema.table>   Count rows in a table
+cf-hana count   <selector> <schema.table>   Count rows in a table or view
 cf-hana ping    <selector>                  Connect and measure statement latency
 cf-hana info    <selector>                  Print the resolved connection metadata
 cf-hana result  <command>                   Inspect saved query refs
@@ -140,15 +140,23 @@ cf-hana result  <command>                   Inspect saved query refs
 `SELECT 1 FROM DUMMY` on an already open connection (a prepared statement: prepare,
 execute, and cleanup round trips). The first statement, which also opened the
 connection, is reported on stderr. `info` also prints the selected `binding` and,
-when the app has several, every binding name. Schema and table names are matched
+when the app has several, every binding as `index name (schema S)`; the
+ambiguous-binding error lists them the same way. Schema and table names are matched
 exactly as stored (HANA upper-cases only unquoted SQL identifiers); an empty `tables`
-or `columns` listing keeps its header and adds a stderr note naming close matches,
-including names that differ only in case. Catalog views list only what the database
-user may see, so an empty listing can also mean a missing privilege.
+listing keeps its header and adds a stderr note naming a schema that differs only in
+case, and an empty `columns` listing also names close table and view matches. `tables`
+lists tables only; query `SYS.VIEWS` for views. Catalog views list only what the
+database user may see, so an empty listing can also mean a missing privilege. With
+`--role hdi`, the HDI design-time user usually sees none of its container's objects,
+and the note says so.
 
-Statements that the write-backup planner, `--read-only`, the destructive-statement
-guard, or the `?` parameter count would refuse are rejected before any Cloud Foundry
-lookup or database session, in the order the connected flow would report them.
+Statements that `--read-only`, the destructive-statement guard, the `?` parameter
+count, or the write-backup planner would refuse are rejected before any Cloud Foundry
+lookup or database session, in that order, so a write under `--read-only` is refused
+as a write whatever its parameters. Empty SQL, a blank schema argument, and
+`--binding ""` are refused the same way. SQL that starts with a `--` comment must come
+after a `--` argument (`cf-hana query app-demo --read-only -- "-- note ..."`), because
+the argument parser reads a leading `--` as an option.
 
 Common options: `--refresh` (deprecated compatibility flag; binding discovery is already live), `--role <runtime|hdi>`, `--binding <name>` /
 `--binding-index <n>`, `--timeout <ms>`, `--read-only`, `--allow-destructive`,
@@ -170,21 +178,33 @@ cf-hana columns app-demo ORDERS_APP.ORDERS
 cf-hana ping eu10/example-org/space-demo/app-demo
 ```
 
+`--param` values are checked against the type HANA reports for each `?` before the
+statement runs: integer placeholders take whole numbers in range only, `REAL` and
+`DOUBLE` take number text, and a `BOOLEAN` placeholder takes `true`/`false` (or
+`1`/`0`). Text, `DECIMAL`, date and time values are passed on as given.
+
 ## Output formats and schemas
 
 With no `query --format`, successful `SELECT`/`WITH` output remains compact CSV
-for backward compatibility. An explicit format is lossless at the cell level:
+for backward compatibility. An explicit format prints every value in full:
 
-- `query --format json` returns `[{COLUMN: value, ...}]`.
+- `query --format json` returns `[{COLUMN: value, ...}]`. It is the only format
+  that keeps `NULL`, an empty string, and the text `NULL` apart.
 - `query --format json-compact` returns `[value, ...]` for a single-column
   projection and falls back to row objects for multiple columns.
-- `query --format csv` returns lossless RFC 4180 CSV.
-- `query --format table` returns a lossless aligned table.
+- `query --format csv` returns RFC 4180 CSV, with `NULL` as an empty field.
+- `query --format table` returns an aligned table, with `NULL` printed as `NULL`.
 - `tables --format json` returns `[{SCHEMA,TABLE,TYPE}]`; its `json-compact`
   mode returns `[TABLE, ...]`.
 - `columns --format json` returns
   `[{COLUMN,TYPE,LENGTH,NULLABLE,POSITION}]`; its `json-compact` mode returns
   `[COLUMN, ...]`.
+
+Columns that share a name (`SELECT A.ID, B.ID ...`) keep every value: the first
+keeps its name, later ones become `ID_2`, `ID_3`, ..., and stderr names the renamed
+columns. `BOOLEAN` values print as `true`/`false`, floating `DECIMAL` values as plain
+decimal text, `NCLOB` text with its characters intact, and `TIMESTAMP` values to the
+millisecond (see the CHANGELOG's known limitations).
 
 The existing uppercase catalog keys are unchanged. Query formats are available
 only for `SELECT`/`WITH`. `--save` cannot be combined with `--format`, which
@@ -199,8 +219,8 @@ disable the automatic cap. Data cells display at most 128 Unicode characters by
 default; pass `--cell-limit <n>` to choose a value from 1 through 10,000.
 
 When compact output actually shortens one or more cells, cf-hana automatically
-saves the exact returned rows and prints a concrete `result show` command with
-the generated ref to stderr. This does not add a `ref=` line to stdout. Disable
+saves the exact returned rows and prints concrete `result show` and
+`result export` commands with the generated ref to stderr. This does not add a `ref=` line to stdout. Disable
 implicit retention with `--no-auto-save`. If an implicit save exceeds the
 256 MiB store ceiling or local storage is unavailable, the query still succeeds
 and the hint recommends `--save` or a larger `--cell-limit`.
@@ -239,7 +259,14 @@ cf-hana result clear
 
 `--path` takes an RFC 6901 JSON Pointer into JSON stored in a text cell, including
 `CLOB`/`NCLOB` columns (CAP `LargeString`); `--path ""` addresses the whole document,
-while `/` names a member whose key is empty.
+while `/` names a member whose key is empty. JSON numbers there are read as JavaScript
+numbers, so one with more than about 15 significant digits is printed rounded.
+
+`result show` prints at most `--length` characters (128 by default; bytes for a
+binary cell) of a value on one line, and says on stderr when it cut one; `result
+export` writes the exact value. `result search` prints at most `--limit` matches (20 by
+default) and says on stderr when there were more. Every `result` command accepts the
+`ref=q...` line exactly as `--save` prints it.
 
 `--save` is available only for `SELECT` and `WITH` statements and remains a
 hard failure if the result cannot be stored. The programmatic API keeps
@@ -266,9 +293,12 @@ and the only way to reclaim it today is `cf-hana result clear`, which removes ev
 When HANA reports error code 258, or the equivalent `insufficient privilege`
 message without a numeric code, cf-hana keeps the original failure and exit
 status and adds a stderr hint. The hint identifies the schema, role-selected
-technical user, current binding, and other named HANA bindings already found on
-the app. It suggests an explicit `--binding <name>` or another app/full
-selector. It never retries the SQL automatically under another database user.
+technical user, and current binding. When another HANA binding of the app uses that
+schema, it names that binding and the flag that selects it; otherwise it lists each
+other binding with its schema, says that none uses the schema, and suggests another
+app or full selector. With `--role hdi` on the binding's own schema, it explains that
+the HDI design-time user usually cannot read the container's objects. It never
+retries the SQL automatically under another database user.
 
 ## Invalid table/view suggestions and metadata cache
 
@@ -313,9 +343,24 @@ query error and simply omits suggestions.
 
 `HanaClient.info` additively exposes optional target and binding provenance for
 programmatic checks: `selectorSource`, `regionConfirmed`,
-`selectorCanBePinned`, `bindingName`, `bindingIndex`, and
-`availableBindingNames`. Library connections remain silent; only the CLI writes
-the resolved-target notice to stderr.
+`selectorCanBePinned`, `bindingName`, `bindingIndex`, `availableBindingNames`,
+and `availableBindings` (`{ index, name?, schema }` for every binding). Library
+connections remain silent; only the CLI writes the resolved-target notice to stderr.
+Parameter values are checked against their placeholder types the same way as for the
+CLI; a `Date` is bound as UTC text (the date for `DATE`, the time for `TIME`, the ISO
+timestamp otherwise). A column renamed because its name repeats carries the reported
+name in `QueryResultColumn.sourceName`. `CLOB`/`NCLOB` values arrive as UTF-8 `Buffer`s.
+In `selectFrom`, `count`, `update` and `deleteFrom` filters, a `null` value matches
+with `IS NULL`; `limit` and `offset` must be non-negative whole numbers, and `offset`
+needs a `limit`.
+
+Timeouts are enforced on the client: when a statement times out the connection is
+dropped at once, which also stops the statement on the server, and a login that
+completes after a connect timeout is closed. `explain()` is allowed on a `readOnly`
+client for a read; it writes the plan to `EXPLAIN_PLAN_TABLE` and deletes it again.
+Like the CLI, the library records successful SQL in the history files described
+below, and in `auto` tunnel mode it can open an SSH tunnel through `cf ssh` after a
+direct connection fails (see [Connectivity fallback](#connectivity-fallback)).
 
 ## Credentials
 
@@ -331,7 +376,9 @@ snapshots or `~/.saptools/cf-db-bindings.json`.
 - If that direct bare-app call fails with an auth/session error, cf-hana falls
   back to an isolated temporary `CF_HOME`, runs `cf api <current-endpoint>`,
   authenticates with `SAP_EMAIL` / `SAP_PASSWORD` (or the programmatic `email` /
-  `password` options), targets the current org/space, and reads `cf env`.
+  `password` options), targets the current org/space, and reads `cf env`. That
+  temporary `CF_HOME` is removed when the command ends, also when it is stopped
+  with SIGINT, SIGTERM or SIGHUP.
 - Explicit `region/org/space/app` selectors always use isolated live
   authentication. Region keys support current SAP CF technical keys, including
   indexed regions such as `eu10-005`, `eu20-001`, `us10-002`, and China
@@ -361,9 +408,9 @@ count, row count, truncation flag, and elapsed time. Parameter values,
 credentials, certificates, and result rows are not stored.
 
 History retention runs opportunistically after each append and deletes dated
-history files older than five days. Helper-driven catalog SQL such as `tables`,
-`columns`, and table/view suggestion metadata reads is not recorded as user SQL
-history.
+history files older than five days. Helper SQL is not recorded as user SQL history:
+`tables`, `columns`, `count`, `ping`, `info`, and the table/view suggestion metadata
+reads.
 
 ## Write backups
 
@@ -408,10 +455,18 @@ mode `0600`.
 
 ## Safety
 
-- **Read-only mode** (`readOnly` / `--read-only`) rejects every DML and DDL statement.
+- **Read-only mode** (`readOnly` / `--read-only`) rejects every DML and DDL statement,
+  and reads that still change database state: `SELECT ... FOR UPDATE` and
+  `FOR SHARE LOCK`, which take row locks, `<sequence>.NEXTVAL`, and
+  `SELECT ... INTO`. A read must start with `SELECT` or `WITH`; HANA does not accept
+  the row cap's `LIMIT` after a parenthesized `SELECT`. Comments, string
+  literals, and quoted identifiers are skipped the way HANA reads them, including a
+  `--` comment that ends at a carriage return.
 - **Destructive guard** blocks `DROP` / `TRUNCATE` / `ALTER` and `UPDATE` / `DELETE`
   without a top-level `WHERE`, plus unconditional matched `MERGE DELETE`, unless
-  `allowDestructive` / `--allow-destructive` is set.
+  `allowDestructive` / `--allow-destructive` is set. It also blocks statements whose
+  writes it cannot see or back up: `CALL`, an anonymous `DO BEGIN ... END` block, and
+  an ODBC escape such as `{call P()}`.
 - **Single statement per call** is an enforced, guarded property: a SQL
   argument containing more than one genuine top-level statement (separated
   by a real, non-quoted, non-commented `;`) is refused unconditionally — not
@@ -445,7 +500,8 @@ mode `0600`.
   already cap the returned rows (default 100). A `LIMIT` or `TOP` inside a subquery
   or CTE does not count, and neither does a `TOP` in one branch of a `UNION`,
   `INTERSECT`, `EXCEPT`, or `MINUS`; a top-level `LIMIT` does. The `LIMIT` goes
-  before trailing `FOR UPDATE`, `FOR SHARE LOCK`, and `WITH HINT(...)` clauses,
+  before trailing `FOR UPDATE`, `FOR SHARE LOCK`, `WITH HINT(...)`, and
+  `WITH PARAMETERS (...)` clauses,
   where HANA requires it, so such a statement locks at most one row more than the
   cap (the extra row detects truncation). A `FOR JSON` or `FOR XML` statement is
   left alone: its single result row holds the whole document, and a `LIMIT` would
@@ -473,8 +529,9 @@ which usually can reach the host even when your machine cannot.
 - **`--tunnel`**: skips the direct attempt and connects via a tunnel
   immediately — for a host already known to be unreachable directly, so you
   are not paying the connect-timeout cost (up to 60s) on every invocation.
-- **`--refresh-tunnel`**: bypasses a cached/live tunnel and forces a fresh
-  establishment attempt.
+- **`--refresh-tunnel`**: stops the cached tunnel and drops its record, so the
+  next tunnel this invocation needs (with `--tunnel`, or after a direct failure)
+  is established fresh.
 
 There is deliberately no flag to disable this capability: a tunnel attempt
 only ever engages after a direct failure (or when explicitly requested via
@@ -486,17 +543,23 @@ opens in one invocation, and across separate `cf-hana` invocations run in a
 row against the same host (this CLI's realistic dominant usage pattern, e.g.
 an AI agent running several queries back to back) — instead of re-negotiating
 SSH on every single command. State lives at `~/.saptools/cf-hana/tunnel/`
-(mode `0700`/`0600`, no credentials). A cached tunnel is closed immediately,
+(mode `0700`/`0600`, no credentials); the tunnel process carries neither
+`SAP_EMAIL` nor `SAP_PASSWORD`. Before a recorded tunnel process is stopped, its
+command line must still be that `cf ssh ... -L <port>:` forward, so a pid reused
+after a reboot is never signalled. A tunnel whose record is dropped because it
+expired, stopped answering, or failed a connection is stopped with it, and an
+unreadable record is taken over after a two-second grace period. A cached tunnel is closed immediately,
 regardless of its remaining lifetime, the moment a later invocation targets a
 different Cloud Foundry org — a different client's landscape never keeps an
 unattended live SSH path open just because its keepalive has not lapsed.
 
 In the worst case (a silently-dropping network path, so the direct attempt
 runs its full connect timeout, and no candidate app works either), `auto`
-mode takes roughly 15s (direct, capped once a tunnel fallback is available —
-see below) + 25s (tunnel budget) ≈ 40s before surfacing a final error —
-bounded and predictable, not open-ended. Use `--tunnel` to skip the direct
-cost entirely for a host you already know is unreachable.
+mode spends up to about 15s on the direct attempt (capped once a tunnel fallback is
+available — see below) and up to 25s finding and opening a tunnel. A connection
+through a tunnel that opened then has the configured connect timeout to itself, so
+a host that also hangs through the tunnel takes longer. Use `--tunnel` to skip the
+direct cost entirely for a host you already know is unreachable.
 
 Whenever a tunnel fallback is available at all (`auto` mode, the default),
 the direct attempt's own timeout is capped at the tunnel side's own
@@ -540,12 +603,10 @@ user, or data you reach.
   active tunnel to a different org; there is no portable, low-cost way to
   detect "is this port actively in use by someone else" from outside that
   TCP session.
-- **Stale-tunnel reaping trusts the recorded pid.** The reaper terminates a
-  dead or expired tunnel's process by its recorded pid, with no additional
-  identity check (e.g. confirming the pid still refers to a `cf ssh`
-  process). On a long-uptime machine, pid reuse could in principle target an
-  unrelated process; this is a narrow race not worth a platform-specific
-  check for.
+- **A half-dead cached tunnel costs a connect timeout.** A connection through
+  a cached tunnel whose remote end stopped answering (after a laptop sleep or a
+  network switch, for example) waits for the configured connect timeout before
+  the record is dropped and the tunnel replaced.
 - **Programmatic (non-CLI) pool usage can strand idle connections.** The
   connection pool reuses the most-recently-released idle connection first
   (LIFO); a long-lived process that opens a burst of connections and then

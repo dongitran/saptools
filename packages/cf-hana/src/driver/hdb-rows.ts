@@ -1,3 +1,4 @@
+// cspell:words CESU
 import { isTextLobType } from "../lob.js";
 import type { QueryResultColumn, SqlParam } from "../types.js";
 

@@ -1,3 +1,4 @@
+// cspell:words CESU chào
 import { describe, expect, it } from "vitest";
 
 import { cesu8ToUtf8, shapeArrayRows, uniqueColumnNames } from "../../src/driver/hdb-rows.js";

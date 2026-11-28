@@ -1,4 +1,4 @@
-// cspell:words arraywrap NOWAIT
+// cspell:words arraywrap NOWAIT NEXTVAL CURRVAL
 import { performance } from "node:perf_hooks";
 
 import { describe, expect, it } from "vitest";
