@@ -98,8 +98,13 @@ function buildRenderer(maxValueLength: number | undefined): readonly string[] {
     // How many characters may still be written; see renderBudget.
     `let room = ${renderBudget(maxValueLength)};`,
     "const emit = (token) => { parts.push(token); room -= token.length; };",
-    "const emitString = (string) => { emit(json.stringify(string.length > room ? string.slice(0, room) : string)); };",
-    "const resolve = (item, key) => item !== null && (typeof item === \"object\" || typeof item === \"bigint\")",
+    // `room` is negative once an escaped token overran it, and slice(0, -n)
+    // would keep nearly the whole string.
+    "const emitString = (string) => { emit(json.stringify(string.length > room ? string.slice(0, room > 0 ? room : 0) : string)); };",
+    // As in JSON.stringify, any object, a function included, or a BigInt may
+    // stand in for itself through toJSON.
+    "const resolve = (item, key) => item !== null",
+    "  && (typeof item === \"object\" || typeof item === \"function\" || typeof item === \"bigint\")",
     "  && typeof item.toJSON === \"function\" ? item.toJSON(key) : item;",
     "const writable = (item) => item === null || (item !== undefined && typeof item !== \"function\" && typeof item !== \"symbol\");",
     ...buildValueWriter(),

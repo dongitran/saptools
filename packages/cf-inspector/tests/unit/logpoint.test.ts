@@ -166,6 +166,13 @@ describe("buildLogpointCondition", () => {
     expect(Number(event?.["n"])).toBeLessThan(1_000);
   });
 
+  it("cuts a long string after a property name whose escaped form used up the budget", () => {
+    const escaped = "(() => { const o = {}; o[\"\\u0001\".repeat(10)] = \"x\".repeat(1_000_000); return o; })()";
+    const [event] = payloadsOf(buildLogpointCondition(sentinel, escaped, { maxValueLength: 20 }));
+    expect(String(event?.["v"])).toBe(`{"${"\\u0001".repeat(3)}`);
+    expect(Number(event?.["n"])).toBeLessThan(1_000);
+  });
+
   it("renders ordinary values exactly as JSON.stringify does", () => {
     const cases = [
       "({ b: 1, a: [1, \"two\", null, true], 2: \"two\", 1: \"one\", nested: { deep: { x: 0.1 } } })",
@@ -175,6 +182,8 @@ describe("buildLogpointCondition", () => {
       "(() => { const bare = Object.create(null); bare.z = 1; bare.y = \"é\\n\\u0001😀\"; return [bare, {}, [], \"\"]; })()",
       "(() => { class Point { constructor() { this.x = 1; } get y() { return 2; } } return new Point(); })()",
       "(() => { const tagged = [1, 2]; tagged.extra = 3; return { tagged, error: new Error(\"boom\") }; })()",
+      "({ fn: Object.assign(() => 1, { toJSON(key) { return \"custom:\" + key; } }) })",
+      "Object.assign(() => 1, { toJSON() { return 7; } })",
       "true",
       "null",
     ];
