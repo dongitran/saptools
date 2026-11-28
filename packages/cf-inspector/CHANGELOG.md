@@ -30,7 +30,9 @@
   - fails with `INSPECTOR_CONNECTION_FAILED` when the connection is lost, rather than with a check error.
 - Logpoint values:
   - `NaN`, `Infinity`, `-Infinity`, and `-0` arrive as such instead of `null` and `0`;
-  - a BigInt inside an object is written as `"<digits>n"`, and a reference back to an enclosing object as `"[Circular]"`, instead of an error. That rendering stops a little past `--max-value-length`, so a graph of shared references stays cheap, and its `originalLength` counts what was rendered;
+  - a BigInt inside an object is written as `"<digits>n"`, and a reference back to an enclosing object as `"[Circular]"`, instead of an error;
+  - objects and arrays are rendered only one value past `--max-value-length`. A large value, or a graph of shared references, used to be serialized in full on every hit before it was cut. For a value longer than the limit, `originalLength` now counts what was rendered;
+  - getters on the value run once;
   - error messages are cut to `--max-value-length` inside the inspectee, as values are.
 - `--remote-root` paths of two segments, such as `/opt/ms`, `/srv/gm`, or `/data/v`, are paths. A `/pattern/flags` value is a regex only when the pattern uses regex syntax.
 - "Preparing the Cloud Foundry debugger..." is printed once.

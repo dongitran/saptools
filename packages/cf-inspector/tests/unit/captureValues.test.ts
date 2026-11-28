@@ -183,15 +183,35 @@ describe("capturing large arrays", () => {
 });
 
 describe("array rendering", () => {
-  it("renders an array subclass as an array", () => {
-    const children = [
-      { name: "0", value: "1", type: "number" },
-      { name: "1", value: "2", type: "number" },
-      { name: "length", value: "2", type: "number" },
-    ];
-    expect(toStructuredValue({ name: "batch", value: "Batch(2)", children })).toEqual([1, 2]);
-    expect(toStructuredValue({ name: "map", value: "Map(1)", children: [{ name: "size", value: "1", type: "number" }] }))
-      .toEqual({ size: 1 });
+  it("renders an array subclass as an array, and a Map with numeric keys as an object", async () => {
+    const { session } = sessionAnswering((method, params) => {
+      if (method === "Runtime.getProperties" && params["objectId"] === "holder") {
+        return {
+          result: [
+            { name: "batch", value: { type: "object", subtype: "array", description: "Batch(2)", objectId: "batch" } },
+            { name: "cache", value: { type: "object", subtype: "map", description: "Map(2)", objectId: "cache" } },
+          ],
+        };
+      }
+      if (method === "Runtime.getProperties" && params["objectId"] === "batch") {
+        return { result: [element(0), element(1), { name: "length", value: { type: "number", value: 2 } }] };
+      }
+      if (method === "Runtime.getProperties" && params["objectId"] === "cache") {
+        // `cache[0] = ...` on a Map: an own property, not an element.
+        return { result: [element(0)] };
+      }
+      return { result: [] };
+    });
+    const holder = { result: { type: "object", description: "Object", objectId: "holder" } };
+    const captured = await withSerializedObjectCapture(session, "holder", holder, evalResultToCaptured("holder", holder), 1_000);
+    expect(JSON.parse(captured.value ?? "null")).toEqual({ batch: [0, 10], cache: { 0: 0 } });
+  });
+
+  it("still renders a hand-built variable described as a built-in array as an array", () => {
+    const children = [{ name: "0", value: "1", type: "number" }, { name: "length", value: "1", type: "number" }];
+    expect(toStructuredValue({ name: "list", value: "Array(1)", children })).toEqual([1]);
+    expect(toStructuredValue({ name: "set", value: "Set(1)", children: [{ name: "0", value: "1", type: "number" }] }))
+      .toEqual({ 0: 1 });
   });
 });
 

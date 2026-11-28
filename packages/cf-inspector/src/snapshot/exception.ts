@@ -10,7 +10,7 @@ import {
   MAX_VARIABLE_DEPTH,
   readOwnProperties,
 } from "./properties.js";
-import { limitValueLength, toStructuredValue } from "./values.js";
+import { limitValueLength, markArrayVariable, toStructuredValue } from "./values.js";
 import type { LimitedValue } from "./values.js";
 
 interface CdpExceptionData {
@@ -61,7 +61,8 @@ async function materializeObject(
       return undefined;
     }
     // Structured like a capture, so a thrown array renders as an array.
-    const structured = toStructuredValue({ name: "", value: description ?? "", children: captured.variables });
+    const root = { name: "", value: description ?? "", children: captured.variables };
+    const structured = toStructuredValue(thrown.kind === "array" ? markArrayVariable(root) : root);
     return {
       value: JSON.stringify(structured),
       omittedCount: countPropertyOmissions(captured),

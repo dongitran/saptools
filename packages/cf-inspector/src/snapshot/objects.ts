@@ -10,6 +10,7 @@ import {
 } from "./properties.js";
 import {
   limitValueLength,
+  markArrayVariable,
   textTruncationFields,
   toStructuredValue,
 } from "./values.js";
@@ -44,19 +45,21 @@ async function renderObjectCapture(
   description: string,
 ): Promise<RenderedObjectCapture | undefined> {
   try {
+    const arrayLength = arrayLengthOf(evalResult.result);
     const captured = await captureProperties(
       session,
       objectId,
       MAX_SCOPE_VARIABLES,
       MAX_VARIABLE_DEPTH,
       Number.MAX_SAFE_INTEGER,
-      arrayLengthOf(evalResult.result),
+      arrayLength,
     );
     // Structured like a nested value, so a top-level array renders as an
     // array instead of an object keyed by index.
+    const root = { name: "", value: description, children: captured.variables };
     const structured = captured.variables.length === 0
       ? {}
-      : toStructuredValue({ name: "", value: description, children: captured.variables });
+      : toStructuredValue(arrayLength === undefined ? root : markArrayVariable(root));
     return {
       value: JSON.stringify(structured),
       omittedCount: countPropertyOmissions(captured),

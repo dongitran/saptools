@@ -45,7 +45,9 @@ export interface LogpointConditionOptions {
  * `-0` survive), or the JSON text of any other value. Inside that JSON a
  * BigInt is written as its digits and `n`, and a reference back to an
  * enclosing object as "[Circular]"; a value with no JSON form at all is
- * `String(value)`.
+ * `String(value)`. With a length limit, rendering stops one value past it,
+ * so for an object or array longer than the limit `n` counts what was
+ * rendered rather than the whole value.
  */
 function buildReporter(sentinel: string, bindingName: string, maxValueLength: number | undefined): string {
   const sentinelLiteral = JSON.stringify(sentinel);
@@ -58,13 +60,11 @@ function buildReporter(sentinel: string, bindingName: string, maxValueLength: nu
     "if (kind === \"string\") { return value; }",
     "if (kind === \"bigint\") { return text(value) + \"n\"; }",
     "if (kind === \"number\") { return value === 0 && 1 / value < 0 ? \"-0\" : text(value); }",
-    // Plain JSON first: the replacer below costs a call per value.
-    "try { return json.stringify(value) ?? text(value); } catch {}",
     "const ancestors = [];",
     // Each rendered value adds at least one character, so values past this
-    // budget would land beyond the cut anyway. Leaving them out bounds a graph
-    // whose shared references would otherwise expand without end.
-    `let room = ${renderBudget(maxValueLength).toString()};`,
+    // budget would land beyond the cut anyway. Leaving them out bounds a large
+    // value, and a graph whose shared references would expand without end.
+    `let room = ${renderBudget(maxValueLength)};`,
     "return json.stringify(value, function (key, item) {",
     "if (room <= 0) { return undefined; }",
     "room -= 1;",
@@ -94,15 +94,14 @@ function buildReporter(sentinel: string, bindingName: string, maxValueLength: nu
   ].join("\n");
 }
 
-/** Values rendered at most when a value needs the cycle-aware rendering. */
-const UNLIMITED_RENDER_BUDGET = 100_000;
-
 /**
- * The k-th rendered value starts at character k - 1 or later, so with one more
- * value than the limit, the text kept after the cut is complete.
+ * How many values are rendered, as source text. The k-th rendered value
+ * starts at character k - 1 or later, so with one more value than the limit,
+ * the text kept after the cut is complete. Without a limit there is no budget
+ * (`1 / 0`, which no local name can shadow, unlike `Infinity`).
  */
-function renderBudget(maxValueLength: number | undefined): number {
-  return maxValueLength === undefined ? UNLIMITED_RENDER_BUDGET : maxValueLength + 1;
+function renderBudget(maxValueLength: number | undefined): string {
+  return maxValueLength === undefined ? "1 / 0" : (maxValueLength + 1).toString();
 }
 
 /** Cuts `text` to the limit inside the inspectee, keeping its full length as `n`. */

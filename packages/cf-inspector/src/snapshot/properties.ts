@@ -7,6 +7,7 @@ import {
   formatPrimitive,
   isPrimitive,
   limitValueLength,
+  markArrayVariable,
   textTruncationFields,
 } from "./values.js";
 
@@ -285,9 +286,10 @@ async function captureProperty(
     ? withType
     : { ...withType, children };
   const omittedCount = capturedChildren?.omittedCount ?? 0;
-  return omittedCount === 0
+  const variable = omittedCount === 0
     ? withChildren
-    : { ...withChildren, truncated: true, omittedCount };
+    : { ...withChildren, truncated: true as const, omittedCount };
+  return described.arrayLength === undefined ? variable : markArrayVariable(variable);
 }
 
 async function capturePropertyChildren(

@@ -115,10 +115,27 @@ function scalarFromVariable(variable: VariableSnapshot): unknown {
 
 /**
  * V8's description of an array, typed array, or array subclass, such as
- * `Array(3)` or `Batch(3)`. Maps and sets are described alike, but they have
- * no own elements, so `denseElements` never takes them for arrays.
+ * `Array(3)` or `Batch(3)`. A Map or Set is described the same way, so it
+ * only applies to a remote object whose subtype says array.
  */
 export const ARRAY_DESCRIPTION = /^[A-Za-z_$][\w$]*\((\d+)\)$/u;
+
+/** Descriptions only the built-in arrays and typed arrays have. */
+const BUILT_IN_ARRAY_DESCRIPTION =
+  /^(?:Array|Buffer|(?:Int8|Uint8|Uint8Clamped|Int16|Uint16|Int32|Uint32|Float16|Float32|Float64|BigInt64|BigUint64)Array)\(\d+\)$/u;
+
+/** Variables captured from a remote object with an array or typed array subtype. */
+const arrayVariables = new WeakSet<VariableSnapshot>();
+
+/** Marks a captured variable as an array, as V8's subtype for it said. */
+export function markArrayVariable<T extends VariableSnapshot>(variable: T): T {
+  arrayVariables.add(variable);
+  return variable;
+}
+
+function isArrayVariable(variable: VariableSnapshot): boolean {
+  return arrayVariables.has(variable) || BUILT_IN_ARRAY_DESCRIPTION.test(variable.value);
+}
 
 /**
  * The elements of an array as a JSON array, or `undefined` when a JSON array
@@ -151,7 +168,7 @@ export function toStructuredValue(variable: VariableSnapshot): unknown {
   if (children === undefined || children.length === 0) {
     return scalarFromVariable(variable);
   }
-  if (ARRAY_DESCRIPTION.test(variable.value)) {
+  if (isArrayVariable(variable)) {
     const elements = denseElements(children);
     if (elements !== undefined) {
       return elements;

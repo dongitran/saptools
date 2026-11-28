@@ -106,6 +106,27 @@ describe("buildLogpointCondition", () => {
     expect(Number(event?.["n"])).toBeLessThan(1_000);
   });
 
+  it("stops rendering a large value without cycles soon after the value limit", () => {
+    // Shared references only: plain JSON would expand all 2^21 leaves on every hit.
+    const graph = [
+      "(() => {",
+      "let node = { leaf: \"x\" };",
+      "for (let i = 0; i < 21; i += 1) { node = { a: node, b: node }; }",
+      "return { data: node };",
+      "})()",
+    ].join(" ");
+    const [event] = payloadsOf(buildLogpointCondition(sentinel, graph, { maxValueLength: 100 }));
+    expect(String(event?.["v"])).toHaveLength(100);
+    expect(String(event?.["v"]).startsWith("{\"data\":{\"a\":{\"a\":")).toBe(true);
+    expect(Number(event?.["n"])).toBeLessThan(1_000);
+  });
+
+  it("calls a getter of the value once", () => {
+    const counted = "(() => { globalThis.__getterCalls = 0; return { get id() { globalThis.__getterCalls += 1; return 7n; } }; })()";
+    const evaluation = evaluateInFrame(`${buildLogpointCondition(sentinel, counted)} || globalThis.__getterCalls`);
+    expect(evaluation.results).toEqual([1]);
+  });
+
   it("cuts a long error message inside the inspectee and reports its full length", () => {
     const [event] = payloadsOf(buildLogpointCondition(sentinel, "(() => { throw new Error(\"x\".repeat(50)); })()", {
       maxValueLength: 10,

@@ -374,10 +374,11 @@ Each event's `value` is what the expression returned:
 
 `type` is the value's `typeof`. A value or error message longer than
 `--max-value-length` is cut inside the inspectee, before it crosses the tunnel,
-and reported with `truncated: true` and its full `originalLength`. A value
-that needs the `"[Circular]"` or BigInt rendering is rendered only a little
-past the limit, so its `originalLength` counts what was rendered: a graph of
-shared references could otherwise take seconds and megabytes on every hit. `at` is the
+and reported with `truncated: true` and its full `originalLength`. An object
+or array is rendered only one value past the limit, so for one longer than the
+limit `originalLength` counts what was rendered rather than the whole value: a
+large value, or a graph of shared references, would otherwise be serialized in
+full on every hit. `at` is the
 `--at` location as given; when V8 moves the breakpoint to another line, the
 command warns about it once it is armed.
 
