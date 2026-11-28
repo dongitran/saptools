@@ -296,6 +296,12 @@ export interface InspectorConnectOptions {
    * still would).
    */
   readonly enableDomains?: boolean;
+  /**
+   * Aborting stops the connection while it is being set up, which over a slow
+   * tunnel is mostly the time Debugger.enable takes to list every loaded
+   * script. The connection is closed and the call rejects with `ABORTED`.
+   */
+  readonly signal?: AbortSignal;
 }
 
 export type CdpMessage =

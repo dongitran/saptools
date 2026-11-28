@@ -239,6 +239,7 @@ export async function withSession<T>(
         ...selectionOptions(target.targetIndex, target.workerIndex),
         ...(target.workerId === undefined ? {} : { workerId: target.workerId }),
         ...(options.enableDomains === undefined ? {} : { enableDomains: options.enableDomains }),
+        ...(signal === undefined ? {} : { signal }),
       });
       warnOnImplicitInspectorSelection(
         session,
@@ -276,13 +277,15 @@ export async function withSessions<T>(
       );
       const autoAttach = target.targetIndex === undefined && target.workerIndex === undefined &&
         target.workerId === undefined && target.mainOnly !== true;
+      const abort = signal === undefined ? {} : { signal };
       if (autoAttach) {
-        group = await connectInspectorGroup({ port: tunnel.port, host: tunnel.host });
+        group = await connectInspectorGroup({ port: tunnel.port, host: tunnel.host, ...abort });
       } else {
         const session = await connectInspector({
           port: tunnel.port,
           host: tunnel.host,
           ...selectionOptions(target.targetIndex, target.workerIndex, target.workerId),
+          ...abort,
         });
         group = singleSessionGroup(session);
       }

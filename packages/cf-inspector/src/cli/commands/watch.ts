@@ -22,7 +22,7 @@ import { parseCaptureList } from "../captureParser.js";
 import { DEFAULT_BREAKPOINT_TIMEOUT_SEC } from "../commandTypes.js";
 import type { Target, WatchCommandOptions } from "../commandTypes.js";
 import { writeArmedEvent, writeJson, writeWatchEvent } from "../output.js";
-import { withTerminationSignal } from "../signals.js";
+import { isAbortedBy, withTerminationSignal } from "../signals.js";
 import { parsePositiveInt, resolveTargetWithCurrentCfTarget, withSessions } from "../target.js";
 import {
   enforceNativeConditionMutationPolicy,
@@ -94,7 +94,13 @@ export async function handleWatch(opts: WatchCommandOptions): Promise<void> {
         keepalive.cancel();
         signal.removeEventListener("abort", onSignal);
       }
-    }, undefined, signal);
+    }, undefined, signal).catch((error: unknown) => {
+      // A signal while the tunnel or the connection was still being set up:
+      // a normal stop, reported with stoppedReason "signal".
+      if (!isAbortedBy(signal, error)) {
+        throw error;
+      }
+    });
   });
   writeWatchSummary(stoppedReason, emitted, opts.json);
 }

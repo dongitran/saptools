@@ -10,7 +10,7 @@ import { DEFAULT_STREAM_MAX_VALUE_LENGTH } from "../../snapshot/values.js";
 import { CfInspectorError } from "../../types.js";
 import type { LogCommandOptions } from "../commandTypes.js";
 import { writeArmedEvent, writeLogEvent } from "../output.js";
-import { withTerminationSignal } from "../signals.js";
+import { isAbortedBy, withTerminationSignal } from "../signals.js";
 import { parsePositiveInt, resolveTargetWithCurrentCfTarget, withSessions } from "../target.js";
 import {
   InitialArmingWarnings,
@@ -40,6 +40,7 @@ export async function handleLog(opts: LogCommandOptions): Promise<void> {
   }
 
   await withTerminationSignal(async (signal) => {
+    const summary = { written: false };
     await withSessions(target, async (group) => {
       const result = await runLogGroup(group, {
         location,
@@ -54,8 +55,15 @@ export async function handleLog(opts: LogCommandOptions): Promise<void> {
         emitReadyEvent: opts.readyEvent === true,
         signal,
       });
+      summary.written = true;
       writeLogSummary(result.stoppedReason, result.emitted, opts.json);
-    }, undefined, signal);
+    }, undefined, signal).catch((error: unknown) => {
+      // A signal while the tunnel or the connection was still being set up.
+      if (summary.written || !isAbortedBy(signal, error)) {
+        throw error;
+      }
+      writeLogSummary("signal", 0, opts.json);
+    });
   });
 }
 

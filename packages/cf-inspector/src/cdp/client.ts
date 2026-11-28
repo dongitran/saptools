@@ -41,10 +41,22 @@ export interface CdpWaitOptions<T> {
   readonly signal?: AbortSignal;
 }
 
+export interface CdpSendOptions {
+  /**
+   * Events that show the request is still being answered. Each one restarts
+   * the request timeout, so the request fails only after that long without
+   * progress. `Debugger.enable` answers once it has sent a
+   * `Debugger.scriptParsed` for every loaded script, which can take minutes
+   * over a slow tunnel.
+   */
+  readonly progressEvents?: readonly string[];
+}
+
 interface PendingRequest {
   readonly resolve: (value: unknown) => void;
   readonly reject: (error: Error) => void;
-  readonly timer: ReturnType<typeof setTimeout>;
+  timer: ReturnType<typeof setTimeout>;
+  readonly stopProgress: () => void;
 }
 
 interface ResponseWaiter {
@@ -157,22 +169,37 @@ export class CdpClient {
   public async send<TResult = unknown>(
     method: string,
     params: Record<string, unknown> = {},
+    options: CdpSendOptions = {},
   ): Promise<TResult> {
     if (this.closed) {
       throw this.closeReason ?? new CfInspectorError("INSPECTOR_CONNECTION_FAILED", "Connection closed");
     }
     const id = this.nextId++;
     const payload = JSON.stringify({ id, method, params });
+    const progressEvents = options.progressEvents ?? [];
     return await new Promise<TResult>((resolve, reject) => {
-      const timer = this.createRequestTimer(id, method, reject);
+      const restartTimer = (): void => {
+        const entry = this.pending.get(id);
+        if (entry === undefined) {
+          return;
+        }
+        clearTimeout(entry.timer);
+        entry.timer = this.createRequestTimer(id, method, reject, true);
+      };
+      const detachers = progressEvents.map((event) => this.on(event, restartTimer));
       this.pending.set(id, {
         resolve: (value): void => {
           resolve(value as TResult);
         },
         reject,
-        timer,
+        timer: this.createRequestTimer(id, method, reject, false),
+        stopProgress: (): void => {
+          for (const detach of detachers) {
+            detach();
+          }
+        },
       });
-      this.sendPayload(id, method, payload, timer, reject);
+      this.sendPayload(id, method, payload, reject);
     });
   }
 
@@ -322,13 +349,23 @@ export class CdpClient {
     return this.closed;
   }
 
+  /** Removes a request from the pending set, with its timer and progress listeners. */
+  private takePending(id: number): PendingRequest | undefined {
+    const pending = this.pending.get(id);
+    if (pending === undefined) {
+      return undefined;
+    }
+    this.pending.delete(id);
+    clearTimeout(pending.timer);
+    pending.stopProgress();
+    return pending;
+  }
+
   private handleResponse(parsed: ParsedMessage): void {
-    const pending = this.pending.get(parsed.id ?? -1);
+    const pending = this.takePending(parsed.id ?? -1);
     if (!pending) {
       return;
     }
-    this.pending.delete(parsed.id ?? -1);
-    clearTimeout(pending.timer);
     this.settleResponseWaiters(performance.now(), parsed.id);
     if (parsed.error) {
       pending.reject(
@@ -347,13 +384,17 @@ export class CdpClient {
     id: number,
     method: string,
     reject: (error: Error) => void,
+    progressSeen: boolean,
   ): ReturnType<typeof setTimeout> {
     return setTimeout(() => {
-      this.pending.delete(id);
+      this.takePending(id);
+      const waited = `${this.requestTimeoutMs.toString()}ms`;
       reject(
         new CfInspectorError(
           "CDP_REQUEST_FAILED",
-          `CDP method ${method} timed out after ${this.requestTimeoutMs.toString()}ms`,
+          progressSeen
+            ? `CDP method ${method} made no progress for ${waited}`
+            : `CDP method ${method} timed out after ${waited}`,
         ),
       );
     }, this.requestTimeoutMs);
@@ -374,14 +415,12 @@ export class CdpClient {
     id: number,
     method: string,
     payload: string,
-    timer: ReturnType<typeof setTimeout>,
     reject: (error: Error) => void,
   ): void {
     try {
       this.transport.send(payload);
     } catch (err: unknown) {
-      clearTimeout(timer);
-      this.pending.delete(id);
+      this.takePending(id);
       const message = err instanceof Error ? err.message : String(err);
       reject(new CfInspectorError("CDP_REQUEST_FAILED", `Failed to send ${method}: ${message}`));
     }
@@ -393,11 +432,9 @@ export class CdpClient {
     }
     this.closed = true;
     this.closeReason = reason;
-    for (const [, pending] of this.pending) {
-      clearTimeout(pending.timer);
-      pending.reject(reason);
+    for (const id of [...this.pending.keys()]) {
+      this.takePending(id)?.reject(reason);
     }
-    this.pending.clear();
     this.settleResponseWaiters();
     this.emitter.emit("__close__", reason);
     this.emitter.removeAllListeners();
