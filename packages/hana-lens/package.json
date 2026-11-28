@@ -56,6 +56,6 @@
     "url": "https://github.com/dongitran/saptools/issues"
   },
   "dependencies": {
-    "re2js": "2.8.6"
+    "re2js": "2.10.0"
   }
 }
