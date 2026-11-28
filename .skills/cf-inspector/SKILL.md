@@ -82,7 +82,7 @@ cf-inspector watch --port 9229 \
   --max-events 50
 ```
 
-Use `log` for low-impact observation. It creates a non-pausing logpoint from a conditional breakpoint expression that reports each hit through a CDP binding (`Runtime.addBinding`), so nothing is written to the app's own stdout or log stream. It streams JSON Lines and does not intentionally pause the inspectee. `--expr` and `--condition` see the frame's `this`, `arguments`, and locals, and each must be a single expression (no trailing `;`).
+Use `log` for low-impact observation. It creates a non-pausing logpoint from a conditional breakpoint expression that reports each hit through a CDP binding (`Runtime.addBinding`), so nothing is written to the app's own stdout or log stream. It streams JSON Lines and never pauses the inspectee: while it is attached, V8 also skips `debugger` statements and exceptions. `--expr` and `--condition` see the frame's `this`, `arguments`, and locals, and each must be a single expression (no trailing `;`). Each event carries `value` (a string exactly as returned, or the JSON text of another value) and `type` (`typeof`); values longer than `--max-value-length` are cut inside the inspectee and marked `truncated` with their `originalLength`.
 
 ```bash
 cf-inspector log --port 9229 \
@@ -209,7 +209,7 @@ Use `--remote-root` when local source paths need anchoring to remote V8 script U
 ```bash
 --remote-root /home/vcap/app
 --remote-root 'regex:^/(home/vcap/app|example-root-.*)$'
---remote-root '/^\/home\/vcap\/app$/i'
+--remote-root 'regex:^/home/vcap/app$'
 ```
 
 The path mapper folds TypeScript and JavaScript runtime extensions, so a local `dist/foo.js` can match inspector URLs ending in `.js`, `.mjs`, or other loaded runtime extensions.
@@ -284,7 +284,8 @@ Common `CfInspectorError.code` values:
 - `INSPECTOR_DISCOVERY_FAILED`: `/json/list` did not expose a target.
 - `INSPECTOR_CONNECTION_FAILED`: WebSocket handshake or transport failed.
 - `TARGET_ALREADY_DEBUGGED`: another live local `cf-inspector` process owns the target; wait for it to finish.
-- `CDP_REQUEST_FAILED`: CDP method failed.
+- `CDP_REQUEST_FAILED`: CDP method failed. `Debugger.enable` fails only after 60 s without a new script, so a slow tunnel to a large app is waited out.
+- `ABORTED`: a signal stopped a one-shot command; SIGINT, SIGTERM, and SIGHUP all stop any command cleanly and close its tunnel.
 - `BREAKPOINT_NOT_HIT`: timeout while waiting for a matching pause.
 - `UNRELATED_PAUSE`: target paused elsewhere and strict mode was enabled.
 - `UNRELATED_PAUSE_TIMEOUT`: target stayed paused elsewhere until timeout.
