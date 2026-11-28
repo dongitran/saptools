@@ -305,6 +305,53 @@ describe("result show", () => {
   });
 });
 
+describe("result show and search --length", () => {
+  beforeEach(() => {
+    vi.mocked(resultStore.readResultSession).mockResolvedValue(session());
+  });
+
+  it("limits only the cell value of a window, not its type, length, or offset", async () => {
+    const output = captureStdout();
+
+    await run("result", "show", "q0000000a", "--row", "1", "--column", "NOTES", "--length", "2");
+
+    expect(output.text()).toBe("ROW,COLUMN,TYPE,ORIGINAL_LENGTH,OFFSET,VALUE\r\n1,NOTES,text,8,0,lo\n");
+  });
+
+  it("counts a binary window in bytes", async () => {
+    const output = captureStdout();
+
+    await run("result", "show", "q0000000a", "--row", "1", "--column", "BLOB", "--offset", "1", "--length", "2");
+
+    expect(output.text()).toBe("ROW,COLUMN,TYPE,ORIGINAL_LENGTH,OFFSET,VALUE\r\n1,BLOB,binary,3,1,0x0203\n");
+  });
+
+  it("keeps the full JSON path and type when --length shortens a value", async () => {
+    const output = captureStdout();
+
+    await run("result", "show", "q0000000a", "--row", "1", "--column", "DOC", "--path", "/items/0/name", "--length", "3");
+
+    expect(output.text()).toBe("PATH,TYPE,VALUE\r\n/items/0/name,string,fir\n");
+  });
+
+  it("keeps the summary fields whole", async () => {
+    const output = captureStdout();
+
+    await run("result", "show", "q0000000a", "--length", "3");
+
+    expect(output.text()).toContain("q0000000a,2,8,false,");
+    expect(output.text()).toContain("2026-09-08T00:00:00.000Z");
+  });
+
+  it("keeps the full match path in search output and shortens only the preview", async () => {
+    const output = captureStdout();
+
+    await run("result", "search", "q0000000a", "first", "--length", "3");
+
+    expect(output.text()).toContain("/items/0/name");
+  });
+});
+
 describe("result search", () => {
   it("prints the matches as CSV", async () => {
     vi.mocked(resultStore.readResultSession).mockResolvedValue(session());

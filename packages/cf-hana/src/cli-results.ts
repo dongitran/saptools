@@ -31,6 +31,14 @@ import type {
   SqlParam,
 } from "./types.js";
 
+/**
+ * Cell limit for the tables that `result show` and `result search` print. The
+ * value or preview they carry is already cut to `--length` (in bytes for a
+ * binary cell), so a second cut here would only damage the type, length,
+ * offset, and path fields printed next to it.
+ */
+const WHOLE_CELLS = Number.MAX_SAFE_INTEGER;
+
 interface ShowOptions {
   readonly row?: number;
   readonly column?: string;
@@ -129,7 +137,7 @@ async function runShow(ref: string, options: ShowOptions): Promise<void> {
     ) {
       throw new CfHanaError("CONFIG", "--column, --path, and --offset require --row");
     }
-    print(summaryCsv(session, length));
+    print(summaryCsv(session));
     return;
   }
   if (options.column === undefined) {
@@ -147,7 +155,7 @@ async function runShow(ref: string, options: ShowOptions): Promise<void> {
       TYPE: row.type,
       VALUE: row.value,
     }));
-    print(csv(rows, ["PATH", "TYPE", "VALUE"], length));
+    print(csv(rows, ["PATH", "TYPE", "VALUE"], WHOLE_CELLS));
     return;
   }
   const window = readCellWindow(
@@ -169,12 +177,12 @@ async function runShow(ref: string, options: ShowOptions): Promise<void> {
         },
       ],
       ["ROW", "COLUMN", "TYPE", "ORIGINAL_LENGTH", "OFFSET", "VALUE"],
-      length,
+      WHOLE_CELLS,
     ),
   );
 }
 
-function summaryCsv(session: Awaited<ReturnType<typeof readResultSession>>, length: number): string {
+function summaryCsv(session: Awaited<ReturnType<typeof readResultSession>>): string {
   const compact = formatCompactCsv(session.result, DEFAULT_CELL_LIMIT);
   return csv(
     [
@@ -188,7 +196,7 @@ function summaryCsv(session: Awaited<ReturnType<typeof readResultSession>>, leng
       },
     ],
     ["REF", "ROWS", "COLUMNS", "ROW_TRUNCATED", "TRUNCATED_CELLS", "EXPIRES_AT"],
-    length,
+    WHOLE_CELLS,
   );
 }
 
@@ -208,7 +216,7 @@ async function runSearch(ref: string, text: string, options: SearchOptions): Pro
     PATH: match.path,
     PREVIEW: match.preview,
   }));
-  print(csv(rows, ["ROW", "COLUMN", "OFFSET", "PATH", "PREVIEW"], length));
+  print(csv(rows, ["ROW", "COLUMN", "OFFSET", "PATH", "PREVIEW"], WHOLE_CELLS));
 }
 
 function cellExportValue(value: SqlParam, typeName?: string): string | Buffer {
