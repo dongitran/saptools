@@ -1,6 +1,11 @@
 # Changelog
 
-## Unreleased
+## 0.3.1 — 2026-11-28
+
+This correctness patch classifies SSH failures correctly on current CF CLIs, makes every
+copy-paste remediation command select its target, and shortens startup. Two fixes change observable
+behavior, and their bullets below are marked **Behavior change**. Both concern the opt-in restart
+path: it can now run on CF CLI v7+, and it requires `cf ssh-enabled` to name the app itself.
 
 - **Disabled app SSH is no longer reported as a permission problem.** CF CLI v6.40+ and v7+ print
   the same "not authorized" error for an app whose own SSH flag is off as for a user without the
