@@ -1,9 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
+  collectListedScripts,
   compileScriptUrlFilter,
   warnOnListScriptsSelection,
 } from "../../src/cli/commands/listScripts.js";
+import type { InspectorSession } from "../../src/inspector/types.js";
 
 const writeErrorSpy = vi.spyOn(process.stderr, "write");
 
@@ -20,6 +22,20 @@ function captureStderr(fn: () => void): string {
   fn();
   return output;
 }
+
+describe("list-scripts output", () => {
+  it("flags an inline source map instead of printing its data", () => {
+    const scripts = new Map([
+      ["1", { scriptId: "1", url: "file:///app/a.js", sourceMapURL: `data:application/json;base64,${"A".repeat(5_000)}` }],
+      ["2", { scriptId: "2", url: "file:///app/b.js", sourceMapURL: "b.js.map" }],
+    ]);
+    const session = { isolate: { kind: "main" }, scripts } as unknown as InspectorSession;
+    expect(collectListedScripts([session])).toEqual([
+      { scriptId: "1", url: "file:///app/a.js", inlineSourceMap: true, isolate: { kind: "main" } },
+      { scriptId: "2", url: "file:///app/b.js", sourceMapURL: "b.js.map", isolate: { kind: "main" } },
+    ]);
+  });
+});
 
 describe("list-scripts filtering", () => {
   it("matches escaped literal characters in script URL patterns", () => {

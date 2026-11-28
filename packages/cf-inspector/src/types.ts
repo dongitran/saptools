@@ -278,6 +278,8 @@ export interface ScriptInfo {
 
 export interface ListedScriptInfo extends ScriptInfo {
   readonly isolate: InspectorIsolate;
+  /** Set instead of `sourceMapURL` when the source map is inline, a `data:` URL. */
+  readonly inlineSourceMap?: true;
 }
 
 export interface InspectorConnectOptions {

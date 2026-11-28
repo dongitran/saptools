@@ -106,3 +106,6 @@ export type {
 
 export { openCfTunnel, openOwnedCfTunnel } from "./cf/tunnel.js";
 export type { OpenedTunnel, TunnelTarget } from "./cf/tunnel.js";
+
+// The client every session carries as `session.client`.
+export type { CdpClient, CdpSendOptions } from "./cdp/client.js";

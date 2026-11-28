@@ -363,7 +363,15 @@ export async function openTarget(
       dispose: (): Promise<void> => Promise.resolve(),
     };
   }
-  reportProgress?.(formatCfTunnelStatus("starting"));
+  // The debugger reports its start as well, so a repeated message is dropped.
+  let lastMessage: string | undefined;
+  const report = (message: string): void => {
+    if (message !== lastMessage) {
+      lastMessage = message;
+      reportProgress?.(message);
+    }
+  };
+  report(formatCfTunnelStatus("starting"));
   const tunnel = await openCfTunnel({
     region: target.region,
     ...(target.apiEndpoint === undefined ? {} : { apiEndpoint: target.apiEndpoint }),
@@ -376,7 +384,7 @@ export async function openTarget(
       ? {}
       : {
           onStatus: (status: SessionStatus, message?: string): void => {
-            reportProgress(message ?? formatCfTunnelStatus(status));
+            report(message ?? formatCfTunnelStatus(status));
           },
         }),
   });
