@@ -1,6 +1,6 @@
 // cspell:words NEXTVAL
 import { DestructiveStatementError, ReadOnlyViolationError } from "./errors.js";
-import { chainRunsAnonymousBlock } from "./routine-carve-out.js";
+import { chainReplacesRoutine, chainRunsAnonymousBlock } from "./routine-carve-out.js";
 import {
   isIdentifierChar,
   keywordAt,
@@ -194,7 +194,8 @@ export function inspectStatement(sql: string): StatementInspection {
       destructive:
         DESTRUCTIVE_DDL_KEYWORDS.has(keyword) ||
         replacesExistingObject(tail) ||
-        chainRunsAnonymousBlock(sql),
+        chainRunsAnonymousBlock(sql) ||
+        chainReplacesRoutine(sql),
       multiStatement: false,
     };
   }
@@ -376,7 +377,9 @@ export function assertGuardAllows(sql: string, config: GuardConfig): void {
   if (decision.violation === "read-only") {
     throw new ReadOnlyViolationError(decision.reason ?? "read-only mode blocks this statement");
   }
-  throw new DestructiveStatementError(decision.reason ?? "destructive statement blocked");
+  throw new DestructiveStatementError(decision.reason ?? "destructive statement blocked", {
+    overridable: decision.violation === "destructive",
+  });
 }
 
 interface SqlWord {

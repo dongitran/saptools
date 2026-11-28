@@ -182,7 +182,7 @@ describe("empty listings of a schema another binding of the app uses", () => {
     await printEmptyColumnsHint(client, "SCHEMA_BACKGROUND", "JOBS");
 
     expect(stderr.text()).toBe(
-      `cf-hana: no table or view "JOBS" visible in schema "SCHEMA_BACKGROUND"\n${BACKGROUND_RETRY}\n`,
+      `cf-hana: no table, view or synonym "JOBS" visible in schema "SCHEMA_BACKGROUND"\n${BACKGROUND_RETRY}\n`,
     );
     await client.close();
   });
@@ -198,7 +198,7 @@ describe("empty listings of a schema another binding of the app uses", () => {
     await printEmptyColumnsHint(client, "SCHEMA_BACKGROUND", "JOBS");
 
     expect(stderr.text()).toBe(
-      `cf-hana: no table or view "JOBS" visible in schema "SCHEMA_BACKGROUND"\n${BACKGROUND_RETRY}\n`,
+      `cf-hana: no table, view or synonym "JOBS" visible in schema "SCHEMA_BACKGROUND"\n${BACKGROUND_RETRY}\n`,
     );
     await client.close();
   });
@@ -259,7 +259,7 @@ describe("printEmptyColumnsHint", () => {
     await printEmptyColumnsHint(client, "APP_SCHEMA", "orders");
 
     expect(stderr.text()).toBe(
-      'cf-hana: no table or view "orders" visible in schema "APP_SCHEMA"\n' +
+      'cf-hana: no table, view or synonym "orders" visible in schema "APP_SCHEMA"\n' +
         "Did you mean:\n  APP_SCHEMA.ORDERS (TABLE)\n  APP_SCHEMA.ORDERS_VIEW (VIEW)\n",
     );
     await client.close();
@@ -272,7 +272,7 @@ describe("printEmptyColumnsHint", () => {
     await printEmptyColumnsHint(client, "app_schema", "ORDERS");
 
     expect(stderr.text()).toBe(
-      'cf-hana: no table or view "ORDERS" visible in schema "app_schema"; ' +
+      'cf-hana: no table, view or synonym "ORDERS" visible in schema "app_schema"; ' +
         'schema names are case-sensitive - did you mean "APP_SCHEMA"?\n',
     );
     await client.close();
@@ -284,7 +284,7 @@ describe("printEmptyColumnsHint", () => {
 
     await printEmptyColumnsHint(client, "APP_SCHEMA", "orders");
 
-    expect(stderr.text()).toBe('cf-hana: no table or view "orders" visible in schema "APP_SCHEMA"\n');
+    expect(stderr.text()).toBe('cf-hana: no table, view or synonym "orders" visible in schema "APP_SCHEMA"\n');
     await client.close();
   });
 
@@ -300,7 +300,7 @@ describe("printEmptyColumnsHint", () => {
     await printEmptyColumnsHint(client, "APP_SCHEMA", "TEMPLATE_USERS");
 
     expect(stderr.text()).toBe(
-      'cf-hana: no table or view "TEMPLATE_USERS" visible in schema "APP_SCHEMA"\n' +
+      'cf-hana: no table, view or synonym "TEMPLATE_USERS" visible in schema "APP_SCHEMA"\n' +
         "Did you mean:\n  APP_SCHEMA.TEMPLATE_USER (SYNONYM)\n",
     );
     await client.close();
@@ -329,7 +329,7 @@ describe("schema names that match once trimmed", () => {
     await printEmptyColumnsHint(client, " APP_SCHEMA ", "ORDERS");
 
     expect(stderr.text()).toBe(
-      'cf-hana: no table or view "ORDERS" visible in schema " APP_SCHEMA "; ' +
+      'cf-hana: no table, view or synonym "ORDERS" visible in schema " APP_SCHEMA "; ' +
         'spaces count in schema names - did you mean "APP_SCHEMA"?\n',
     );
     await client.close();
@@ -416,7 +416,7 @@ describe("printColumnsListingHint", () => {
     await printColumnsListingHint(client, "APP_SCHEMA", "orders", { columns: [] });
 
     expect(stderr.text()).toBe(
-      'cf-hana: no table or view "orders" visible in schema "APP_SCHEMA"\n' +
+      'cf-hana: no table, view or synonym "orders" visible in schema "APP_SCHEMA"\n' +
         "Did you mean:\n  APP_SCHEMA.ORDERS (TABLE)\n  APP_SCHEMA.ORDERS_VIEW (VIEW)\n",
     );
     await client.close();

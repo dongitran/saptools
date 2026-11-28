@@ -420,6 +420,25 @@ describe("spawnTunnel", () => {
     await expect(resultPromise).resolves.toBeUndefined();
   });
 
+  it("never signals a forward that has already exited, whose pid may belong to another process by now", async () => {
+    const child = new FakeChild(4242);
+    const killProcess = vi.fn();
+    const spawnProcess: SpawnTunnelProcessFn = (_command, _args) => {
+      queueMicrotask(() => {
+        child.emit("exit", 1);
+      });
+      return child;
+    };
+
+    await expect(
+      spawnTunnel(
+        { ...BASE_PARAMS, deadline: Date.now() + 10_000 },
+        { spawnProcess, probePort: () => Promise.resolve(false), killProcess, allocatePort: () => Promise.resolve(39_012) },
+      ),
+    ).resolves.toBeUndefined();
+    expect(killProcess).not.toHaveBeenCalled();
+  });
+
   it("resolves undefined when the process exits before the port opens", async () => {
     const child = new FakeChild(4242);
     const spawnProcess: SpawnTunnelProcessFn = (_command, _args) => {

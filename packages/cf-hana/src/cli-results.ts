@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import { fstatSync } from "node:fs";
 import type { Stats } from "node:fs";
 import { realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
@@ -395,6 +396,64 @@ async function outputKind(path: string): Promise<"absent" | "file" | "directory"
   return stats.isDirectory() ? "directory" : "other";
 }
 
+/** Names that open this process's own stdout or stderr. */
+const STANDARD_STREAM_PATHS: ReadonlyMap<string, 1 | 2> = new Map([
+  ["/dev/stdout", 1],
+  ["/dev/fd/1", 1],
+  ["/proc/self/fd/1", 1],
+  ["/dev/stderr", 2],
+  ["/dev/fd/2", 2],
+  ["/proc/self/fd/2", 2],
+]);
+
+function sameFile(stats: Stats, fd: number): boolean {
+  try {
+    const stream = fstatSync(fd);
+    return stream.dev === stats.dev && stream.ino === stats.ino;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The standard stream `path` writes to: one named directly, or a regular file
+ * that stdout or stderr is redirected to. Such a target must be written
+ * through the stream itself; replacing the file would drop everything else
+ * the redirect collects, and reopening it would truncate an appending one.
+ */
+async function standardStreamOf(path: string): Promise<1 | 2 | undefined> {
+  const named = STANDARD_STREAM_PATHS.get(path);
+  if (named !== undefined) {
+    return named;
+  }
+  let stats: Stats;
+  try {
+    stats = await stat(path);
+  } catch {
+    return undefined;
+  }
+  if (!stats.isFile()) {
+    return undefined;
+  }
+  if (sameFile(stats, 1)) {
+    return 1;
+  }
+  return sameFile(stats, 2) ? 2 : undefined;
+}
+
+async function writeToStream(fd: 1 | 2, data: string | Buffer): Promise<void> {
+  const stream = fd === 1 ? process.stdout : process.stderr;
+  await new Promise<void>((resolve, reject) => {
+    stream.write(data, (error) => {
+      if (error === null || error === undefined) {
+        resolve();
+        return;
+      }
+      reject(error);
+    });
+  });
+}
+
 async function removeQuietly(path: string): Promise<void> {
   try {
     await rm(path, { force: true });
@@ -407,10 +466,16 @@ async function removeQuietly(path: string): Promise<void> {
  * Write an exported cell 0600 whether or not the file exists: `writeFile`'s
  * `mode` applies only to a file it creates, so an existing 0644 file stayed
  * 0644. A 0600 file written beside the target and renamed over it also never
- * leaves a half-written value. A device or pipe such as `/dev/stdout` has no
- * mode of its own to make private, so it is written to directly.
+ * leaves a half-written value. This process's own stdout or stderr, also when
+ * redirected to a file, is written through the stream, and another device or
+ * pipe, which has no mode of its own to make private, is written to directly.
  */
 async function writePrivateFile(path: string, data: string | Buffer): Promise<void> {
+  const stream = await standardStreamOf(path);
+  if (stream !== undefined) {
+    await writeStep(path, "while writing to it", () => writeToStream(stream, data));
+    return;
+  }
   const kind = await outputKind(path);
   if (kind === "directory") {
     throw new CfHanaError("CONFIG", `Could not write ${path}: it is a directory; give the path of a file to write`);

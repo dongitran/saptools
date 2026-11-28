@@ -36,8 +36,8 @@ password re-authentication.
 - **Compact CLI results** — CLI `SELECT`/`WITH` output is compact CSV with
   bounded cells; truncated exact values are retained automatically for follow-up inspection.
 - **Full-value CLI formats** — `query --format table|json|json-compact|csv`
-  prints every cell in full without changing the compact-CSV default; `json` is the
-  one that keeps `NULL`, `''` and `'NULL'` apart (`TIMESTAMP` values carry
+  prints every cell in full without changing the compact-CSV default; `json` and
+  `json-compact` keep `NULL`, `''` and `'NULL'` apart (`TIMESTAMP` values carry
   milliseconds, the precision the driver reads).
 - **Safety guard** — opt-in read-only mode and a destructive-statement guard
   (blocks destructive DDL, unscoped `UPDATE`/`DELETE`, and unconditional matched deletes).
@@ -207,7 +207,8 @@ statement runs, after surrounding spaces are trimmed:
   to pass a fraction there, write `CAST(? AS DECIMAL(p,s))` in place of the `?`.
 - `DECIMAL`, `REAL` and `DOUBLE` placeholders take number text (`1`, `-0.5`, `.5`,
   `1e3`) within the type's range; `-`, `+` or `e5` alone are refused rather than bound
-  as 0.
+  as 0. The driver writes a `DECIMAL` with at most 34 significant digits, so a longer
+  value is refused rather than rounded; pass it as text through `TO_DECIMAL(?)`.
 - `DATE` takes `YYYY-MM-DD`, `YYYY-M-D`, `YYYY/MM/DD` or `YYYYMMDD`, and binds the date
   of a timestamp. `TIME` takes `H:MM` or `HH:MM`, optionally with `:SS` and a fraction,
   24-hour or with AM/PM, and binds the time of a timestamp. `TIMESTAMP` takes a date
@@ -220,8 +221,9 @@ statement runs, after surrounding spaces are trimmed:
   `bigint` is bound as its text, and a `Buffer` is refused for character types (a
   `CLOB`/`NCLOB` takes its bytes). Integer and `DECIMAL` placeholders also take a
   `bigint`; a JavaScript number outside the exactly representable range is refused for
-  `BIGINT` (pass a string or a `bigint`). Arrays and plain objects are refused: each `?`
-  takes one value, so write `IN (?, ?)` for a list.
+  `BIGINT` (pass a string or a `bigint`). `undefined` is refused (pass `null` for NULL),
+  and so is a `Buffer` for a numeric placeholder. Arrays and plain objects are refused:
+  each `?` takes one value, so write `IN (?, ?)` for a list.
 
 Any other value is refused before the statement runs, with a message naming the
 parameter's position and the forms its placeholder accepts.
@@ -231,8 +233,8 @@ parameter's position and the forms its placeholder accepts.
 With no `query --format`, successful `SELECT`/`WITH` output remains compact CSV
 for backward compatibility. An explicit format prints every value in full:
 
-- `query --format json` returns `[{COLUMN: value, ...}]`. It is the only format
-  that keeps `NULL`, an empty string, and the text `NULL` apart.
+- `query --format json` returns `[{COLUMN: value, ...}]`. It and `json-compact` are
+  the formats that keep `NULL`, an empty string, and the text `NULL` apart.
 - `query --format json-compact` returns `[value, ...]` for a single-column
   projection and falls back to row objects for multiple columns.
 - `query --format csv` returns RFC 4180 CSV, with `NULL` as an empty field. A row of a
@@ -316,15 +318,16 @@ read as JavaScript numbers, so one with more than about 15 significant digits is
 printed rounded.
 
 `result show` prints at most `--length` characters (128 by default; bytes for a
-binary cell) of a value on one line. Whenever the summary, row, cell or `--path` view
-does not show a value exactly (cut to the length, or with line breaks and tabs shown as
+binary cell) of a value on one line. Whenever the row, cell or `--path` view does not
+show a value exactly (cut to the length, or with line breaks and tabs shown as
 spaces), it says so on stderr and names the cells, and an `--offset` past the end of a
 value is reported too; `result export` writes the exact value. Offsets count Unicode
 characters (code points), the same unit in `result show --offset` and in `result
 search`, which matches case-insensitively with Unicode case folding and also searches
 number, boolean and date cells. `result search` prints at most `--limit` matches (20 by
-default) and says on stderr when there were more. The summary's `TRUNCATED_CELLS` is
-counted at the `--cell-limit` the query used. `result export` writes a private file
+default) and says on stderr when there were more. The summary's `TRUNCATED_CELLS` counts
+the cells the query's compact output did not show exactly, at the `--cell-limit` it used:
+cut cells, and cells whose line breaks or tabs were shown as spaces. `result export` writes a private file
 (mode 0600) through a temporary file in the target's directory renamed over the target,
 so an existing file's mode is never kept, and says on stderr when the cell is NULL (the
 file is then empty). Every `result` command accepts the `ref=q...` line exactly as
@@ -352,7 +355,8 @@ Pruning only ever removes a result that has expired, or a ref directory it has v
 error, a partial write, or a format a newer `cf-hana` wrote — is deliberately left on disk and
 reported by `cf-hana result prune` on stderr, so a downgrade or a stale global install cannot destroy
 saved results it merely fails to understand. `cf-hana result show` says which of those happened
-rather than reporting a readable file as missing.
+rather than reporting a readable file as missing. `list` and `prune` go by each ref's summary, so a
+manifest damaged after it was saved is noticed when it is read: `result show` reports it.
 
 The trade-off is that a result this version cannot read is then kept indefinitely: no TTL reaches it,
 and the only way to reclaim it today is `cf-hana result clear`, which removes every saved result it can see — it does not reclaim a leftover `<ref>.tmp-<pid>` directory from an interrupted save.
@@ -416,7 +420,7 @@ query error and simply omits suggestions.
 | `connect(selector, options?)` | Open a reusable, pooled `HanaClient`. |
 | `query(selector, sql, params?, options?)` | One-shot: connect, query, close. |
 | `withConnection(selector, work, options?)` | Run `work` with a client that auto-closes. |
-| `HanaClient` | `query`, `execute`, `backupWriteStatement`, `selectFrom`, `count`, `insertInto`, `update`, `deleteFrom`, `transaction`, `listSchemas`, `listTables`, `listCatalogObjects`, `listColumns`, `explain`, `ping`, `close`. |
+| `HanaClient` | `query`, `execute`, `backupWriteStatement`, `selectFrom`, `count`, `insertInto`, `update`, `deleteFrom`, `transaction`, `listSchemas`, `listTables`, `listCatalogObjects` (tables, views and synonyms), `listColumns` (follows a synonym to its object), `describeColumns` (also names that object), `explain`, `ping`, `close`. |
 | `createDriver`, `formatResult`, `build*` | Lower-level building blocks. |
 
 `ConnectOptions` highlights: `role` (`runtime` | `hdi`), `bindingName` /
@@ -524,8 +528,8 @@ statement kind, SQL text, parameter count, row count, truncation flag, and elaps
 time. Parameter values, credentials, certificates, and result rows are not stored, but
 the SQL text is kept as written, so a value typed inline (rather than passed with
 `--param`) is kept with it. Files are named by UTC date, like each entry's timestamp,
-have no size limit, and a file whose last line lacks its line break is repaired before
-the next entry is appended.
+have no size limit, and a file whose last line lacks its line break gets one before the
+next entry is appended, so that entry stays a line of its own.
 
 History retention runs opportunistically after each append and deletes dated
 history files older than five days (counted in UTC days). Helper SQL is not recorded as user SQL history:
@@ -569,8 +573,9 @@ transaction with it. Rows that other sessions change in between, and rows that a
 time- or randomness-dependent condition selects differently at the two moments (for
 example `WHERE TS < ADD_SECONDS(CURRENT_UTCTIMESTAMP, -3600)`), can differ between the
 backup and the write. `DROP`, `TRUNCATE`, `ALTER`, `RENAME`, `CALL`, `DO`, `EXEC`,
-`IMPORT` and the other statements that need `--allow-destructive` are not backed up
-at all. For the supported write forms
+`IMPORT` and the other DDL, privilege and unchecked statements that need
+`--allow-destructive` are not backed up at all; an unscoped `UPDATE`/`DELETE`, which
+needs it too, is backed up as a whole-table copy. For the supported write forms
 above, cf-hana refuses execution if it cannot identify a trustworthy target,
 derive a safe pre-image, preserve the backup within the 256 MiB ceiling, or
 write the backup files. This refusal cannot be overridden with
@@ -620,8 +625,9 @@ mode `0600`.
   inside a chain of routine definitions, with or without a `;` after the routine's
   `END`), dynamic SQL (`EXEC`, `EXECUTE IMMEDIATE`), `IMPORT`, an ODBC escape such as
   `{call P()}`, and a statement without a leading keyword, apart from a parenthesized
-  `SELECT`/`WITH`. None of these is backed up, so `--allow-destructive` runs them
-  without a pre-write copy.
+  `SELECT`/`WITH`. The DDL, privilege and unchecked statements in this list are not
+  backed up, so `--allow-destructive` runs them without a pre-write copy; an unscoped
+  `UPDATE`/`DELETE` or matched `MERGE DELETE` is still backed up, as a whole-table copy.
 - **Single statement per call** is an enforced, guarded property: a SQL
   argument containing more than one genuine top-level statement (separated
   by a real, non-quoted, non-commented `;`) is refused unconditionally — not
@@ -673,8 +679,10 @@ HANA Cloud instances are frequently IP-allowlisted to only accept connections
 from inside the same Cloud Foundry landscape. When a direct connection fails
 in a way that means the initial socket could never be established — not an
 authentication, privilege, or query failure, and not a host that completed the TLS
-handshake but answered the driver's first request slowly (that login gets the whole
-connect timeout instead of the driver's fixed 5 s) — `cf-hana` can retry through an
+handshake but answered the driver's first request slowly (that login gets the connect
+timeout instead of the driver's fixed 5 s; only a direct attempt that runs out of the
+15 s cap described below still counts as a connectivity failure) — `cf-hana` can retry
+through an
 SSH port-forward opened via `cf ssh` against another app in the same org/space,
 which usually can reach the host even when your machine cannot.
 

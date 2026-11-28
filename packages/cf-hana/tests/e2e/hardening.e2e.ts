@@ -723,7 +723,7 @@ test("User gets headers and a case hint instead of a DML message for empty catal
   expect(columns.exitCode).toBe(0);
   expect(columns.stdout).toContain("COLUMN | TYPE | LENGTH | NULLABLE | POSITION");
   expect(columns.stdout).not.toContain("row(s) affected");
-  expect(columns.stderr).toContain('no table or view "existing_table" visible in schema "APP_SCHEMA"');
+  expect(columns.stderr).toContain('no table, view or synonym "existing_table" visible in schema "APP_SCHEMA"');
   expect(columns.stderr).toContain("Did you mean:\n  APP_SCHEMA.EXISTING_TABLE (TABLE)");
 });
 

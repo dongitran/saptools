@@ -156,8 +156,15 @@ class HdbConnection implements DriverConnection {
   private closed = false;
   private lostError: CfHanaError | undefined;
   private readonly running = new Set<FailRunning>();
+  /**
+   * An ES private field, not a TypeScript `private` one: hdb's Client keeps
+   * the password and CA certificate in its settings, and a plain property
+   * would show them to anyone who logs or inspects the connection.
+   */
+  readonly #client: HdbClient;
 
-  constructor(private readonly client: HdbClient) {
+  constructor(client: HdbClient) {
+    this.#client = client;
     client.on("close", () => {
       this.loseConnection(
         new CfHanaError("CONNECTION", "HANA connection closed before the statement's result arrived"),
@@ -181,14 +188,14 @@ class HdbConnection implements DriverConnection {
   }
 
   setAutoCommit(enabled: boolean): Promise<void> {
-    this.client.setAutoCommit(enabled);
+    this.#client.setAutoCommit(enabled);
     return Promise.resolve();
   }
 
   async commit(): Promise<void> {
     this.assertOpen();
     await this.track<null>((settle) => {
-      this.client.commit((error) => {
+      this.#client.commit((error) => {
         settle(error, null);
       });
     });
@@ -197,7 +204,7 @@ class HdbConnection implements DriverConnection {
   async rollback(): Promise<void> {
     this.assertOpen();
     await this.track<null>((settle) => {
-      this.client.rollback((error) => {
+      this.#client.rollback((error) => {
         settle(error, null);
       });
     });
@@ -209,11 +216,11 @@ class HdbConnection implements DriverConnection {
     }
     this.closed = true;
     await new Promise<void>((resolve) => {
-      this.client.disconnect(() => {
+      this.#client.disconnect(() => {
         resolve();
       });
     });
-    this.client.close();
+    this.#client.close();
   }
 
   destroy(): void {
@@ -221,15 +228,15 @@ class HdbConnection implements DriverConnection {
     this.loseConnection(
       new CfHanaError("CONNECTION", "HANA connection was dropped before the statement's result arrived"),
     );
-    this.client.destroy();
+    this.#client.destroy();
   }
 
   isClosed(): boolean {
     return (
       this.closed ||
       this.lostError !== undefined ||
-      this.client.readyState === "closed" ||
-      this.client.readyState === "disconnected"
+      this.#client.readyState === "closed" ||
+      this.#client.readyState === "disconnected"
     );
   }
 
@@ -283,7 +290,7 @@ class HdbConnection implements DriverConnection {
 
   private async prepareStatement(sql: string): Promise<HdbStatement> {
     return await this.track<HdbStatement>((settle) => {
-      this.client.prepare(sql, settle);
+      this.#client.prepare(sql, settle);
     });
   }
 

@@ -112,7 +112,8 @@ async function connectForCli(selector: string, options: ConnectOptions): Promise
 
 function fail(error: unknown): never {
   process.stderr.write(`${CLI_NAME}: ${errorMessage(error)}\n`);
-  if (error instanceof DestructiveStatementError) {
+  // Only where the flag would help: it never runs two statements or an unclosed parenthesis.
+  if (error instanceof DestructiveStatementError && error.overridable) {
     process.stderr.write(
       `${CLI_NAME}: on the command line that is --allow-destructive; ` +
         "use it only when this exact statement is intended\n",
@@ -332,14 +333,15 @@ function withConnectionOptions(command: Command): Command {
     .option(
       "--read-only",
       "run reads only: refuse everything but SELECT/WITH, and reads that lock rows " +
-        "(FOR UPDATE, FOR SHARE LOCK), write (SELECT ... INTO) or advance a sequence (NEXTVAL)",
+        "(FOR UPDATE, FOR SHARE LOCK), write (SELECT ... INTO), advance a sequence (NEXTVAL) " +
+        "or call a procedure ({call ...}), anywhere in the statement",
       false,
     )
     .option(
       "--allow-destructive",
-      "run statements the guard blocks as destructive: DROP/TRUNCATE/ALTER, unscoped " +
-        "UPDATE/DELETE, unconditional MERGE DELETE, CALL, DO, ODBC escapes, and statements " +
-        "without a leading keyword",
+      "run statements the guard blocks as destructive: DROP/TRUNCATE/ALTER/RENAME, CREATE OR " +
+        "REPLACE, unscoped UPDATE/DELETE, unconditional MERGE DELETE, GRANT/REVOKE, CALL, DO, " +
+        "EXEC, IMPORT, ODBC escapes, and statements without a leading keyword",
       false,
     )
     .option(
@@ -546,7 +548,10 @@ function registerQueryCommand(program: Command): void {
     .description("run a single SQL statement")
     .option("--param <value>", "bind a SQL parameter (repeatable)", collectParam, [])
     .option("--save", "save exact returned rows for follow-up inspection", false)
-    .option("--no-auto-save", "do not auto-save exact rows when compact output truncates cells")
+    .option(
+      "--no-auto-save",
+      "do not auto-save exact rows when compact output cuts cells or shows their line breaks as spaces",
+    )
     .option("--format <format>", "full-value format: table, json, json-compact, or csv")
     .option("--cell-limit <n>", "maximum visible characters per data cell", integerOption("--cell-limit"))
     .option("--result-ttl-minutes <n>", "minutes before a saved result expires", integerOption("--result-ttl-minutes"))

@@ -13,6 +13,13 @@ const DEFAULT_ESTABLISHING_STALE_MS = 2 * DEFAULT_TUNNEL_FALLBACK_BUDGET_MS;
  * read empty only for an instant. One still not a valid record after this
  * long was left by an interrupted write, a full disk or another cf-hana
  * version, and is treated as abandoned.
+ *
+ * Forward compatibility rests on this: since 0.10.0 any `<sha256(host)>.json`
+ * that is not a valid version-1 record is taken over once it is this old,
+ * because such a file used to block tunnelling to its host for good. A later
+ * cf-hana that changes the record format must therefore store it under a new
+ * file name, or this version would take its records over and leave their
+ * tunnels running unrecorded until the keepalive ends them.
  */
 const UNREADABLE_RECORD_GRACE_MS = 2_000;
 const DEFAULT_POLL_INTERVAL_MS = 300;

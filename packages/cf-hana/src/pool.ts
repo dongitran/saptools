@@ -215,6 +215,9 @@ export class ConnectionPool {
       connection = await Connection.open(this.#driver, this.#config);
     } catch (error) {
       this.#created -= 1;
+      // The slot this open held is free again: a caller queued behind it
+      // would otherwise wait out its whole acquire timeout.
+      this.#servePendingWaiters();
       throw error;
     }
     this.#busy.add(connection);

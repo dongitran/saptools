@@ -8,8 +8,9 @@
  * `summary.json` (what list and prune need). Refs saved before summaries
  * existed hold only the manifest.
  */
+import { randomBytes } from "node:crypto";
 import type { Dirent } from "node:fs";
-import { readFile, readdir, rm, stat } from "node:fs/promises";
+import { readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -178,11 +179,12 @@ export async function listRefEntries(root: string): Promise<readonly RefEntry[]>
 }
 
 /**
- * `full` is `result list` and `result prune`: a ref without a usable summary
- * has its manifest read to learn its expiry. `light` is the housekeeping every
- * other operation does first: it goes by summaries alone and leaves such a ref
- * `deferred`, because parsing every saved manifest — up to 256 MiB each — is
- * what made a one-row `result show` take seconds.
+ * `full` is `result list` and `result prune`, which also check that each
+ * summarized ref still has its manifest. `light` is the housekeeping every
+ * other operation does first, by summaries alone: parsing every saved
+ * manifest — up to 256 MiB each — is what made a one-row `result show` take
+ * seconds. In both, a ref without a usable summary has its manifest read once
+ * to learn its expiry, and is given a summary then.
  */
 export type SweepMode = "full" | "light";
 
@@ -197,12 +199,11 @@ export interface SweepOutcome extends PruneOutcome {
 
 type RefState =
   | { readonly kind: "active"; readonly summary: ResultSessionSummary }
-  | { readonly kind: "expired" | "empty" | "retained" | "deferred" };
+  | { readonly kind: "expired" | "empty" | "retained" };
 
 const EXPIRED: RefState = { kind: "expired" };
 const EMPTY: RefState = { kind: "empty" };
 const RETAINED: RefState = { kind: "retained" };
-const DEFERRED: RefState = { kind: "deferred" };
 
 function listedSummary(ref: string, from: StoredSummary): ResultSessionSummary {
   return {
@@ -233,6 +234,25 @@ async function summaryState(
   return { kind: "active", summary: listedSummary(ref, summary) };
 }
 
+/**
+ * Give a ref read through its manifest the summary it lacks, so no later sweep
+ * has to parse that manifest again. Best effort: a store this process cannot
+ * write keeps working, at the cost of the parse.
+ */
+async function backfillSummary(directory: string, summary: StoredSummary): Promise<void> {
+  const temporary = join(directory, `.${SUMMARY_FILE_NAME}.${randomBytes(4).toString("hex")}.tmp`);
+  try {
+    await writeFile(temporary, `${JSON.stringify(summary)}\n`, { encoding: "utf8", mode: 0o600, flag: "wx" });
+    await rename(temporary, join(directory, SUMMARY_FILE_NAME));
+  } catch {
+    try {
+      await rm(temporary, { force: true });
+    } catch {
+      // Nothing to report: the summary only saves a later parse.
+    }
+  }
+}
+
 async function manifestState(ref: string, directory: string, now: number): Promise<RefState> {
   const read = await readManifestFile(join(directory, MANIFEST_FILE_NAME));
   if (read.ok) {
@@ -247,7 +267,8 @@ async function manifestState(ref: string, directory: string, now: number): Promi
       return EXPIRED;
     }
     // The expiry in effect, which differs from `expiresAt` when that could not be read.
-    const summary = { ...toStoredSummary(read.session), expiresAt: new Date(expiry).toISOString() };
+    const summary = { ...toStoredSummary(read.session), ref, expiresAt: new Date(expiry).toISOString() };
+    await backfillSummary(directory, summary);
     return { kind: "active", summary: listedSummary(ref, summary) };
   }
   if (read.failure !== "absent") {
@@ -265,10 +286,13 @@ async function inspectRef(entry: RefEntry, root: string, now: number, mode: Swee
   if (summary.kind === "valid") {
     return await summaryState(entry.ref, summary.summary, directory, now, mode);
   }
-  if (mode === "full") {
-    return await manifestState(entry.ref, directory, now);
+  if (summary.kind === "absent" && (await isEmptyDirectory(directory))) {
+    return EMPTY;
   }
-  return summary.kind === "absent" && (await isEmptyDirectory(directory)) ? EMPTY : DEFERRED;
+  // A ref without a usable summary (saved before summaries existed) is read
+  // once, by whichever command touches the store first, and given a summary;
+  // deferring it to list and prune kept an expired one on disk past its TTL.
+  return await manifestState(entry.ref, directory, now);
 }
 
 async function removeSessionDirectory(path: string): Promise<boolean> {
@@ -305,8 +329,6 @@ export async function sweep(options: SweepOptions, mode: SweepMode): Promise<Swe
         break;
       case "retained":
         retainedRefs.push(entry.ref);
-        break;
-      case "deferred":
         break;
       case "expired":
       case "empty":

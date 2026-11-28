@@ -81,11 +81,12 @@ describe("formatUsageError", () => {
     );
   });
 
-  it("points SQL that starts with a dash at the -- separator", () => {
+  it("points an argument that starts with a dash, such as commented SQL, at the -- separator", () => {
     expect(formatUsageError("error: unknown option '-- note\nSELECT 1 FROM DUMMY'\n")).toBe(
       "cf-hana: unknown option '-- note\nSELECT 1 FROM DUMMY'\n" +
-        'cf-hana: SQL that starts with "-" must come after a "--" separator, with every option ' +
-        'before it: cf-hana query <selector> [options] -- "<sql>"\n',
+        'cf-hana: an argument that starts with "-", such as SQL that begins with a -- comment, ' +
+        'must come after a "--" separator, with every option before it, for example: ' +
+        'cf-hana query <selector> [options] -- "<sql>"\n',
     );
   });
 

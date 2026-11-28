@@ -1,10 +1,15 @@
 // cspell:words APIKEY APIKEYS PASSWD PASSWORDLESS
-/** The forward runs on the CF session alone, so it never carries a login. */
+/**
+ * The forward runs on the CF session alone, so it never carries a login, nor,
+ * inside a CF container, the app's VCAP data with every binding's credentials.
+ */
 const LOGIN_VARIABLES: ReadonlySet<string> = new Set([
   "SAP_EMAIL",
   "SAP_PASSWORD",
   "CF_USERNAME",
   "CF_PASSWORD",
+  "VCAP_SERVICES",
+  "VCAP_APPLICATION",
 ]);
 
 const SECRET_SEGMENTS: ReadonlySet<string> = new Set([
@@ -17,6 +22,8 @@ const SECRET_SEGMENTS: ReadonlySet<string> = new Set([
   "PASSWD",
   "PASS",
   "PASSPHRASE",
+  "PWD",
+  "PAT",
   "CREDENTIAL",
   "CREDENTIALS",
   "APIKEY",
@@ -24,7 +31,20 @@ const SECRET_SEGMENTS: ReadonlySet<string> = new Set([
 ]);
 
 /** Segments that name a secret only when a `KEY` segment follows them. */
-const KEY_QUALIFIERS: ReadonlySet<string> = new Set(["API", "PRIVATE", "ACCESS"]);
+const KEY_QUALIFIERS: ReadonlySet<string> = new Set([
+  "API",
+  "PRIVATE",
+  "ACCESS",
+  "SSH",
+  "SIGNING",
+  "ENCRYPTION",
+  "SERVICE",
+  "MASTER",
+]);
+
+/** Proxies may carry a login the forward needs to get out; any other URL with one is withheld. */
+const PROXY_VARIABLES: ReadonlySet<string> = new Set(["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"]);
+const URL_WITH_LOGIN = /:\/\/[^/@\s:]+:[^/@\s]*@/;
 const KEY_SEGMENTS: ReadonlySet<string> = new Set(["KEY", "KEYS"]);
 
 /** `GITHUB_TOKEN`, `vault-token` and `npmAuthToken` all have a `TOKEN` segment. */
@@ -49,8 +69,13 @@ export function isSecretVariableName(name: string): boolean {
   );
 }
 
-function isWithheld(name: string): boolean {
-  return LOGIN_VARIABLES.has(name.toUpperCase()) || isSecretVariableName(name);
+function isWithheld(name: string, value: string): boolean {
+  const upper = name.toUpperCase();
+  return (
+    LOGIN_VARIABLES.has(upper) ||
+    isSecretVariableName(name) ||
+    (!PROXY_VARIABLES.has(upper) && URL_WITH_LOGIN.test(value))
+  );
 }
 
 /**
@@ -64,7 +89,7 @@ function isWithheld(name: string): boolean {
 export function tunnelProcessEnv(base: NodeJS.ProcessEnv, cfHome: string | undefined): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
   for (const [name, value] of Object.entries(base)) {
-    if (value !== undefined && !isWithheld(name)) {
+    if (value !== undefined && !isWithheld(name, value)) {
       env[name] = value;
     }
   }

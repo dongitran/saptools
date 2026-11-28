@@ -654,14 +654,21 @@ describe("a summary is saved beside each manifest", () => {
     expect(await readdir(resultsDir())).toEqual(["q20000002"]);
   });
 
-  it("leaves a ref saved without a summary to list and prune, the commands that parse its manifest", async () => {
-    // An earlier version saved it: learning its expiry means parsing the whole manifest.
+  it("removes an expired ref saved without a summary at the first command that touches the store", async () => {
+    // An earlier version saved it: learning its expiry means parsing the whole manifest, once.
     await plant("q00000020", manifestJson({ expiresAt: "2020-01-01T00:00:00.000Z" }));
     await createResultSession({ result: sampleResult(), info }, { saptoolsRoot: rootDir, ref: "qabc12345" });
-    await readResultSession("qabc12345", { saptoolsRoot: rootDir });
 
-    await expect(sortedEntries(resultsDir())).resolves.toEqual(["q00000020", "qabc12345"]);
-    expect(await pruneResultSessions({ saptoolsRoot: rootDir })).toEqual({ removed: 1, failed: 0, retainedRefs: [] });
+    await expect(sortedEntries(resultsDir())).resolves.toEqual(["qabc12345"]);
+  });
+
+  it("gives an active ref saved without a summary its summary when a command first reads it", async () => {
+    const directory = await plant("q00000023", manifestJson({ createdAt: T0, expiresAt: "2099-01-01T00:00:00.000Z" }));
+    await createResultSession({ result: sampleResult(), info }, { saptoolsRoot: rootDir, ref: "qabc12346" });
+
+    const summary: unknown = JSON.parse(await readFile(join(directory, "summary.json"), "utf8"));
+    expect(summary).toMatchObject({ version: 1, ref: "q00000023", expiresAt: "2099-01-01T00:00:00.000Z", rowCount: 1 });
+    expect((await stat(join(directory, "summary.json"))).mode & 0o777).toBe(0o600);
   });
 
   it("lists a ref saved without a summary from its manifest", async () => {

@@ -170,6 +170,18 @@ describe("writeSqlBackup metadata", () => {
     });
   });
 
+  it("records a bigint parameter as its exact digits instead of failing to serialize it", async () => {
+    const record = await writeSqlBackup(
+      sampleBackupInput({ statementParams: [9007199254740993n, "a"], selectParams: [9007199254740993n] }),
+      { now: fixedNow(), saptoolsRoot: join(rootDir, ".saptools") },
+    );
+
+    await expect(readJson(record.metadataPath)).resolves.toMatchObject({
+      statementParams: [{ kind: "bigint", value: "9007199254740993" }, { kind: "string", value: "a" }],
+      selectParams: [{ kind: "bigint", value: "9007199254740993" }],
+    });
+  });
+
   it("records every parameter type so it can be bound again as it was", async () => {
     const record = await writeSqlBackup(
       sampleBackupInput({

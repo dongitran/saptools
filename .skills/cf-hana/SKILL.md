@@ -56,7 +56,7 @@ cf-hana query eu10/example-org/space-demo/app-demo "SELECT ID, STATUS FROM ORDER
 
 Use `--limit <n>` to request more than 100 rows. Use `--cell-limit <n>` to change visible cell length, up to 10,000. If compact output truncates cells, the CLI auto-saves exact rows and prints a concrete ref on stderr; use `--no-auto-save` to opt out.
 
-For full values on stdout, use `query --format json|json-compact|csv|table`; only `json` keeps `NULL`, an empty string, and the text `NULL` apart. Do not combine `--save` with `--format`. `json-compact` returns a flat value array for one query column and row objects otherwise. Columns that share a name (`A.ID, B.ID`) come back as `ID`, `ID_2`, ... with a stderr note; give them `AS` aliases to choose the names.
+For full values on stdout, use `query --format json|json-compact|csv|table`; only the JSON formats (`json`, `json-compact`) keep `NULL`, an empty string, and the text `NULL` apart. Do not combine `--save` with `--format`. `json-compact` returns a flat value array for one query column and row objects otherwise. Columns that share a name (`A.ID, B.ID`) come back as `ID`, `ID_2`, ... with a stderr note; give them `AS` aliases to choose the names.
 
 Use the saved ref for follow-up inspection:
 
@@ -89,9 +89,11 @@ pre-images before executing. One of those writes is refused if its required
 pre-image cannot be derived or stored, even with `--allow-destructive`.
 
 Use `tables` and `columns` for schema discovery; `columns` describes tables and views,
-while `tables` lists tables only (query `SYS.VIEWS` for views). Schema and object names
-are case-sensitive as stored (usually upper case); an empty listing prints a stderr note
-naming a differently-cased schema or close table and view names (it can also mean a
+and for a synonym (how HDI containers reach each other's tables) the object it stands
+for, named on stderr, while `tables` lists tables only (query `SYS.VIEWS` for views).
+Schema and object names are case-sensitive as stored (usually upper case); an empty
+listing prints a stderr note naming a differently-cased schema, close table, view and
+synonym names, or the binding of the app that uses that schema (it can also mean a
 missing privilege). Use `json-compact` for flat name lists:
 
 ```bash
@@ -117,7 +119,7 @@ Key options:
 - `--limit <n>`: request more than the default 100 rows for bare reads.
 - `--cell-limit <n>`: change visible cell length for compact CSV.
 - `--no-auto-save`: do not retain exact rows when compact output truncates cells.
-- `--format table|json|json-compact|csv`: request full-value query output or catalog formats (only `json` keeps `NULL` apart from empty text).
+- `--format table|json|json-compact|csv`: request full-value query output or catalog formats (only the JSON formats keep `NULL` apart from empty text).
 - `--result-ttl-minutes <n>`: change explicit or automatic saved-result expiry.
 - `--read-only`: block every write, and reads that change state anywhere in the
   statement, subqueries included (`FOR UPDATE`, `FOR SHARE LOCK`, `NEXTVAL`,

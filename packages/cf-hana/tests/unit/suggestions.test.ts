@@ -201,6 +201,26 @@ describe("extractReferencedObjectNames", () => {
       "SELECT * FROM SALES.ORDERS FOR UPDATE NOWAIT",
       [{ schema: "SALES", name: "ORDERS" }],
     ],
+    [
+      "UPSERT OTHER_SCHEMA.X VALUES (1) WITH PRIMARY KEY",
+      [{ schema: "OTHER_SCHEMA", name: "X" }],
+    ],
+    [
+      "upsert other_schema.x (a) select a from source.s",
+      [{ schema: "OTHER_SCHEMA", name: "X" }, { schema: "SOURCE", name: "S" }],
+    ],
+    [
+      "REPLACE OTHER_SCHEMA.X VALUES (1)",
+      [{ schema: "OTHER_SCHEMA", name: "X" }],
+    ],
+    [
+      "MERGE INTO SALES.T USING OTHER_SCHEMA.X S ON SALES.T.ID = S.ID WHEN MATCHED THEN UPDATE SET A = S.A",
+      [{ schema: "SALES", name: "T" }, { schema: "OTHER_SCHEMA", name: "X" }],
+    ],
+    [
+      "SELECT REPLACE(NOTE, 'a', 'b') AS N FROM SALES.ORDERS",
+      [{ schema: "SALES", name: "ORDERS" }],
+    ],
   ])("lists every table %s reads or writes, in order", (sql, expected) => {
     expect(extractReferencedObjectNames(sql)).toEqual(expected);
   });

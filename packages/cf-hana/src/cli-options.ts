@@ -13,8 +13,9 @@ export function formatUsageError(text: string): string {
   const unknownOption = UNKNOWN_OPTION.exec(text)?.[1];
   const hint =
     unknownOption !== undefined && /\s/.test(unknownOption)
-      ? `${CLI_NAME}: SQL that starts with "-" must come after a "--" separator, with every option ` +
-        `before it: ${CLI_NAME} query <selector> [options] -- "<sql>"\n`
+      ? `${CLI_NAME}: an argument that starts with "-", such as SQL that begins with a -- comment, ` +
+        'must come after a "--" separator, with every option before it, for example: ' +
+        `${CLI_NAME} query <selector> [options] -- "<sql>"\n`
       : "";
   return `${text.replace(COMMANDER_ERROR_PREFIX, `${CLI_NAME}: `)}${hint}`;
 }

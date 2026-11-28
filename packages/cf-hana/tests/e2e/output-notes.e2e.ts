@@ -1,10 +1,11 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { spawn } from "node:child_process";
+import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { expect, test } from "@playwright/test";
 
-import { fakeCfTracePath, fakeTracePath, runCli, setupFakeCfBin } from "./helpers.js";
+import { CLI_PATH, fakeCfTracePath, fakeTracePath, runCli, setupFakeCfBin } from "./helpers.js";
 
 const SELECTOR = "eu10/example-org/space-demo/app-demo";
 
@@ -116,6 +117,30 @@ test("User is told a write did not run when its pre-write backup failed", async 
   expect(result.exitCode).toBe(1);
   expect(result.stderr).toContain("cf-hana: the pre-write backup failed, so the write was not run\n");
   expect(result.stderr).not.toContain("backup saved to");
+});
+
+test("User exporting to /dev/stdout keeps the file that stdout is redirected to", async () => {
+  const saved = await runCli(["query", SELECTOR, "SELECT * FROM ITEMS", "--read-only", "--save"], fakeEnv());
+  const ref = savedRef(saved.stdout);
+  const log = join(home, "run.log");
+  await writeFile(log, "line 1\nline 2\n", { mode: 0o644 });
+  const before = await stat(log);
+
+  const exitCode = await new Promise<number | null>((resolve) => {
+    const child = spawn(
+      "sh",
+      ["-c", `node "${CLI_PATH}" result export ${ref} --row 1 --column NAME --output /dev/stdout >> "${log}"`],
+      { env: { ...process.env, SAPTOOLS_AUTO_UPDATE: "off", ...fakeEnv() }, stdio: "ignore" },
+    );
+    child.on("close", resolve);
+  });
+
+  const after = await stat(log);
+  const content = await readFile(log, "utf8");
+  expect(exitCode).toBe(0);
+  expect(after.ino).toBe(before.ino);
+  expect(after.mode & 0o777).toBe(0o644);
+  expect(content.startsWith("line 1\nline 2\nsample-row")).toBe(true);
 });
 
 test("User sees the saved summary count cells at the query's own cell limit", async () => {

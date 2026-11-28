@@ -307,6 +307,13 @@ describe("statement terminators", () => {
       selectSql: "SELECT * FROM ORDERS WHERE ID = 1",
     });
   });
+
+  it.each(["; DELETE FROM ORDERS WHERE ID = 1", ";; -- lead\n DELETE FROM ORDERS WHERE ID = 1"])(
+    "backs up a write that leading separators precede, %j, like its bare form",
+    (sql) => {
+      expect(buildWriteBackupPlan(sql)).toMatchObject({ selectSql: "SELECT * FROM ORDERS WHERE ID = 1" });
+    },
+  );
 });
 
 describe("final check of the backup SELECT", () => {

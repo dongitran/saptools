@@ -42,6 +42,24 @@ function waitForMicrotasks(): Promise<void> {
 }
 
 describe("ConnectionPool", () => {
+  it("serves a queued caller at once when the open it waited behind fails", async () => {
+    const { driver, pool } = makePool(undefined, { max: 1, acquireTimeoutMs: 60_000 });
+    driver.connectErrors.push(new Error("login refused"));
+
+    const first = settlement(pool.acquire());
+    const second = settlement(pool.acquire());
+    const stillWaiting = new Promise((resolve) => {
+      setTimeout(() => {
+        resolve("still waiting");
+      }, 200);
+    });
+
+    await expect(first).resolves.toMatchObject({ message: "login refused" });
+    await expect(Promise.race([second, stillWaiting])).resolves.toMatchObject({ resolved: expect.anything() });
+    expect(driver.connectCount).toBe(2);
+    await pool.drain();
+  });
+
   it("opens a connection on acquire and reuses it after release", async () => {
     const { driver, pool } = makePool();
     const first = await pool.acquire();

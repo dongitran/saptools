@@ -1,4 +1,6 @@
 // cspell:words SECONDDATE CESU EHDBCLOSE
+import { inspect } from "node:util";
+
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { DriverConnectParams, DriverConnection } from "../../src/driver/types.js";
@@ -255,6 +257,17 @@ afterEach(() => {
 });
 
 describe("hdb driver", () => {
+  it("keeps the hdb client, whose settings hold the password, out of an inspected connection", async () => {
+    const state = mockState();
+    const connection = await openMockConnection(state);
+    // hdb's Client keeps its connect options, the password included, in `_settings`.
+    Reflect.set(state.clients[0] ?? {}, "_settings", { password: "db-password", ca: "CA-CERT" });
+
+    const shown = `${inspect(connection, { depth: null, showHidden: true })}${JSON.stringify(connection)}`;
+    expect(shown).not.toContain("db-password");
+    expect(shown).not.toContain("CA-CERT");
+  });
+
   it("preserves a successful query result when statement cleanup fails", async () => {
     const state = mockState({ dropError: new Error("drop failed") });
     const connection = await openMockConnection(state);

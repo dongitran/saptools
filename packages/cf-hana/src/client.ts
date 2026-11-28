@@ -331,7 +331,7 @@ export class HanaClient {
     return await this.#pool.withConnection((connection) => listTables(connection, schema));
   }
 
-  /** List table and view names in a schema for typo suggestions. */
+  /** List table, view and synonym names in a schema for typo suggestions. */
   async listCatalogObjects(schema: string): Promise<readonly CatalogObjectInfo[]> {
     return await this.#pool.withConnection((connection) => listCatalogObjects(connection, schema));
   }

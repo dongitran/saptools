@@ -339,10 +339,19 @@ function introducesTable(tokens: readonly Token[], index: number): boolean {
       return previous === "INSERT" || previous === "MERGE";
     case "TABLE":
       return previous === "TRUNCATE";
+    case "UPSERT":
+    case "REPLACE":
+      // Only as the statement's own verb: REPLACE elsewhere is the string function.
+      return index === 0;
+    case "USING":
+      return keyword(tokens[0]) === "MERGE";
     default:
       return false;
   }
 }
+
+/** Targets that a column list may follow: `INSERT INTO T (A)`, `UPSERT T (A)`. */
+const TARGETS_WITH_COLUMN_LIST = new Set(["INTO", "UPSERT", "REPLACE"]);
 
 interface AliasRead {
   readonly alias: string | undefined;
@@ -385,6 +394,8 @@ interface TableReference {
   readonly position: number;
   readonly name: MissingObjectName;
   readonly alias: string | undefined;
+  /** The keyword the table follows (FROM, JOIN, INTO, USING, ...). */
+  readonly introducedBy?: string;
 }
 
 interface ListEntry {
@@ -417,14 +428,15 @@ function readListEntry(
   return { reference: undefined, next: readAlias(tokens, afterGroup(tokens, open)).next };
 }
 
-/** The tables named right after FROM, JOIN, UPDATE, INTO or TABLE, through a comma list. */
+/** The tables named right after FROM, JOIN, UPDATE, INTO, TABLE, UPSERT, REPLACE or USING, through a comma list. */
 function referenceList(tokens: readonly Token[], keywordIndex: number): readonly TableReference[] {
   const references: TableReference[] = [];
-  const isInto = keyword(tokens[keywordIndex]) === "INTO";
-  let entry = readListEntry(tokens, keywordIndex + 1, isInto);
+  const introducedBy = keyword(tokens[keywordIndex]);
+  const takesColumnList = TARGETS_WITH_COLUMN_LIST.has(introducedBy);
+  let entry = readListEntry(tokens, keywordIndex + 1, takesColumnList);
   while (entry !== undefined) {
     if (entry.reference !== undefined) {
-      references.push(entry.reference);
+      references.push({ ...entry.reference, introducedBy });
     }
     entry =
       tokens[entry.next]?.kind === "comma" ? readListEntry(tokens, entry.next + 1, false) : undefined;
@@ -516,7 +528,8 @@ export function tablesForColumn(sql: string, qualifier: readonly string[]): read
 
 /** The last table a statement names: the one a failing statement most likely got wrong. */
 export function extractMissingObjectName(sql: string): MissingObjectName | undefined {
-  return extractReferencedObjectNames(sql).at(-1);
+  // A MERGE source is read, but the statement's own tables are the likelier miss.
+  return tableReferences(sql).findLast((reference) => reference.introducedBy !== "USING")?.name;
 }
 
 export interface InvalidColumnReference {

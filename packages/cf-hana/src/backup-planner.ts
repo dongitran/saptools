@@ -541,7 +541,10 @@ export function buildWriteBackupPlan(
   }
   // Once that check passed, nothing but comments and blanks follows a
   // top-level ';'; leaving them out keeps the backup SELECT one statement.
-  const code = (splitTopLevelStatements(trimmed)[0] ?? trimmed).trim();
+  // Leading separators leave blank segments first, and a write behind them
+  // must be backed up like its bare form rather than run with no plan.
+  const segments = splitTopLevelStatements(trimmed);
+  const code = (segments.find((segment) => firstKeyword(segment) !== "") ?? segments[0] ?? trimmed).trim();
   const leading = firstKeyword(code);
   // A WITH-prefixed write's real keyword sits after its CTE definitions; the
   // per-keyword builders below locate their target/WHERE/VALUES relative to

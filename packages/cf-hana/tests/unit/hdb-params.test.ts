@@ -245,7 +245,7 @@ describe("bindParameters", () => {
     "0.1e-6176",
     "1000e-6179",
     `1${"0".repeat(34)}e6100`,
-    `${"9".repeat(35)}e6077`,
+    `${"9".repeat(34)}e6112`,
     "0e7000",
   ])("refuses the DECIMAL text %j, whose exponent hdb would write out of range", (value) => {
     expect(bindError(() => bindParameters([value], inputs(DECIMAL))).message).toBe(
@@ -254,7 +254,30 @@ describe("bindParameters", () => {
   });
 
   it("binds DECIMAL text at the edges of the exponents hdb can write", () => {
-    const values = ["0.5e6112", "1000e-6176", `${"9".repeat(35)}e6076`, `1${"0".repeat(33)}5e6000`, "0.000e-10"];
+    const values = ["0.5e6112", "1000e-6176", `${"9".repeat(34)}e6111`, `1${"0".repeat(32)}5e6000`, "0.000e-10"];
+
+    expect(bindParameters(values, values.map(() => ({ dataType: DECIMAL, ioType: INPUT })))).toEqual(values);
+  });
+
+  it.each([
+    "1.0000000000000000000000000000000001",
+    "12345678901234567890123456789012345678",
+    `${"9".repeat(35)}e6076`,
+  ])("refuses DECIMAL text %j, whose digits past the 34th the driver would round away", (value) => {
+    expect(bindError(() => bindParameters([value], inputs(DECIMAL))).message).toBe(
+      `Parameter 1 has more significant digits than the driver writes for a DECIMAL placeholder ` +
+        `(at most 34); received ${JSON.stringify(value)}. Pass it as text through TO_DECIMAL(?) in place of the ?`,
+    );
+  });
+
+  it("refuses a bigint with more than 34 significant digits for a DECIMAL placeholder", () => {
+    expect(bindError(() => bindParameters([12345678901234567890123456789012345678n], inputs(DECIMAL))).message).toContain(
+      "has more significant digits than the driver writes for a DECIMAL placeholder (at most 34)",
+    );
+  });
+
+  it("binds DECIMAL text whose only extra digits are leading or trailing zeros", () => {
+    const values = [`1${"0".repeat(40)}`, `0.${"0".repeat(40)}1`, `${"1".repeat(34)}.000000`];
 
     expect(bindParameters(values, values.map(() => ({ dataType: DECIMAL, ioType: INPUT })))).toEqual(values);
   });
@@ -307,7 +330,8 @@ describe("bindParameters", () => {
   it("leaves text, DECIMAL, NULL, and non-text values for hdb to bind", () => {
     const buffer = Buffer.from("ab");
     const date = new Date(0);
-    expect(bindParameters(["0.7", "1.50", null, true, buffer, date], inputs(NVARCHAR, DECIMAL, INTEGER, INTEGER, INTEGER, INTEGER))).toEqual(
+    // A Buffer goes to a binary placeholder: on a numeric one hdb would read it as a number.
+    expect(bindParameters(["0.7", "1.50", null, true, buffer, date], inputs(NVARCHAR, DECIMAL, INTEGER, INTEGER, VARBINARY, INTEGER))).toEqual(
       ["0.7", "1.50", null, true, buffer, date],
     );
   });
@@ -380,6 +404,23 @@ describe("bindParameters", () => {
 });
 
 describe("bindParameters: one value per placeholder", () => {
+  it("refuses undefined, which hdb would bind as NULL, also when no placeholder is described", () => {
+    const message = "Parameter 2 has no value; received undefined. Pass null to bind NULL";
+
+    expect(bindError(() => bindParameters([1, undefined], inputs(INTEGER, NVARCHAR))).message).toBe(message);
+    expect(bindError(() => bindParameters([1, undefined], undefined)).message).toBe(message);
+  });
+
+  it.each([
+    [INTEGER, "an INTEGER"],
+    [DOUBLE, "a DOUBLE"],
+    [DECIMAL, "a DECIMAL"],
+  ])("refuses a Buffer for a %s placeholder, which hdb would read as a number", (dataType, placeholder) => {
+    expect(bindError(() => bindParameters([Buffer.from("0x10")], inputs(dataType))).message).toBe(
+      `Parameter 1 must be a number for ${placeholder} placeholder; received a Buffer of 4 bytes`,
+    );
+  });
+
   it("refuses an array value, naming its position, before hdb sees it", () => {
     expect(bindError(() => bindParameters(["a", ["b", "c"]], inputs(NVARCHAR, NVARCHAR))).message).toBe(
       `Parameter 2 ${SINGLE_VALUE}; received an array of 2 items. ${LIST_HINT}`,

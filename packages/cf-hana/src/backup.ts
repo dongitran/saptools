@@ -7,7 +7,7 @@ import type { WriteBackupOperation, WriteBackupPlan } from "./backup-planner.js"
 import { MAX_RESULT_STORE_BYTES } from "./config.js";
 import { BackupRequiredError } from "./errors.js";
 import { formatCsv } from "./format.js";
-import type { QueryResult, SqlParam } from "./types.js";
+import type { QueryResult } from "./types.js";
 
 export { buildWriteBackupPlan } from "./backup-planner.js";
 export type { WriteBackupOperation, WriteBackupPlan };
@@ -25,10 +25,11 @@ export interface SqlBackupWriteInput {
   readonly result: QueryResult;
   readonly selector?: string;
   /** The write's own parameter values, in placeholder order. */
-  readonly statementParams?: readonly SqlParam[] | undefined;
+  /** `unknown`: JavaScript callers can pass a bigint, which `SqlParam` does not declare. */
+  readonly statementParams?: readonly unknown[] | undefined;
   /** The pre-image SELECT that read `result`, and its parameter values. */
   readonly selectSql?: string | undefined;
-  readonly selectParams?: readonly SqlParam[] | undefined;
+  readonly selectParams?: readonly unknown[] | undefined;
   /** Where the rows came from: the binding's schema, the binding, and the HANA host. */
   readonly schema?: string | undefined;
   readonly bindingName?: string | undefined;
@@ -64,7 +65,9 @@ type StoredParam =
   | { readonly kind: "number"; readonly value: number }
   | { readonly kind: "boolean"; readonly value: boolean }
   | { readonly kind: "date"; readonly value: string }
-  | { readonly kind: "buffer"; readonly value: string };
+  | { readonly kind: "buffer"; readonly value: string }
+  | { readonly kind: "bigint"; readonly value: string }
+  | { readonly kind: "unsupported"; readonly type: string };
 
 function defaultSaptoolsRoot(): string {
   return join(homedir(), SAPTOOLS_DIR_NAME);
@@ -100,9 +103,13 @@ function backupBaseName(input: SqlBackupWriteInput, now: Date): string {
   ].join("-");
 }
 
-function storedParam(value: SqlParam): StoredParam {
-  if (value === null) {
+function storedParam(value: unknown): StoredParam {
+  if (value === null || value === undefined) {
     return { kind: "null" };
+  }
+  // JSON.stringify throws on a bigint, after the pre-image SELECT already ran.
+  if (typeof value === "bigint") {
+    return { kind: "bigint", value: value.toString() };
   }
   if (Buffer.isBuffer(value)) {
     return { kind: "buffer", value: value.toString("base64") };
@@ -119,10 +126,14 @@ function storedParam(value: SqlParam): StoredParam {
   if (typeof value === "number") {
     return { kind: "number", value };
   }
-  return { kind: "boolean", value };
+  if (typeof value === "boolean") {
+    return { kind: "boolean", value };
+  }
+  // Anything else is refused before HANA binds it, so only its type is worth keeping.
+  return { kind: "unsupported", type: typeof value };
 }
 
-function storedParams(values: readonly SqlParam[] | undefined): readonly StoredParam[] | null {
+function storedParams(values: readonly unknown[] | undefined): readonly StoredParam[] | null {
   return values === undefined ? null : values.map((value) => storedParam(value));
 }
 

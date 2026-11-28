@@ -78,7 +78,7 @@ export async function printEmptyColumnsHint(
   schema: string,
   table: string,
 ): Promise<void> {
-  const note = `${CLI_NAME}: no table or view "${table}" visible in schema "${schema}"`;
+  const note = `${CLI_NAME}: no table, view or synonym "${table}" visible in schema "${schema}"`;
   const extra = bindingNote(client, schema);
   let objects: readonly CatalogObjectInfo[];
   try {

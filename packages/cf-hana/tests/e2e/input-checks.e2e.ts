@@ -129,8 +129,9 @@ test("User is pointed at the -- separator when the SQL starts with a dash", asyn
   expect(result.stderr).toContain("cf-hana: unknown option '-- note");
   expect(result.stderr).not.toMatch(/^error: /m);
   expect(result.stderr).toContain(
-    "cf-hana: SQL that starts with \"-\" must come after a \"--\" separator, with every option before it: " +
-      "cf-hana query <selector> [options] -- \"<sql>\"",
+    'cf-hana: an argument that starts with "-", such as SQL that begins with a -- comment, must come ' +
+      'after a "--" separator, with every option before it, for example: ' +
+      'cf-hana query <selector> [options] -- "<sql>"',
   );
   await expect(readFakeCfTraceEntries(home)).resolves.toEqual([]);
 });
@@ -147,6 +148,26 @@ test("User is told which flag runs a destructive statement, and when to use it",
   );
   expect(readOnly.exitCode).toBe(1);
   expect(readOnly.stderr).not.toContain("--allow-destructive");
+  await expect(readFakeCfTraceEntries(home)).resolves.toEqual([]);
+});
+
+test("User is not pointed at --allow-destructive for a refusal that flag cannot lift", async () => {
+  const twoStatements = await runCli(
+    ["query", SELECTOR, "SELECT 1 FROM DUMMY; SELECT 2 FROM DUMMY", "--read-only"],
+    fakeEnv(),
+  );
+  const unclosed = await runCli(["query", SELECTOR, "SELECT (1 FROM DUMMY", "--read-only"], fakeEnv());
+  const alreadyAllowed = await runCli(
+    ["query", SELECTOR, "DELETE FROM ITEMS; DELETE FROM ORDERS", "--allow-destructive"],
+    fakeEnv(),
+  );
+
+  expect(twoStatements.stderr).toContain("cf-hana: only one SQL statement per call is allowed");
+  expect(unclosed.stderr).toContain("is never closed");
+  for (const result of [twoStatements, unclosed, alreadyAllowed]) {
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr).not.toContain("on the command line that is --allow-destructive");
+  }
   await expect(readFakeCfTraceEntries(home)).resolves.toEqual([]);
 });
 

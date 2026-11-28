@@ -336,6 +336,8 @@ function raceTunnelReadiness(
 ): Promise<TunnelReadiness | undefined> {
   return new Promise((resolve) => {
     let settled = false;
+    // Once the child has exited its pid is free for reuse, so it is never signalled again.
+    let exited = false;
     const timers: { poll?: NodeJS.Timeout; deadline?: NodeJS.Timeout } = {};
 
     const finish = (result?: TunnelReadiness): void => {
@@ -345,11 +347,11 @@ function raceTunnelReadiness(
       settled = true;
       clearInterval(timers.poll);
       clearTimeout(timers.deadline);
-      child.removeListener("exit", onAbort);
+      child.removeListener("exit", onExit);
       child.removeListener("error", onAbort);
-      if (result === undefined) {
+      if (result === undefined && !exited) {
         killProcess(child.pid);
-      } else {
+      } else if (result !== undefined) {
         child.unref();
       }
       resolve(result);
@@ -359,11 +361,16 @@ function raceTunnelReadiness(
       finish();
     }
 
+    function onExit(): void {
+      exited = true;
+      finish();
+    }
+
     // Attached synchronously, with no `await` since `spawn()` returned:
     // child_process.spawn reports a missing/unexecutable binary via an
     // async 'error' event, not a synchronous throw, and an EventEmitter
     // 'error' event with no listener throws uncaught.
-    child.on("exit", onAbort);
+    child.on("exit", onExit);
     child.on("error", onAbort);
 
     timers.poll = setInterval(() => {

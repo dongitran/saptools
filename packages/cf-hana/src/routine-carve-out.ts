@@ -12,6 +12,8 @@ const ROUTINE_KEYWORDS = new Set(["PROCEDURE", "FUNCTION", "TRIGGER"]);
 interface HeaderMatch {
   readonly end: number;
   readonly isTrigger: boolean;
+  /** `CREATE OR REPLACE`: the definition drops whatever routine already has that name. */
+  readonly replaces?: boolean;
 }
 
 /**
@@ -64,7 +66,11 @@ function routineHeaderEnd(sql: string, masked: string, start: number): HeaderMat
   const third = keywordAt(sql, second.end);
   const fourth = keywordAt(sql, third.end);
   return third.keyword === "REPLACE" && ROUTINE_KEYWORDS.has(fourth.keyword)
-    ? { end: skipRoutineName(sql, masked, fourth.end), isTrigger: fourth.keyword === "TRIGGER" }
+    ? {
+        end: skipRoutineName(sql, masked, fourth.end),
+        isTrigger: fourth.keyword === "TRIGGER",
+        replaces: true,
+      }
     : undefined;
 }
 
@@ -246,8 +252,18 @@ export function isAnonymousBlock(sql: string): boolean {
   return header !== undefined && isCompleteBody(sql, masked, header);
 }
 
-/** A routine definition only defines; an anonymous block runs as soon as it is sent. */
-type ChainChunkKind = "routine" | "block";
+/**
+ * A routine definition only defines, unless it replaces an existing routine;
+ * an anonymous block runs as soon as it is sent.
+ */
+type ChainChunkKind = "routine" | "replacing-routine" | "block";
+
+function chunkKind(routineHeader: HeaderMatch | undefined): ChainChunkKind {
+  if (routineHeader === undefined) {
+    return "block";
+  }
+  return routineHeader.replaces === true ? "replacing-routine" : "routine";
+}
 
 /**
  * The kind of each chunk of `sql`, in order, when `sql` is a routine/block
@@ -271,7 +287,7 @@ function chainChunkKinds(sql: string): readonly ChainChunkKind[] | undefined {
     if (bodyEnd === undefined) {
       return undefined;
     }
-    kinds.push(routineHeader === undefined ? "block" : "routine");
+    kinds.push(chunkKind(routineHeader));
     position = bodyEnd;
   }
 }
@@ -303,4 +319,9 @@ export function isRoutineOrBlockChain(sql: string): boolean {
  */
 export function chainRunsAnonymousBlock(sql: string): boolean {
   return chainChunkKinds(sql)?.includes("block") ?? false;
+}
+
+/** Whether a routine/block chain replaces an existing routine in any of its chunks, not only the first. */
+export function chainReplacesRoutine(sql: string): boolean {
+  return chainChunkKinds(sql)?.includes("replacing-routine") ?? false;
 }

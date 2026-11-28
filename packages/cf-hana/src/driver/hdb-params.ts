@@ -337,7 +337,26 @@ function hdbDecimalExponent(text: string): number {
   return exponent + digits.length - DECIMAL_DIGITS + dropped;
 }
 
+/**
+ * The digits of number text that carry value: leading zeros and the zeros
+ * that end it move into the exponent, so only the rest need room in the
+ * decimal128's 34 digits.
+ */
+function significantDigits(text: string): string {
+  const match = NUMBER_PARTS.exec(text);
+  return withoutTrailingZeros(`${match?.[1] ?? ""}${match?.[2] ?? ""}`.replace(/^0+/, ""));
+}
+
 function checkedDecimalText(text: string, position: number, shown: string | bigint): string {
+  // Past 34 digits hdb rounds silently, so a filter would match other rows.
+  if (significantDigits(text).length > DECIMAL_DIGITS) {
+    throw refuse(
+      position,
+      `has more significant digits than the driver writes for a DECIMAL placeholder (at most ${String(DECIMAL_DIGITS)})`,
+      shownValue(shown),
+      "Pass it as text through TO_DECIMAL(?) in place of the ?",
+    );
+  }
   const exponent = hdbDecimalExponent(text);
   if (exponent < DECIMAL_MIN_EXPONENT || exponent > DECIMAL_MAX_EXPONENT) {
     throw refuse(position, "is too large or too small for a DECIMAL placeholder", shownValue(shown));
@@ -468,7 +487,20 @@ function bindTextPlaceholder(value: unknown, type: TextType, dataType: number, p
   return value;
 }
 
+/** The numeric placeholder type a code names, or `undefined` for any other type. */
+function numericTypeName(dataType: number): string | undefined {
+  if (dataType === DECIMAL_TYPE_CODE) {
+    return "DECIMAL";
+  }
+  return INTEGER_TYPES.get(dataType)?.name ?? FLOAT_TYPES.get(dataType)?.name;
+}
+
 function bindParameter(value: unknown, dataType: number, position: number): unknown {
+  // hdb reads a Buffer for a number from its text: Buffer.from("0x10") bound 16.
+  const numericName = numericTypeName(dataType);
+  if (numericName !== undefined && Buffer.isBuffer(value)) {
+    throw refuse(position, `must be a number for ${placeholderOf(numericName)}`, describeBuffer(value.length));
+  }
   const integerType = INTEGER_TYPES.get(dataType);
   if (integerType !== undefined) {
     return bindInteger(value, integerType, position);
@@ -509,6 +541,10 @@ function isPlainObject(value: unknown): boolean {
  * it with "Unbound parameters found." or an error naming no parameter.
  */
 function assertSingleValue(value: unknown, position: number): void {
+  // hdb binds undefined as NULL, the very write the builders refuse it for.
+  if (value === undefined) {
+    throw refuse(position, "has no value", "undefined", "Pass null to bind NULL");
+  }
   if (Array.isArray(value)) {
     throw refuse(position, SINGLE_VALUE_REQUIREMENT, describeArray(value.length), LIST_HINT);
   }

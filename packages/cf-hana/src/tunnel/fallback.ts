@@ -28,6 +28,7 @@ import type { TunnelCacheOptions, TunnelOrgKey, TunnelReadyRecord } from "./cach
 import { buildCandidateList } from "./candidates.js";
 import { isConnectivityFailure, isUnattributedQueryFailure } from "./classifier.js";
 import {
+  isRecordedTunnelProcess,
   killTunnelProcess,
   spawnTunnel,
   withScopedCfSession,
@@ -269,7 +270,16 @@ async function finalizeCandidateConnection(
     }
     if (shouldDiscardTunnel(error)) {
       await discardQuietly(finalizeEstablishingFailed(config.host, cacheOptions));
-      (overrides.process?.killProcess ?? killTunnelProcess)(spawned.pid);
+      // The connect attempt above can take the whole timeout, so the pid is
+      // checked to still run this forward before it is signalled.
+      const stopFresh =
+        overrides.process?.killProcess ??
+        ((pid: number | undefined): void => {
+          if (pid !== undefined && isRecordedTunnelProcess(pid, spawned.localPort, config.host)) {
+            killTunnelProcess(pid);
+          }
+        });
+      stopFresh(spawned.pid);
       return undefined;
     }
     // The network path is proven even though this specific statement/setup

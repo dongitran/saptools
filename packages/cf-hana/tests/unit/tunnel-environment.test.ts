@@ -98,6 +98,34 @@ describe("tunnelProcessEnv", () => {
     expect(env).toEqual(needed);
   });
 
+  it("drops passwords named PWD, access tokens named PAT, key files and the CF container's VCAP data", () => {
+    const env = tunnelProcessEnv(
+      {
+        PATH: "/usr/bin",
+        DB_PWD: "x",
+        HANA_PWD: "x",
+        GITLAB_PAT: "x",
+        SSH_KEY: "x",
+        SIGNING_KEY: "x",
+        ENCRYPTION_KEY: "x",
+        SERVICE_KEY: "x",
+        MASTER_KEY: "x",
+        VCAP_SERVICES: "{}",
+        VCAP_APPLICATION: "{}",
+        DATABASE_URL: "postgres://app:hunter2@db.internal:5432/app",
+        DOCS_URL: "https://example.com/docs",
+        HTTPS_PROXY: "http://user:pass@proxy.internal:8080",
+      },
+      undefined,
+    );
+
+    expect(env).toEqual({
+      PATH: "/usr/bin",
+      DOCS_URL: "https://example.com/docs",
+      HTTPS_PROXY: "http://user:pass@proxy.internal:8080",
+    });
+  });
+
   it("drops the login variables whatever their case, as Windows names are case-insensitive", () => {
     const env = tunnelProcessEnv({ PATH: "/usr/bin", Sap_Email: "user@example.com", cf_username: "user" }, undefined);
 

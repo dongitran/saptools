@@ -82,7 +82,6 @@ describe("which manifests each store operation parses", () => {
   it("lets show, search and export parse only the manifest they read, and a save none", async () => {
     await save("q10000001");
     await save("q10000002");
-    await plantWithoutSummary("q10000003");
     vi.mocked(fsPromises.readFile).mockClear();
 
     await readResultSession("q10000001", { saptoolsRoot: rootDir });
@@ -93,9 +92,33 @@ describe("which manifests each store operation parses", () => {
     expect(manifestReads()).toEqual([]);
   });
 
+  it("parses a ref saved without a summary once, to give it one, and never again", async () => {
+    await save("q10000001");
+    await plantWithoutSummary("q10000003");
+    vi.mocked(fsPromises.readFile).mockClear();
+
+    await readResultSession("q10000001", { saptoolsRoot: rootDir });
+    expect(manifestReads()).toEqual([manifestOf("q10000003"), manifestOf("q10000001")]);
+    await expect(fsPromises.stat(join(resultsDir(), "q10000003", "summary.json"))).resolves.toBeDefined();
+
+    vi.mocked(fsPromises.readFile).mockClear();
+    await save("q10000004");
+    await readResultSession("q10000001", { saptoolsRoot: rootDir });
+    expect(manifestReads()).toEqual([manifestOf("q10000001")]);
+  });
+
+  it("removes an expired ref saved without a summary at the next command that touches the store", async () => {
+    await plantWithoutSummary("q10000003");
+    const eightDaysLater = new Date(Date.now() + 8 * 24 * 60 * 60 * 1000);
+
+    await createResultSession({ result, info }, { saptoolsRoot: rootDir, ref: "q10000004", now: () => eightDaysLater });
+
+    await expect(fsPromises.stat(join(resultsDir(), "q10000003"))).rejects.toThrow(/ENOENT/);
+  });
+
   it("parses a ref saved without a summary once per list, not once for the prune and again for the list", async () => {
-    await plantWithoutSummary("q10000001");
     await save("q10000002");
+    await plantWithoutSummary("q10000001");
     vi.mocked(fsPromises.readFile).mockClear();
 
     await listResultSessions({ saptoolsRoot: rootDir });

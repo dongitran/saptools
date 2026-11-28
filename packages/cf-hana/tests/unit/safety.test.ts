@@ -652,6 +652,19 @@ describe("evaluateGuard: statements without a leading keyword", () => {
   });
 
   it.each([
+    ["after a ';'", `${ROUTINE}; CREATE OR REPLACE PROCEDURE B AS BEGIN SELECT 1 FROM DUMMY; END`],
+    ["right after the END", `${ROUTINE} CREATE OR REPLACE PROCEDURE B AS BEGIN SELECT 1 FROM DUMMY; END`],
+    [
+      "a replacing trigger",
+      `${ROUTINE} create or replace trigger TR after insert on T for each row begin select 1 from dummy; end`,
+    ],
+  ])("requires --allow-destructive for a routine chain that replaces a routine later on (%s)", (_label, sql) => {
+    expect(inspectStatement(sql)).toMatchObject({ kind: "ddl", destructive: true, multiStatement: false });
+    expect(evaluateGuard(sql, DEFAULT_GUARD)).toMatchObject({ allowed: false, violation: "destructive" });
+    expect(evaluateGuard(sql, { readOnly: false, allowDestructive: true }).allowed).toBe(true);
+  });
+
+  it.each([
     `${ROUTINE} CREATE PROCEDURE P2 AS BEGIN SELECT 2 FROM DUMMY; END`,
     "CREATE PROCEDURE P AS BEGIN DECLARE DO_COUNT INT; DO_COUNT := 1; END",
   ])("still runs the routine chain %j, which runs no DO block, in default mode", (sql) => {
@@ -723,6 +736,22 @@ describe("assertGuardAllows", () => {
         allowDestructive: true,
       });
     }).toThrow(DestructiveStatementError);
+  });
+
+  it("says whether allowing destructive statements would lift the refusal", () => {
+    const refusal = (sql: string, allowDestructive: boolean): unknown => {
+      try {
+        assertGuardAllows(sql, { readOnly: false, allowDestructive });
+        return undefined;
+      } catch (error) {
+        return error;
+      }
+    };
+
+    expect(refusal("DELETE FROM T", false)).toMatchObject({ overridable: true });
+    expect(refusal("SELECT 1 FROM DUMMY; SELECT 2 FROM DUMMY", false)).toMatchObject({ overridable: false });
+    expect(refusal("DELETE FROM T; DELETE FROM U", true)).toMatchObject({ overridable: false });
+    expect(refusal("SELECT (1 FROM DUMMY", false)).toMatchObject({ overridable: false });
   });
 
   it("returns quietly for an allowed statement", () => {

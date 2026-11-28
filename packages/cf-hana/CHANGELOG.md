@@ -13,9 +13,11 @@ before it was fixed.
 - `--param` values are checked for more placeholder types. DECIMAL text must be a number (`-`, `+`
   and `e5` were bound as 0). Date and time text must be one of the documented forms, so extra text
   the driver used to ignore (` UTC`, a comma fraction) is refused. Binary placeholders take `0x`
-  hex text. Through the API, arrays and plain objects are refused as values, a number or boolean on
-  a text placeholder is bound as its text, and a `bigint` works for integer and `DECIMAL`
-  placeholders.
+  hex text. DECIMAL values with more than 34 significant digits, which the driver rounded, are
+  refused; pass them through `TO_DECIMAL(?)`. Through the API, `undefined`, arrays and plain objects
+  are refused as values (use `null` for NULL), so is a `Buffer` for a numeric placeholder, a number
+  or boolean on a text placeholder is bound as its text, and a `bigint` works for integer and
+  `DECIMAL` placeholders.
 - `--read-only` refuses `FOR UPDATE`, `FOR SHARE LOCK` and `SELECT ... INTO` inside subqueries, CTEs
   and set-operation branches too, and an ODBC `{call ...}` escape anywhere in a read.
 - `RENAME`, `CREATE OR REPLACE`, `GRANT`, `REVOKE`, `IMPORT`, `EXEC` and `EXECUTE IMMEDIATE` need
@@ -27,7 +29,10 @@ before it was fixed.
   statements. `undefined` in a filter or in `INSERT`/`UPDATE` values is refused (`null` still means
   NULL), and so are `bindingName` and `bindingIndex` that select different bindings, on the CLI too.
   The client keeps its state in private fields, so a `Proxy` around it no longer works.
-- `--result-ttl-minutes` and the API's `ttlMinutes` are capped at 525600 (365 days).
+- `--result-ttl-minutes` is capped at 525600 (365 days).
+- API: `listColumns` follows a synonym to the object it stands for, `listCatalogObjects` includes
+  synonyms, and `CatalogObjectInfo.type` gains `"SYNONYM"`; the new `describeColumns` also names the
+  object.
 - `result export` replaces the target through a temporary file in the target's directory, so the
   file is always 0600 and the directory must be writable; a hard link to the old file keeps the old
   content.
@@ -52,16 +57,20 @@ before it was fixed.
 - The destructive-statement guard let statements through that replace objects, change privileges or
   run SQL it cannot see: `IMPORT ... WITH REPLACE`, `GRANT`, `REVOKE`, `RENAME`, `CREATE OR REPLACE`,
   and `EXEC`/`EXECUTE IMMEDIATE`. A `DO` block right after a routine's `END` with no `;` between them
-  passed too; the routine chain is now walked the way the multi-statement check walks it.
+  passed too, and so does a `CREATE OR REPLACE` later in a routine chain; the routine chain is now
+  walked the way the multi-statement check walks it.
 - Logging or serializing a client (`console.log(client)`, `JSON.stringify(client)`) printed the HANA
   user's password and the binding certificate, and the SAP email and password, which were copied into
   the pool even for bare-app connections that never use them. Client state now lives in private
-  fields, and the SAP login is held only for explicit selectors.
+  fields, and the SAP login is held only for explicit selectors; a connection from
+  `createDriver().connect()` no longer shows the driver's settings either.
 - Nested-array parameters reached the driver's batch mode, so a write through `execute()` would have
   run once per inner array. Arrays and plain objects are refused as values.
 - The detached `cf ssh` tunnel process inherited every secret-looking variable of the caller's
   environment except the SAP pair (`GITHUB_TOKEN`, `NPM_TOKEN`, API keys). It now runs without
-  `CF_USERNAME`/`CF_PASSWORD` and without variables whose names mark them as secrets.
+  `CF_USERNAME`/`CF_PASSWORD`, `VCAP_SERVICES`/`VCAP_APPLICATION`, variables whose names mark them as
+  secrets (`TOKEN`, `SECRET`, `PASSWORD`, `PWD`, `PAT`, `API_KEY`, `SSH_KEY`, ...), and values that
+  are URLs with a login in them, proxies excepted.
 - The pid check before stopping a recorded tunnel was a substring match, so a `node` process whose
   command line held `ssh -L <port>:` got a SIGTERM. The check now reads the arguments and requires
   that tunnel's own `cf ssh ... -L <port>:<host>:` forward.
@@ -80,8 +89,14 @@ Parameters
 - DECIMAL and SMALLDECIMAL placeholders bound malformed text as 0, so `WHERE AMOUNT = ?` with `-`
   matched the rows holding 0; they also refused surrounding spaces, and an exponent the driver cannot
   write (`1e20000`) became an unrelated value. They take trimmed number text within range now.
+- DECIMAL values with more than 34 significant digits were rounded by the driver, so
+  `"1.0000000000000000000000000000000001"` bound as 1; they are refused, with `TO_DECIMAL(?)` as the
+  way to pass them.
 - DOUBLE and REAL values beyond their range (`1e400`, `1e39` for REAL) failed on the server with
   `the value inf is not acceptable`; they are refused with the range.
+- Through the API, `undefined` bound NULL (`execute("UPDATE T SET A = ? ...", [undefined])` wrote
+  NULL), and a `Buffer` for a numeric placeholder bound the number in its text
+  (`Buffer.from("0x10")` bound 16); both are refused.
 - Date and time placeholders refused forms HANA accepts in a literal (a date alone for a TIMESTAMP,
   also through `ADD_DAYS(?, 1)`; `YYYY/MM/DD`; `YYYYMMDD`; `H:MM`), bound `03:04:05 PM` as 03:04:05,
   accepted `x2026-01-02y`, and wrote 59.9995 seconds as second 60. Text is parsed with anchored
@@ -112,12 +127,15 @@ Saved results and output
   fail the same way.
 - Every `result` command and every saving query parsed every saved manifest (100 saved copies of a
   2.1 MB result made `result show` take 9.5 s and `result list` 17.5 s); a small summary beside each
-  manifest is read instead.
+  manifest is read instead. A result saved by an earlier version gets its summary the first time a
+  command reads it, and expires as before.
 - A manifest with bad content (`columns: [null]`, a bad date, bad base64) failed with raw JS errors or
   printed garbage; it is reported as unreadable. A ref directory without a manifest and a symlinked ref
   are handled the same way everywhere, and a symlink is never followed.
 - `result export` kept an existing file's mode (0644 stayed 0644), said nothing when the cell was
   NULL, and printed raw file-system errors; save and store errors now name the path and the step.
+  `--output /dev/stdout` (or `/dev/stderr`), and a file one of them is redirected to, is written
+  through the stream itself, so the redirect's other output is kept.
 - An oversized `--result-ttl-minutes` ran the query and then failed with `Invalid time value`, and
   `--limit 9007199254740991` failed after connecting with a message about `autoLimit`; both are
   refused up front, naming the option.
@@ -131,8 +149,9 @@ Command line
 - `columns` and `count` sent a blank schema or table name (`" .T"`, `"S. "`) to HANA, and did not
   accept the SQL-quoted `"S"."T"` form.
 - SQL starting with a `--` comment got the bare `unknown option` error; it now points at the `--`
-  separator. A refused destructive statement names `--allow-destructive` on a second line, and a
-  failed pre-write backup says the write did not run.
+  separator. A refused destructive statement names `--allow-destructive` on a second line (not when
+  the flag cannot help, as for two statements or an unclosed parenthesis), and a failed pre-write
+  backup says the write did not run.
 - The row-limit note named the cap and now also mentions `--no-auto-limit`.
 - Explicit selectors are echoed with trimmed parts and a lower-case region, an app name starting with
   `-` is refused instead of reaching `cf env` as an option, a bare name that differs from the app's
@@ -143,7 +162,7 @@ Hints, catalog and suggestions
 - The insufficient-privilege hint compared unquoted names as written, so lower-case SQL got
   "none uses schema sales_data" instead of the binding to retry with; it also took the schema of the
   last table in the statement. Names are folded as HANA folds them, and every table the statement
-  reads counts.
+  reads or writes counts, `UPSERT`/`REPLACE` targets and `MERGE ... USING` sources included.
 - With `--role hdi` on the binding's own schema, the hint said to leave out `--role hdi` and then to try
   another app; it gives only the role advice now.
 - An empty `tables` or `columns` listing of a schema another binding of the app uses now names that
@@ -166,12 +185,16 @@ Write backups
   FROM` copies the whole target, since its `WHERE` refers to the joined tables.
 - Backup file names could collide within a millisecond, and files were overwritten silently; names are
   unique and files are created exclusively. The CLI printed the month directory instead of the backup
-  file, and the metadata lacked the schema, binding, host and statements needed for a restore.
+  file, and the metadata lacked the schema, binding, host and statements needed for a restore; a
+  `bigint` parameter made writing the metadata fail after the pre-image was read.
+- A write preceded by a `;` (`; DELETE FROM T WHERE ID = 1`, which needs `--allow-destructive`) ran
+  without a backup; it is backed up like its bare form.
 
 SSH tunnel fallback
 - A slow login on a reachable host (the driver's fixed 5 s wait for its first reply) was taken for an
-  unreachable host, so cf-hana opened SSH sessions into unrelated apps; that wait now gets the whole
-  connect timeout and never triggers the fallback.
+  unreachable host, so cf-hana opened SSH sessions into unrelated apps; that wait now gets the
+  connect timeout and is not taken for an unreachable host (a direct attempt that runs out of its 15 s
+  cap in `auto` mode still is).
 - A fresh tunnel was thrown away when the caller's `--timeout` was shorter than a tunnelled login, and
   other apps were then SSHed; a cached half-dead tunnel with a short timeout blocked a healthy direct
   path and was never retired. Under a shortened timeout a tunnel is now asked for a TLS handshake:
@@ -180,11 +203,15 @@ SSH tunnel fallback
 - A tunnel record that was valid JSON but not a record (another cf-hana version's) blocked tunnelling
   to that host for good; it is taken over after two seconds. The exhaustion error lists only the apps
   a forward was started through, and says so when none was tried.
+- A forward that had already exited could still be signalled by its pid, which may by then belong to
+  another process, and a fresh tunnel discarded after a long connect attempt was signalled without a
+  check; neither happens now.
 
 API and driver
 - Nothing bounded the wait for a pooled connection (`pool.max: NaN` queued forever, and
   `client.query()` inside `client.transaction()` on one connection waited for itself); the wait is
-  bounded by the new `pool.acquireTimeoutMs`, the call's `timeoutMs` or `queryTimeoutMs`.
+  bounded by the new `pool.acquireTimeoutMs`, the call's `timeoutMs` or `queryTimeoutMs`. A caller
+  queued behind an open that failed waited out that whole bound; it is served at once now.
 - Re-bundling an application that uses the library crashed at import; the version is read lazily and
   recorded as `unknown` when the package's own `package.json` is not there.
 - `SET SCHEMA` after login ran outside the connect timeout, so a server that stalled there hung the
@@ -210,8 +237,9 @@ API and driver
 - Outside `--read-only`, `SELECT {call P()} ...` is not refused, although a bare `{call P()}` needs
   `--allow-destructive`.
 - The pre-write backup is a separate statement read just before the write, not in one transaction
-  with it, and an `UPSERT ... VALUES` without `WHERE` backs up the whole table. Statements that need
-  `--allow-destructive` are not backed up at all.
+  with it, and an `UPSERT ... VALUES` without `WHERE` backs up the whole table. The DDL, privilege
+  and unchecked statements that need `--allow-destructive` (`DROP`, `CALL`, `DO`, `IMPORT`, ...) are
+  not backed up at all; an unscoped `UPDATE`/`DELETE` is, as a whole-table copy.
 - At the default timeout, a half-dead cached tunnel still costs the full connect timeout.
 - HANA error messages and column names with characters outside the Basic Multilingual Plane (emoji)
   come back garbled, because the driver decodes them as UTF-8; only cell values are re-encoded.
