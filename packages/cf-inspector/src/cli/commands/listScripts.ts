@@ -12,6 +12,7 @@ import type {
   Target,
 } from "../commandTypes.js";
 import { writeJson } from "../output.js";
+import { withTerminationSignal } from "../signals.js";
 import { openTarget, resolveTargetWithCurrentCfTarget, withSessions } from "../target.js";
 import { warnOnImplicitInspectorSelection } from "../warnings.js";
 
@@ -21,7 +22,7 @@ type FilterToken = string | { readonly kind: "wildcard"; readonly minChars: 0 | 
 export async function handleListScripts(opts: ListScriptsCommandOptions): Promise<void> {
   const target = await resolveTargetWithCurrentCfTarget(opts);
   const filter = compileScriptUrlFilter(opts.filter);
-  const scripts = (await withSessions(target, (group) => {
+  const scripts = (await withTerminationSignal(async (signal) => await withSessions(target, (group) => {
     const sessions = group.list();
     warnOnListScriptsSelection(target, {
       targetCount: group.targetCount,
@@ -31,7 +32,7 @@ export async function handleListScripts(opts: ListScriptsCommandOptions): Promis
         : { workerTargets: sessions[0].workerTargets }),
     });
     return Promise.resolve(collectListedScripts(sessions));
-  }))
+  }, undefined, signal)))
     .filter((script) => filter === undefined || filter(script.url));
   if (opts.json) {
     writeJson(scripts);
@@ -76,23 +77,25 @@ function formatIsolate(isolate: InspectorIsolate): string {
 
 export async function handleListTargets(opts: ListTargetsCommandOptions): Promise<void> {
   const target = await resolveTargetWithCurrentCfTarget(opts);
-  const tunnel = await openTarget(target);
-  try {
-    const targets = await discoverInspectorTargets(tunnel.host, tunnel.port, 5_000);
-    const indexedTargets = await buildListedTargets(targets);
-    const workerCount = indexedTargets.reduce((count, targetEntry) => {
-      return count + targetEntry.workers.length;
-    }, 0);
-    writeTargetCountSummary(indexedTargets.length, workerCount);
-    warnOnMissingWorkers(indexedTargets.length, workerCount, indexedTargets);
-    if (opts.json) {
-      writeJson(indexedTargets);
-      return;
+  await withTerminationSignal(async (signal) => {
+    const tunnel = await openTarget(target, undefined, signal);
+    try {
+      const targets = await discoverInspectorTargets(tunnel.host, tunnel.port, 5_000);
+      const indexedTargets = await buildListedTargets(targets);
+      const workerCount = indexedTargets.reduce((count, targetEntry) => {
+        return count + targetEntry.workers.length;
+      }, 0);
+      writeTargetCountSummary(indexedTargets.length, workerCount);
+      warnOnMissingWorkers(indexedTargets.length, workerCount, indexedTargets);
+      if (opts.json) {
+        writeJson(indexedTargets);
+        return;
+      }
+      writeHumanTargets(indexedTargets);
+    } finally {
+      await tunnel.dispose();
     }
-    writeHumanTargets(indexedTargets);
-  } finally {
-    await tunnel.dispose();
-  }
+  });
 }
 
 interface ListedWorkerTarget {

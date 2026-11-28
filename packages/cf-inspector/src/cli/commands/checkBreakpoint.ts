@@ -6,6 +6,7 @@ import { buildBreakpointUrlRegex, parseBreakpointSpec, parseRemoteRoot } from ".
 import type { BreakLocation, InspectorIsolate } from "../../types.js";
 import type { CheckBreakpointCommandOptions } from "../commandTypes.js";
 import { writeJson } from "../output.js";
+import { withTerminationSignal } from "../signals.js";
 import { resolveTargetWithCurrentCfTarget, withSessions } from "../target.js";
 
 interface ScriptBreakpointCheck {
@@ -36,15 +37,20 @@ export async function handleCheckBreakpoint(
   // CodeQL's js/regex-injection query recognizes — would defeat the feature's purpose.
   // codeql[js/regex-injection]
   const matcher = new RegExp(urlRegex, "u");
-  const result = await withSessions(target, async (group): Promise<BreakpointCheckResult> => {
-    const checks = (await Promise.all(group.list().map(async (session) =>
-      await checkSession(session, matcher, location.line))))
-      .flat();
-    const status = checks.length === 0
-      ? "script-not-loaded"
-      : (checks.some((check) => check.locations.length > 0) ? "breakable" : "unbreakable");
-    return { file: location.file, line: location.line, status, scripts: checks };
-  });
+  const result = await withTerminationSignal(async (signal) => await withSessions(
+    target,
+    async (group): Promise<BreakpointCheckResult> => {
+      const checks = (await Promise.all(group.list().map(async (session) =>
+        await checkSession(session, matcher, location.line))))
+        .flat();
+      const status = checks.length === 0
+        ? "script-not-loaded"
+        : (checks.some((check) => check.locations.length > 0) ? "breakable" : "unbreakable");
+      return { file: location.file, line: location.line, status, scripts: checks };
+    },
+    undefined,
+    signal,
+  ));
   if (opts.json) {
     writeJson(result);
     return;

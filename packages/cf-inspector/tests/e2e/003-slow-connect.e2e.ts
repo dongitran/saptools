@@ -135,6 +135,7 @@ function spawnCli(args: readonly string[], env: Readonly<Record<string, string>>
 
 async function interruptWhileConnecting(
   args: (port: string) => readonly string[],
+  signal: NodeJS.Signals = "SIGINT",
 ): Promise<{ readonly exitCode: number | null; readonly stdout: string; readonly stderr: string; readonly exitMs: number }> {
   const inspector = await startSlowInspector();
   const stateRoot = await mkdtemp(join(tmpdir(), "cf-inspector-slow-connect-e2e-"));
@@ -142,7 +143,7 @@ async function interruptWhileConnecting(
   try {
     await inspector.enableRequested;
     const signalledAt = Date.now();
-    run.child.kill("SIGINT");
+    run.child.kill(signal);
     const result = await run.result;
     await inspector.socketClosed;
     return { ...result, exitMs: Date.now() - signalledAt };
@@ -163,6 +164,30 @@ test("snapshot stops at once when interrupted while Debugger.enable is still str
   expect(outcome.exitMs).toBeLessThan(5_000);
   expect(outcome.exitCode).toBe(1);
   expect(outcome.stderr).toContain("Error [ABORTED]: Interrupted while connecting to the inspector");
+});
+
+test("snapshot handles SIGHUP like SIGINT instead of being killed by it", async () => {
+  ensureCliBuilt();
+  const outcome = await interruptWhileConnecting((port) => [
+    "snapshot", "--port", port, "--bp", "app/1.js:1", "--timeout", "30",
+  ], "SIGHUP");
+  expect(outcome.exitMs).toBeLessThan(5_000);
+  expect(outcome.exitCode).toBe(1);
+  expect(outcome.stderr).toContain("Error [ABORTED]: Interrupted while connecting to the inspector");
+});
+
+test("list-scripts and check-breakpoint stop through their own cleanup when interrupted while connecting", async () => {
+  ensureCliBuilt();
+  const commands: readonly ((port: string) => readonly string[])[] = [
+    (port) => ["list-scripts", "--port", port],
+    (port) => ["check-breakpoint", "--port", port, "--bp", "app/1.js:1"],
+  ];
+  for (const command of commands) {
+    const outcome = await interruptWhileConnecting(command);
+    expect(outcome.exitMs).toBeLessThan(5_000);
+    expect(outcome.exitCode, outcome.stderr).toBe(1);
+    expect(outcome.stderr).toContain("Error [ABORTED]: Interrupted while connecting to the inspector");
+  }
 });
 
 test("log and watch report a signal stop when interrupted while still connecting", async () => {
