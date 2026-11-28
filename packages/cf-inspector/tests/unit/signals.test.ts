@@ -35,6 +35,18 @@ describe("withTerminationSignal", () => {
     expect(listenerCounts()).toEqual(before);
   });
 
+  it("keeps cleaning up after SIGHUP even though the closed terminal can no longer be written to", async () => {
+    await withTerminationSignal(async () => {
+      process.emit("SIGHUP");
+      await Promise.resolve();
+    });
+    // An "error" event without a listener would throw and end the process.
+    expect(process.stdout.listenerCount("error")).toBeGreaterThan(0);
+    expect(process.stderr.listenerCount("error")).toBeGreaterThan(0);
+    expect(() => process.stderr.emit("error", new Error("write EIO"))).not.toThrow();
+    expect(() => process.stdout.emit("error", new Error("write EIO"))).not.toThrow();
+  });
+
   it("detaches its listeners when the command fails", async () => {
     const before = listenerCounts();
     await expect(withTerminationSignal(async () => {

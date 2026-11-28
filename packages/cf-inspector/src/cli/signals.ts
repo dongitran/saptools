@@ -33,14 +33,36 @@ export async function withTerminationSignal<T>(
   const onSignal = (): void => {
     abort.abort();
   };
-  for (const name of STOP_SIGNALS) {
-    process.on(name, onSignal);
+  const onHangUp = (): void => {
+    ignoreClosedTerminal();
+    abort.abort();
+  };
+  const listeners = STOP_SIGNALS.map((name) => [name, name === "SIGHUP" ? onHangUp : onSignal] as const);
+  for (const [name, listener] of listeners) {
+    process.on(name, listener);
   }
   try {
     return await fn(abort.signal);
   } finally {
-    for (const name of STOP_SIGNALS) {
-      process.off(name, onSignal);
+    for (const [name, listener] of listeners) {
+      process.off(name, listener);
     }
   }
+}
+
+let closedTerminalIgnored = false;
+
+/**
+ * After SIGHUP the terminal is gone and writes to it fail. Without a listener
+ * the failure would end the process before it closes its tunnel, so output
+ * errors are ignored from then on; the process exits once it has cleaned up.
+ */
+function ignoreClosedTerminal(): void {
+  if (closedTerminalIgnored) {
+    return;
+  }
+  closedTerminalIgnored = true;
+  const ignore = (): void => undefined;
+  process.stdout.on("error", ignore);
+  process.stderr.on("error", ignore);
 }
