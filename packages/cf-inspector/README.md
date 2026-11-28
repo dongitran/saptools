@@ -300,9 +300,10 @@ high-latency tunnel. With `--allow-mutation` they keep their sequential order.
 
 `--hit-count` counts hits inside the inspectee, in `globalThis.__CFI_HITS` (or
 `globalThis.__CFI_LOG_HITS` for `log`), under a key that is new for every run,
-so an earlier run never satisfies a later run's count. When the command
-finishes, it removes its keys from the main context of every isolate; this is
-best effort, and a counter created inside a `vm` context stays there.
+so an earlier run never satisfies a later run's count. The counting code finds
+the global object even in a frame that declares its own `globalThis`. When the
+command finishes, it removes its keys from the main context of every isolate;
+this is best effort, and a counter created inside a `vm` context stays there.
 `--condition` is evaluated directly in the paused frame, with or without
 `--hit-count`: `this`, `arguments`, and locals refer to the frame. With
 `--hit-count`, the condition is embedded in generated code and must be a single
@@ -332,7 +333,9 @@ The expression and condition are evaluated in the frame at the logpoint
 location: `this`, `arguments`, and locals refer to that frame, as with
 `snapshot --capture`. Both must be a single expression; an object literal needs
 no extra parentheses, and a statement or a trailing `;` is rejected with
-`INVALID_EXPRESSION`.
+`INVALID_EXPRESSION`. The code generated around them reaches the global object
+without using a name, so a frame variable called `globalThis` or `JSON` cannot
+break the logpoint.
 
 Events are delivered through a CDP binding (`Runtime.addBinding`), only to the
 inspector sessions that registered it, which is normally just this one; each

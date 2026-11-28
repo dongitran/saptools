@@ -5,6 +5,7 @@
 // FRAME_SCOPE_BURST runs the frame that many times per tick, so the line is hit
 // again immediately after a resume unless its breakpoint is already gone.
 // FRAME_SCOPE_THROW makes every call throw and catch an error.
+// `shadowedGlobal` runs once per tick, in a frame with a local `globalThis`.
 
 class Responder {
   constructor() {
@@ -25,6 +26,14 @@ class Responder {
     }
     return r.statusCode + s.length + v.length + m + k + payload.id; // cf-inspector-frame-scope
   }
+
+  // At the marked line, this frame's own `globalThis` is hoisted but still
+  // undefined, so generated code must not reach the global object by that name.
+  shadowedGlobal(k) {
+    const next = k + 1; // cf-inspector-shadowed-global
+    var globalThis = undefined;
+    return globalThis === undefined ? next : 0;
+  }
 }
 
 const responder = new Responder();
@@ -40,6 +49,7 @@ setInterval(() => {
   for (let call = 0; call < burst; call += 1) {
     responder.respond(tick, { id: tick });
   }
+  responder.shadowedGlobal(tick);
 }, 100);
 
 process.stdin.on('data', (chunk) => {

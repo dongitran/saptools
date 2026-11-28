@@ -1,6 +1,11 @@
 import { randomBytes } from "node:crypto";
 
-import { buildHitCountGate, embedUserCode, LOGPOINT_HIT_COUNTERS } from "../inspector/conditionCode.js";
+import {
+  buildHitCountGate,
+  embedUserCode,
+  GLOBAL_OBJECT,
+  LOGPOINT_HIT_COUNTERS,
+} from "../inspector/conditionCode.js";
 
 const SENTINEL_PREFIX = "__CFI_LOG_";
 const SENTINEL_SUFFIX = "__";
@@ -24,16 +29,18 @@ export interface LogpointConditionOptions {
  * Builds the reporting function. It receives the user expression as a thunk
  * created at the top level of the condition, so the expression keeps the
  * paused frame's `this`, `arguments`, and locals; the locals declared here are
- * never in scope for user code. Built-ins are reached through `globalThis`
- * because the reporter's own names still resolve through the frame, which may
- * declare a `JSON`, `Date`, or `String` of its own. The payload is JSON:
+ * never in scope for user code. The binding and the built-ins are read from
+ * the global object (`GLOBAL_OBJECT`) because the reporter's own names still
+ * resolve through the frame, which may declare a `JSON`, `Date`, `String`, or
+ * `globalThis` of its own. The payload is JSON:
  * `{ s: sentinel, t: inspectee epoch ms, v?: value text, e?: error message }`.
  */
 function buildReporter(sentinel: string, bindingName: string): string {
   const sentinelLiteral = JSON.stringify(sentinel);
   return [
     "((read) => {",
-    "const { JSON: json, Date: date, String: text } = globalThis;",
+    `const globalObject = ${GLOBAL_OBJECT};`,
+    "const { JSON: json, Date: date, String: text } = globalObject;",
     "let payload;",
     "try {",
     "const value = read();",
@@ -43,7 +50,7 @@ function buildReporter(sentinel: string, bindingName: string): string {
     "try { message = error && error.message ? text(error.message) : text(error); } catch { message = \"logpoint expression threw\"; }",
     `payload = { s: ${sentinelLiteral}, t: date.now(), e: message };`,
     "}",
-    `globalThis[${JSON.stringify(bindingName)}](json.stringify(payload));`,
+    `globalObject[${JSON.stringify(bindingName)}](json.stringify(payload));`,
     "return false;",
     "})",
   ].join("\n");

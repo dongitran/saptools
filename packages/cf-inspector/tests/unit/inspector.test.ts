@@ -476,6 +476,22 @@ describe("buildHitCountedCondition", () => {
     expect(evaluateInFrame(condition, [1]).results).toEqual([true]);
   });
 
+  it("keeps counting when the frame has a local named globalThis", () => {
+    const evaluation = evaluateInFrame(
+      buildHitCountedCondition(2, "key-1", "m === 7 && globalThis === undefined"),
+      [1, 2, 3],
+      { shadowGlobalThis: true },
+    );
+    expect(evaluation.results).toEqual([false, true, true]);
+    expect(evaluation.globals["__CFI_HITS"]).toEqual({ "key-1": 3 });
+  });
+
+  it("falls back to globalThis when the generated code runs as strict code", () => {
+    const evaluation = evaluateInFrame(buildHitCountedCondition(2, "key-1", undefined), [1, 2], { strict: true });
+    expect(evaluation.results).toEqual([false, true]);
+    expect(evaluation.globals["__CFI_HITS"]).toEqual({ "key-1": 2 });
+  });
+
   it("embeds the counter key as a JSON string literal", () => {
     const evaluation = evaluateInFrame(buildHitCountedCondition(1, "a\"b", undefined), [1]);
     expect(evaluation.globals["__CFI_HITS"]).toEqual({ "a\"b": 1 });

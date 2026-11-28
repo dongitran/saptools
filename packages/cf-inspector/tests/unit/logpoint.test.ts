@@ -22,12 +22,13 @@ describe("buildLogpointCondition", () => {
   });
 
   it("evaluates the expression against the frame's receiver, arguments, and short local names", () => {
-    const expression = "JSON.stringify([this.name, arguments.length, arguments[0], r.statusCode, s, v, m, read, payload, value, error, hits, key])";
+    const expression = "JSON.stringify([this.name, arguments.length, arguments[0], r.statusCode, s, v, m, read, payload, value, error, hits, key, globalObject])";
     const [event] = payloadsOf(buildLogpointCondition(sentinel, expression), [3]);
     expect(event).toMatchObject({ s: sentinel });
     expect(JSON.parse(String(event?.["v"]))).toEqual([
       "frame-receiver", 2, 3, 200, "local-s", "local-v", 7,
       "local-read", "local-payload", "local-value", "local-error", "local-hits", "local-key",
+      "local-globalObject",
     ]);
     expect(typeof event?.["t"]).toBe("number");
   });
@@ -58,6 +59,27 @@ describe("buildLogpointCondition", () => {
     expect(failure.results).toEqual([false]);
     expect(String((JSON.parse(failure.payloads[0] ?? "{}") as Record<string, unknown>)["e"]))
       .toContain("Cannot read properties of undefined");
+  });
+
+  it("keeps reporting when the frame has a local named globalThis", () => {
+    const evaluation = evaluateInFrame(buildLogpointCondition(sentinel, "m"), [1], { shadowGlobalThis: true });
+    expect(evaluation.results).toEqual([false]);
+    expect(evaluation.payloads.map((payload) => (JSON.parse(payload) as Record<string, unknown>)["v"])).toEqual(["7"]);
+  });
+
+  it("keeps counting hits when the frame has a local named globalThis", () => {
+    const condition = buildLogpointCondition(sentinel, "k", { hitCount: 2, counterKey: "k1" });
+    const evaluation = evaluateInFrame(condition, [1, 2, 3], { shadowGlobalThis: true });
+    expect(evaluation.payloads.map((payload) => (JSON.parse(payload) as Record<string, unknown>)["v"]))
+      .toEqual(["2", "3"]);
+    expect(evaluation.globals["__CFI_LOG_HITS"]).toEqual({ k1: 3 });
+  });
+
+  it("falls back to globalThis when the generated code runs as strict code", () => {
+    const condition = buildLogpointCondition(sentinel, "k", { hitCount: 2, counterKey: "k1" });
+    const evaluation = evaluateInFrame(condition, [1, 2], { strict: true });
+    expect(evaluation.payloads.map((payload) => (JSON.parse(payload) as Record<string, unknown>)["v"])).toEqual(["2"]);
+    expect(evaluation.globals["__CFI_LOG_HITS"]).toEqual({ k1: 2 });
   });
 
   it("embeds the sentinel as a JSON string literal", () => {

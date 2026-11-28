@@ -15,6 +15,7 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const FRAME_FIXTURE = resolve(HERE, "fixtures", "004-frame-scope.mjs");
 const FRAME_LINE = markerLine("cf-inspector-frame-scope");
 const FRAME_AT = `fixtures/004-frame-scope.mjs:${FRAME_LINE.toString()}`;
+const SHADOWED_GLOBAL_AT = `fixtures/004-frame-scope.mjs:${markerLine("cf-inspector-shadowed-global").toString()}`;
 
 function markerLine(marker: string): number {
   const index = readFileSync(FRAME_FIXTURE, "utf8")
@@ -286,6 +287,43 @@ test("log --hit-count leaves no counter behind in the inspectee", async () => {
     ], 30_000);
     expect(result.exitCode, `stderr: ${result.stderr}`).toBe(0);
     expect(logEvents(result.stdout)).toHaveLength(1);
+    expect(await readInspecteeGlobalKeys(fixture.port, "__CFI_LOG_HITS")).toEqual([]);
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("log and snapshot --hit-count keep working in a frame with a local named globalThis", async () => {
+  ensureCliBuilt();
+  const fixture = await spawnFrameFixture();
+  try {
+    const port = fixture.port.toString();
+    for (const hitCount of [[], ["--hit-count", "2"]]) {
+      const logged = await runCli([
+        "log",
+        "--port", port,
+        "--at", SHADOWED_GLOBAL_AT,
+        "--expr", "k",
+        ...hitCount,
+        "--max-events", "2",
+        "--duration", "20",
+      ], 30_000);
+      expect(logged.exitCode, `log ${hitCount.join(" ")} stderr: ${logged.stderr}`).toBe(0);
+      expect(logEvents(logged.stdout).map((event) => Number(event.value) > 0)).toEqual([true, true]);
+    }
+    const result = await runCli([
+      "snapshot",
+      "--port", port,
+      "--bp", SHADOWED_GLOBAL_AT,
+      "--hit-count", "2",
+      "--condition", "globalThis === undefined && k > 0",
+      "--capture", "k",
+      "--timeout", "15",
+      "--quiet",
+    ], 30_000);
+    expect(result.exitCode, `stderr: ${result.stderr}`).toBe(0);
+    expect(Number(captureValue(JSON.parse(result.stdout) as SnapshotResult, "k"))).toBeGreaterThan(0);
+    expect(await readInspecteeGlobalKeys(fixture.port, "__CFI_HITS")).toEqual([]);
     expect(await readInspecteeGlobalKeys(fixture.port, "__CFI_LOG_HITS")).toEqual([]);
   } finally {
     await fixture.close();

@@ -8,6 +8,15 @@ export const BREAKPOINT_HIT_COUNTERS = "__CFI_HITS";
 export const LOGPOINT_HIT_COUNTERS = "__CFI_LOG_HITS";
 
 /**
+ * The global object, reached without a name that the paused frame could
+ * shadow: names in a condition resolve through the frame, which may declare a
+ * `globalThis` of its own. V8 compiles breakpoint conditions as sloppy code,
+ * even in a strict frame, so a plain function call gets the global object of
+ * the frame's realm as `this`. `globalThis` is only the fallback for strict code.
+ */
+export const GLOBAL_OBJECT = "((function () { return this; })() ?? globalThis)";
+
+/**
  * Splices user code into generated condition code on its own lines, so a
  * trailing `//` comment cannot swallow the code that follows it.
  */
@@ -40,10 +49,11 @@ export function createHitCounterKey(file: string, line: number): string {
  * arrow scope, so they never shadow the paused frame's variables.
  */
 export function buildHitCountGate(globalName: string, counterKey: string, hitCount: number): string {
-  const counters = `globalThis[${JSON.stringify(globalName)}]`;
+  const counters = `globalObject[${JSON.stringify(globalName)}]`;
   const key = JSON.stringify(counterKey);
   return [
     "(() => {",
+    `const globalObject = ${GLOBAL_OBJECT};`,
     `const hits = (${counters} = ${counters} || {});`,
     `hits[${key}] = (hits[${key}] || 0) + 1;`,
     `return hits[${key}] >= ${hitCount.toString()};`,

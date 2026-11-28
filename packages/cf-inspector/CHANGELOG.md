@@ -19,6 +19,11 @@
     `--hit-count 2 --condition 'm === 7'` never paused.
 
   A logpoint `--condition` was not affected.
+- Generated condition code no longer relies on global names that the paused
+  frame can redefine. A frame variable named `console`, `JSON`, or `String`
+  could break a logpoint, and one named `globalThis` kept `--hit-count` from
+  ever counting. The code now reaches the global object through a plain
+  function call.
 - A trailing `//` comment no longer disables a logpoint `--expr` or
   `--condition`, or a `--condition` combined with `--hit-count`.
 - User code that is embedded in generated code is validated as the single
