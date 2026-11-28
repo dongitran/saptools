@@ -2,7 +2,7 @@
 
 All notable changes to `@saptools/cf-log-search` are documented in this file.
 
-## Unreleased
+## 0.4.0
 
 ### Fixed
 
