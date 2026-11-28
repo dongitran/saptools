@@ -1,9 +1,13 @@
+// cspell:words SECONDDATE
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { DriverConnectParams, DriverConnection } from "../../src/driver/types.js";
 
+import { sampleConnectionConfig } from "./fixtures/samples.js";
+
 interface MockColumnMetadata {
   readonly columnName: string;
+  readonly columnDisplayName?: string;
   readonly dataType: number;
   readonly length: number;
   readonly fraction: number;
@@ -39,6 +43,8 @@ interface HdbMockState {
   disconnectCount: number;
   autoCommit: boolean;
   createClientOptions?: Record<string, unknown>;
+  resultSetMetadata?: readonly MockColumnMetadata[];
+  rows?: readonly Record<string, unknown>[];
 }
 
 const connectParams: DriverConnectParams = {
@@ -54,9 +60,11 @@ const connectParams: DriverConnectParams = {
 function createMockClient(state: HdbMockState): MockClient {
   const statement: MockStatement = {
     functionCode: 0,
-    resultSetMetadata: [{ columnName: "ID", dataType: 3, length: 10, fraction: 0 }],
+    resultSetMetadata: state.resultSetMetadata ?? [
+      { columnName: "ID", dataType: 3, length: 10, fraction: 0 },
+    ],
     exec: (_values, callback): void => {
-      callback(null, [{ ID: 1 }]);
+      callback(null, state.rows ?? [{ ID: 1 }]);
     },
     drop: (): void => {
       if (state.dropError !== undefined) {
@@ -107,10 +115,7 @@ function createMockClient(state: HdbMockState): MockClient {
   return client;
 }
 
-async function openMockConnection(
-  state: HdbMockState,
-  params: DriverConnectParams = connectParams,
-): Promise<DriverConnection> {
+function mockHdbLibrary(state: HdbMockState): void {
   vi.resetModules();
   vi.doMock("hdb", () => ({
     createClient: (options: Record<string, unknown>): MockClient => {
@@ -120,9 +125,37 @@ async function openMockConnection(
       return client;
     },
   }));
+}
+
+async function openMockConnection(
+  state: HdbMockState,
+  params: DriverConnectParams = connectParams,
+): Promise<DriverConnection> {
+  mockHdbLibrary(state);
   const { createHdbDriver } = await import("../../src/driver/hdb.js");
   return await createHdbDriver().connect(params);
 }
+
+function mockState(overrides: Partial<HdbMockState> = {}): HdbMockState {
+  return {
+    clients: [],
+    dropError: undefined,
+    schemaError: undefined,
+    closeCount: 0,
+    disconnectCount: 0,
+    autoCommit: true,
+    ...overrides,
+  };
+}
+
+// Shapes observed from a HANA Cloud 4.00 server at the data format version hdb
+// negotiates: BOOLEAN travels as TINYINT (type code 1) with length 5 for
+// columns/functions and 1 for literals, while a genuine TINYINT reports 3.
+const BOOLEAN_AND_TINYINT_METADATA: readonly MockColumnMetadata[] = [
+  { columnName: "IS_ACTIVE", columnDisplayName: "IS_ACTIVE", dataType: 1, length: 5, fraction: 0 },
+  { columnName: "LITERAL_FLAG", columnDisplayName: "LITERAL_FLAG", dataType: 1, length: 1, fraction: 0 },
+  { columnName: "PRIORITY", columnDisplayName: "PRIORITY", dataType: 1, length: 3, fraction: 0 },
+];
 
 afterEach(() => {
   vi.doUnmock("hdb");
@@ -235,5 +268,54 @@ describe("hdb driver", () => {
     });
 
     expect(state.createClientOptions).toMatchObject({ disableCloudRedirect: true });
+  });
+
+  it("reports TINYINT-encoded BOOLEAN columns as BOOLEAN and keeps a real TINYINT as TINYINT", async () => {
+    const state = mockState({
+      resultSetMetadata: BOOLEAN_AND_TINYINT_METADATA,
+      rows: [{ IS_ACTIVE: 1, LITERAL_FLAG: 0, PRIORITY: 1 }],
+    });
+    const connection = await openMockConnection(state);
+
+    const result = await connection.exec("SELECT IS_ACTIVE, FALSE AS LITERAL_FLAG, PRIORITY FROM T", []);
+
+    expect(result.columns).toEqual([
+      { name: "IS_ACTIVE", typeName: "BOOLEAN" },
+      { name: "LITERAL_FLAG", typeName: "BOOLEAN" },
+      { name: "PRIORITY", typeName: "TINYINT" },
+    ]);
+  });
+
+  it("returns true/false for BOOLEAN columns and numbers for TINYINT columns through a Connection", async () => {
+    const state = mockState({
+      resultSetMetadata: BOOLEAN_AND_TINYINT_METADATA,
+      rows: [
+        { IS_ACTIVE: 1, LITERAL_FLAG: 0, PRIORITY: 1 },
+        { IS_ACTIVE: null, LITERAL_FLAG: 1, PRIORITY: 0 },
+      ],
+    });
+    mockHdbLibrary(state);
+    const { createHdbDriver } = await import("../../src/driver/hdb.js");
+    const { Connection } = await import("../../src/connection.js");
+    const connection = await Connection.open(createHdbDriver(), sampleConnectionConfig());
+
+    const result = await connection.query("SELECT IS_ACTIVE, FALSE AS LITERAL_FLAG, PRIORITY FROM T");
+
+    expect(result.rows).toEqual([
+      { IS_ACTIVE: true, LITERAL_FLAG: false, PRIORITY: 1 },
+      { IS_ACTIVE: null, LITERAL_FLAG: true, PRIORITY: 0 },
+    ]);
+  });
+
+  it("reports the second-precision date type (code 62) as SECONDDATE, not DECIMAL", async () => {
+    const state = mockState({
+      resultSetMetadata: [{ columnName: "CREATED", dataType: 62, length: 19, fraction: 0 }],
+      rows: [{ CREATED: "2026-01-02T03:04:05" }],
+    });
+    const connection = await openMockConnection(state);
+
+    const result = await connection.exec("SELECT CREATED FROM T", []);
+
+    expect(result.columns).toEqual([{ name: "CREATED", typeName: "SECONDDATE" }]);
   });
 });
