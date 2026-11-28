@@ -18,7 +18,7 @@
   - Node waits for every attached debugger client before it ends the process.
   - The command now disconnects when the isolate's default context is destroyed. `log` ends with its `"transport-closed"` trailer.
 - Large values no longer break a capture.
-  - Arrays and typed arrays longer than 1000 elements are read only as far as they are shown.
+  - Arrays and typed arrays longer than 1000 elements are read only as far as they are shown. Their `omittedCount` is based on `length`, so the holes of a sparse array count as omitted.
   - Before, every element was read. A million-element array kept the target paused for seconds, and its answer exceeded the WebSocket's 100 MiB limit, which closed the connection. The command still exited 0, the captures fell back to descriptions, and the resume failed. A paused worker thread stayed paused for good.
   - CDP messages up to 512 MiB are accepted, so a capture of a very large string is received and truncated instead of closing the connection.
   - An object keyed by numbers, or a sparse array, no longer turns into a JSON array filled with millions of `null` holes.

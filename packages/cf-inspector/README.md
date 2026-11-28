@@ -300,7 +300,10 @@ high-latency tunnel. With `--allow-mutation` they keep their sequential order.
 
 Arrays and typed arrays longer than 1000 elements are read only as far as they
 are shown, and their size is taken from their description, so a capture of a
-huge result set costs as much as a small one. Only real arrays render as JSON
+huge result set costs as much as a small one. Their `omittedCount` is therefore
+based on the array's `length`: the holes of a sparse array count as omitted,
+because counting only the present elements would mean walking all of them
+while the target is paused. Only real arrays render as JSON
 arrays, and only while they are dense enough: an object keyed by numbers, and a
 sparse array, keep their keys. A capture that starts with `{` is evaluated as an
 object literal. CDP messages up to 512 MiB are accepted, so even a very large
