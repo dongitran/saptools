@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -796,6 +796,33 @@ test("User gets a one-line error, not a stack trace, when the driver fails outsi
   expect(result.stdout).toBe("");
   expect(result.stderr).toContain("cf-hana: unexpected error: fake driver socket failure\n");
   expect(result.stderr).not.toMatch(/^\s+at /m);
+});
+
+test("User interrupting a run with an explicit selector leaves no temporary CF login behind", async () => {
+  const tmp = join(home, "tmp");
+  await mkdir(tmp);
+  const loginDirs = async (): Promise<readonly string[]> =>
+    (await readdir(tmp)).filter((name) => name.startsWith("saptools-cf-hana-"));
+  const child = spawn("node", [CLI_PATH, "info", SELECTOR], {
+    env: {
+      ...process.env,
+      SAPTOOLS_AUTO_UPDATE: "off",
+      ...fakeEnv(),
+      TMPDIR: tmp,
+      CF_HANA_FAKE_CF_ENV_DELAY_MS: "4000",
+    },
+  });
+  const ended = new Promise<string | number | null>((resolve) => {
+    child.on("close", (code, signal) => {
+      resolve(signal ?? code);
+    });
+  });
+
+  await expect.poll(loginDirs).toHaveLength(1);
+  child.kill("SIGINT");
+
+  await expect(ended).resolves.toBe("SIGINT");
+  await expect(loginDirs()).resolves.toEqual([]);
 });
 
 test("User piping query output into a reader that stops early gets a quiet exit, not a crash", async () => {

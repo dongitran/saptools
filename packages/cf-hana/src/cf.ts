@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 
+import { interruptCleanup } from "./interrupt-cleanup.js";
 import type { HanaBinding } from "./types.js";
 
 const execFileAsync = promisify(execFile);
@@ -147,11 +148,13 @@ export function getRegionKeyForApi(apiEndpoint: string): string | undefined {
 /** Run work inside a fresh temporary CF_HOME. Directory is always cleaned. */
 export async function withCfSession<T>(work: (ctx: CfExecContext) => Promise<T>): Promise<T> {
   const cfHome = await mkdtemp(join(tmpdir(), "saptools-cf-hana-"));
+  const untrack = interruptCleanup.trackDir(cfHome);
   const ctx: CfExecContext = { cfHome };
   try {
     return await work(ctx);
   } finally {
     await rm(cfHome, { recursive: true, force: true });
+    untrack();
   }
 }
 

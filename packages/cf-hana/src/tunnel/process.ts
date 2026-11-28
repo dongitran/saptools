@@ -9,6 +9,7 @@ import { cfApi, cfAuth, cfTargetSpace, resolveCfBin } from "../cf.js";
 import type { CfExecContext } from "../cf.js";
 import type { SapCredentials } from "../config.js";
 import { CfHanaError, CredentialsNotFoundError } from "../errors.js";
+import { interruptCleanup } from "../interrupt-cleanup.js";
 import type { SelectorSource } from "../types.js";
 
 const PORT_POLL_INTERVAL_MS = 100;
@@ -193,6 +194,7 @@ export async function withScopedCfSession<T>(
     );
   }
   const cfHome = await mkdtemp(join(tmpdir(), "saptools-cf-hana-tunnel-"));
+  const untrack = interruptCleanup.trackDir(cfHome);
   try {
     const ctx: CfExecContext = { cfHome };
     await cfApi(target.apiEndpoint, ctx);
@@ -201,6 +203,7 @@ export async function withScopedCfSession<T>(
     return await work(ctx);
   } finally {
     await rm(cfHome, { recursive: true, force: true });
+    untrack();
   }
 }
 
@@ -273,6 +276,7 @@ export interface StderrCapture {
 async function openStderrCapture(): Promise<StderrCapture | undefined> {
   try {
     const dir = await mkdtemp(join(tmpdir(), "saptools-cf-hana-tunnel-log-"));
+    const untrack = interruptCleanup.trackDir(dir);
     const path = join(dir, "stderr.log");
     const handle = await open(path, "w");
     return {
@@ -283,6 +287,7 @@ async function openStderrCapture(): Promise<StderrCapture | undefined> {
           // Best-effort cleanup.
         });
         await rm(dir, { recursive: true, force: true });
+        untrack();
       },
     };
   } catch {
@@ -350,8 +355,12 @@ export async function spawnTunnel(
   const capture = await openCapture();
   const stdio: SpawnTunnelStdio = capture === undefined ? "ignore" : ["ignore", "ignore", capture.fd];
   const child = spawnProcess(bin, args, { detached: true, stdio, env });
+  // Until it is ready and handed back to be recorded, an interrupted run
+  // would leave this detached forward running with no record of it.
+  const untrackChild = child.pid === undefined ? undefined : interruptCleanup.trackProcess(child.pid);
 
   const result = await raceTunnelReadiness(child, localPort, boundMs, probePort, killProcess);
+  untrackChild?.();
   if (capture !== undefined) {
     if (result === undefined) {
       try {
