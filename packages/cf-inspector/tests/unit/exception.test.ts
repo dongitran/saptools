@@ -169,8 +169,8 @@ describe("captureException", () => {
       description: "message-",
       truncated: true,
       descriptionOriginalLength: 16,
-      valueOriginalLength: expect.any(Number) as unknown as number,
-      originalLength: expect.any(Number) as unknown as number,
+      valueOriginalLength: expect.any(Number),
+      originalLength: expect.any(Number),
     });
     expect(result?.originalLength).toBe(result?.valueOriginalLength);
     expect(typeof result?.description).toBe("string");

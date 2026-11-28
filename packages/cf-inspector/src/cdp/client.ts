@@ -65,7 +65,7 @@ function parseMessage(raw: string): ParsedMessage | undefined {
     if (typeof value !== "object" || value === null) {
       return undefined;
     }
-    return value as ParsedMessage;
+    return value;
   } catch {
     return undefined;
   }

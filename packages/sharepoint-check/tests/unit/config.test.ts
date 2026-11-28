@@ -13,7 +13,7 @@ function env(
       out[key] = value;
     }
   }
-  return out as NodeJS.ProcessEnv;
+  return out;
 }
 
 describe("resolveConfig", () => {

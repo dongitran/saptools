@@ -42,7 +42,7 @@ describe("exportArtifacts", () => {
 
   it("exports default-env.json using fetcher and writes with 0600", async () => {
     const sess = makeSession();
-    vi.spyOn(sessionModule, "openCfSession").mockResolvedValue(sess as unknown as Awaited<ReturnType<typeof sessionModule.openCfSession>>);
+    vi.spyOn(sessionModule, "openCfSession").mockResolvedValue(sess);
 
     const fetchDefault = vi
       .spyOn(defaultEnvModule, "fetchDefaultEnvJson")
@@ -67,7 +67,7 @@ describe("exportArtifacts", () => {
 
   it("exports regular files via remote fetch and skips missing", async () => {
     const sess = makeSession();
-    vi.spyOn(sessionModule, "openCfSession").mockResolvedValue(sess as unknown as Awaited<ReturnType<typeof sessionModule.openCfSession>>);
+    vi.spyOn(sessionModule, "openCfSession").mockResolvedValue(sess);
 
     vi.spyOn(remoteModule, "fetchRemoteTextFile")
       .mockResolvedValueOnce('{"name":"pkg"}\n') // package.json
@@ -85,7 +85,7 @@ describe("exportArtifacts", () => {
 
   it("prefers remoteRoot for file lookup", async () => {
     const sess = makeSession();
-    vi.spyOn(sessionModule, "openCfSession").mockResolvedValue(sess as unknown as Awaited<ReturnType<typeof sessionModule.openCfSession>>);
+    vi.spyOn(sessionModule, "openCfSession").mockResolvedValue(sess);
 
     const spy = vi.spyOn(remoteModule, "fetchRemoteTextFile").mockResolvedValue("rooted\n");
 

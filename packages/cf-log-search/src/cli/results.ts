@@ -18,7 +18,7 @@ interface ShowOptions {
 
 async function runShow(ref: string, options: ShowOptions): Promise<void> {
   const session = await readResultSession<Record<string, unknown>>(ref, storeOptions());
-  print(formatResult(session.rows as Record<string, unknown>[], parseFormat(options.format)));
+  print(formatResult(session.rows, parseFormat(options.format)));
 }
 
 interface ListOptions {

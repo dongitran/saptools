@@ -20,6 +20,14 @@ vi.mock('../src/cfClient.js', () => ({
   fetchRemoteCdsServicesFromTarget: vi.fn(),
 }));
 
+function jsonResponse(body: unknown): Response {
+  return new Response(JSON.stringify(body));
+}
+
+function failedResponse(): Response {
+  return new Response(null, { status: 500 });
+}
+
 describe('discovery', () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -282,14 +290,13 @@ describe('discovery', () => {
 
     it('should discover root entities via fetch', async () => {
       vi.mocked(cfClient.fetchXsuaaTokenFromTarget).mockResolvedValue('fake-token');
-      vi.mocked(global.fetch).mockResolvedValue({
-        ok: true,
-        json: async () => ({
+      vi.mocked(global.fetch).mockImplementation(() =>
+        Promise.resolve(jsonResponse({
           endpoints: [
             { name: 'Service1', path: '/odata/v4/service1' }
           ]
-        })
-      } as Response);
+        })),
+      );
 
       const entities = await discoverApiEntities(defaultOptions);
 
@@ -301,20 +308,13 @@ describe('discovery', () => {
     it('normalizes trailing slash base URLs for root discovery', async () => {
       vi.mocked(cfClient.fetchXsuaaTokenFromTarget).mockResolvedValue(null);
       vi.mocked(global.fetch)
-        .mockResolvedValueOnce({
-          ok: true,
-          json: async () => ({
-            endpoints: [
-              { name: 'CatalogService', path: '/odata/v4/catalog' },
-            ],
-          }),
-        } as Response)
-        .mockResolvedValueOnce({
-          ok: false,
-        } as Response)
-        .mockResolvedValueOnce({
-          ok: false,
-        } as Response);
+        .mockResolvedValueOnce(jsonResponse({
+          endpoints: [
+            { name: 'CatalogService', path: '/odata/v4/catalog' },
+          ],
+        }))
+        .mockResolvedValueOnce(failedResponse())
+        .mockResolvedValueOnce(failedResponse());
 
       const entities = await discoverApiEntities({
         ...defaultOptions,
@@ -339,22 +339,15 @@ describe('discovery', () => {
     it('ignores root catalog entries without usable paths', async () => {
       vi.mocked(cfClient.fetchXsuaaTokenFromTarget).mockResolvedValue(null);
       vi.mocked(global.fetch)
-        .mockResolvedValueOnce({
-          ok: true,
-          json: async () => ({
-            endpoints: [
-              { name: '', path: '' },
-              { name: 'MissingPath' },
-              { name: 'CatalogService', path: '/odata/v4/catalog' },
-            ],
-          }),
-        } as Response)
-        .mockResolvedValueOnce({
-          ok: false,
-        } as Response)
-        .mockResolvedValueOnce({
-          ok: false,
-        } as Response);
+        .mockResolvedValueOnce(jsonResponse({
+          endpoints: [
+            { name: '', path: '' },
+            { name: 'MissingPath' },
+            { name: 'CatalogService', path: '/odata/v4/catalog' },
+          ],
+        }))
+        .mockResolvedValueOnce(failedResponse())
+        .mockResolvedValueOnce(failedResponse());
 
       const entities = await discoverApiEntities(defaultOptions);
 
@@ -366,20 +359,13 @@ describe('discovery', () => {
     it('fetches an XSUAA token only once across root discovery and expansion', async () => {
       vi.mocked(cfClient.fetchXsuaaTokenFromTarget).mockResolvedValue('fake-token');
       vi.mocked(global.fetch)
-        .mockResolvedValueOnce({
-          ok: true,
-          json: async () => ({
-            endpoints: [
-              { name: 'CatalogService', path: '/odata/v4/catalog' },
-            ],
-          }),
-        } as Response)
-        .mockResolvedValueOnce({
-          ok: false,
-        } as Response)
-        .mockResolvedValueOnce({
-          ok: false,
-        } as Response);
+        .mockResolvedValueOnce(jsonResponse({
+          endpoints: [
+            { name: 'CatalogService', path: '/odata/v4/catalog' },
+          ],
+        }))
+        .mockResolvedValueOnce(failedResponse())
+        .mockResolvedValueOnce(failedResponse());
 
       const mutableOptions = { ...defaultOptions };
       await discoverApiEntities(mutableOptions);
@@ -396,17 +382,12 @@ describe('discovery', () => {
     it('expands root service endpoints through OData metadata before falling back to service documents', async () => {
       vi.mocked(cfClient.fetchXsuaaTokenFromTarget).mockResolvedValue('fake-token');
       vi.mocked(global.fetch)
-        .mockResolvedValueOnce({
-          ok: true,
-          json: async () => ({
-            endpoints: [
-              { name: 'CatalogService', path: '/odata/v4/catalog' },
-            ],
-          }),
-        } as Response)
-        .mockResolvedValueOnce({
-          ok: true,
-          text: async () => `
+        .mockResolvedValueOnce(jsonResponse({
+          endpoints: [
+            { name: 'CatalogService', path: '/odata/v4/catalog' },
+          ],
+        }))
+        .mockResolvedValueOnce(new Response(`
             <edmx:Edmx xmlns:edmx="http://docs.oasis-open.org/odata/ns/edmx">
               <edmx:DataServices>
                 <Schema Namespace="CatalogService" xmlns="http://docs.oasis-open.org/odata/ns/edm">
@@ -416,8 +397,7 @@ describe('discovery', () => {
                 </Schema>
               </edmx:DataServices>
             </edmx:Edmx>
-          `,
-        } as Response);
+          `));
 
       const entities = await discoverApiEntities(defaultOptions);
 
@@ -430,11 +410,36 @@ describe('discovery', () => {
       ]);
     });
 
+    it('falls back to the service document when the $metadata request fails', async () => {
+      vi.mocked(cfClient.fetchXsuaaTokenFromTarget).mockResolvedValue(null);
+      vi.mocked(global.fetch)
+        .mockResolvedValueOnce(jsonResponse({
+          endpoints: [
+            { name: 'CatalogService', path: '/odata/v4/catalog' },
+          ],
+        }))
+        .mockRejectedValueOnce(new Error('metadata request failed'))
+        .mockResolvedValueOnce(jsonResponse({
+          value: [
+            { name: 'Books', url: 'Books' },
+          ],
+        }));
+
+      const entities = await discoverApiEntities(defaultOptions);
+
+      expect(entities.map((entity) => [entity.name, entity.path])).toEqual([
+        ['CatalogService / Books', '/odata/v4/catalog/Books'],
+      ]);
+      expect(vi.mocked(global.fetch).mock.calls.map(([url]) => url)).toEqual([
+        'http://test.com/',
+        'http://test.com/odata/v4/catalog/$metadata',
+        'http://test.com/odata/v4/catalog',
+      ]);
+    });
+
     it('should fallback to CDS SSH if root discovery fails', async () => {
       vi.mocked(cfClient.fetchXsuaaTokenFromTarget).mockResolvedValue(null);
-      vi.mocked(global.fetch).mockResolvedValue({
-        ok: false
-      } as Response);
+      vi.mocked(global.fetch).mockImplementation(() => Promise.resolve(failedResponse()));
 
       vi.mocked(cfClient.fetchRemoteCdsServicesFromTarget).mockResolvedValue(`
         service CdsService @(path: '/cds') {}

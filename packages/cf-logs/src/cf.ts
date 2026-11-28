@@ -5,7 +5,6 @@ import type {
   FetchRecentLogsFromTargetInput,
   FetchRecentLogsInput,
   LogStreamHandle,
-  LogStreamProcess,
   LogStreamStartInput,
   PrepareCfCliSessionInput,
   StartedAppRow,
@@ -114,7 +113,7 @@ export function spawnLogStreamFromTarget(
     stdio: ["ignore", "pipe", "pipe"],
   });
   return {
-    process: child as unknown as LogStreamProcess,
+    process: child,
     stop(): void {
       if (!child.killed) {
         child.kill();

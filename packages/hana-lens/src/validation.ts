@@ -36,7 +36,7 @@ function asElement(value: unknown): HanaLensElement | undefined {
   if (value["enum"] !== undefined && !isRecord(value["enum"])) {
     return undefined;
   }
-  return value as HanaLensElement;
+  return value;
 }
 
 function asDefinition(value: unknown): HanaLensDefinition | undefined {
@@ -60,7 +60,7 @@ function asDefinition(value: unknown): HanaLensDefinition | undefined {
       }
     }
   }
-  return value as HanaLensDefinition;
+  return value;
 }
 
 export function parseCsn(value: unknown): HanaLensCsn {

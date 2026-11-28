@@ -1,4 +1,3 @@
-import type { InspectorSession } from "@saptools/cf-inspector";
 import { describe, expect, it, vi } from "vitest";
 
 const inspectorMocks = vi.hoisted(() => ({
@@ -14,7 +13,7 @@ describe("inspector runtime client", () => {
     const dispose = vi.fn(async () => {
       return;
     });
-    inspectorMocks.connectInspector.mockResolvedValue({ client: { send }, dispose } as unknown as InspectorSession);
+    inspectorMocks.connectInspector.mockResolvedValue({ client: { send }, dispose });
 
     const client = await connectRuntimeInspector(51234);
     const value = await client.evaluate("globalThis.answer", 1000);
@@ -41,7 +40,7 @@ describe("inspector runtime client", () => {
       dispose: vi.fn(async () => {
         return;
       }),
-    } as unknown as InspectorSession);
+    });
 
     const client = await connectRuntimeInspector(51235);
 

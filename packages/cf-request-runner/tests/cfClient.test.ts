@@ -34,6 +34,10 @@ function createMockChild(): MockChildProcess {
   });
 }
 
+function jsonResponse(body: unknown): Response {
+  return new Response(JSON.stringify(body));
+}
+
 describe('cfClient', () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -176,10 +180,7 @@ describe('cfClient', () => {
       mockChild.stdout.write(vcapOutput);
       mockChild.emit('close', 0);
 
-      vi.mocked(global.fetch).mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({ access_token: 'fake-token' }),
-      } as Response);
+      vi.mocked(global.fetch).mockResolvedValueOnce(jsonResponse({ access_token: 'fake-token' }));
 
       const result = await promise;
       expect(result).toBe('fake-token');
@@ -203,10 +204,7 @@ describe('cfClient', () => {
       mockChild.stdout.write(vcapOutput);
       mockChild.emit('close', 0);
 
-      vi.mocked(global.fetch).mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({ access_token: 'fake-token' }),
-      } as Response);
+      vi.mocked(global.fetch).mockResolvedValueOnce(jsonResponse({ access_token: 'fake-token' }));
 
       await expect(promise).resolves.toBe('fake-token');
     });
@@ -235,10 +233,7 @@ describe('cfClient', () => {
       mockChild.stdout.write(vcapOutput);
       mockChild.emit('close', 0);
 
-      vi.mocked(global.fetch).mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({ access_token: 'fake-token' }),
-      } as Response);
+      vi.mocked(global.fetch).mockResolvedValueOnce(jsonResponse({ access_token: 'fake-token' }));
 
       await expect(promise).resolves.toBe('fake-token');
     });
@@ -258,10 +253,7 @@ describe('cfClient', () => {
       mockChild.stdout.write(`System-Provided:\n${vcapOutput}\n`);
       mockChild.emit('close', 0);
 
-      vi.mocked(global.fetch).mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({ access_token: 'fake-token' }),
-      } as Response);
+      vi.mocked(global.fetch).mockResolvedValueOnce(jsonResponse({ access_token: 'fake-token' }));
 
       await expect(promise).resolves.toBe('fake-token');
       expect(global.fetch).toHaveBeenCalledWith(
@@ -278,10 +270,7 @@ describe('cfClient', () => {
       mockChild.stdout.write(vcapOutput);
       mockChild.emit('close', 0);
 
-      vi.mocked(global.fetch).mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({ access_token: 'fake-token' }),
-      } as Response);
+      vi.mocked(global.fetch).mockResolvedValueOnce(jsonResponse({ access_token: 'fake-token' }));
 
       await expect(promise).resolves.toBe('fake-token');
       expect(global.fetch).toHaveBeenCalledWith(
@@ -314,10 +303,7 @@ describe('cfClient', () => {
       mockChild.stdout.write(vcapOutput);
       mockChild.emit('close', 0);
 
-      vi.mocked(global.fetch).mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({ access_token: 123 }),
-      } as Response);
+      vi.mocked(global.fetch).mockResolvedValueOnce(jsonResponse({ access_token: 123 }));
 
       await expect(promise).resolves.toBeNull();
     });

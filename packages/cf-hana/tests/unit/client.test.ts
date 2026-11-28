@@ -17,7 +17,7 @@ import { FakeHanaDriver } from "./fixtures/fake-driver.js";
 import type { FakeResponder } from "./fixtures/fake-driver.js";
 import { sampleConnectionConfig } from "./fixtures/samples.js";
 
-const sampleTarget = {
+const sampleTarget: CurrentCfTarget = {
   apiEndpoint: "https://api.cf.eu10.hana.ondemand.com",
   orgName: "example-org",
   spaceName: "space-demo",
@@ -110,7 +110,7 @@ async function readBackupCsvFiles(): Promise<readonly string[]> {
 
 beforeEach(async () => {
   tempHome = await mkdtemp(join(tmpdir(), "cf-hana-client-"));
-  vi.spyOn(cf, "readCurrentCfTarget").mockResolvedValue(sampleTarget as CurrentCfTarget);
+  vi.spyOn(cf, "readCurrentCfTarget").mockResolvedValue(sampleTarget);
   vi.spyOn(cf, "cfEnvDirect").mockResolvedValue(`VCAP_SERVICES:
 {"hana":[{"name":"hana-primary","credentials":{"host":"hana.example.internal","port":"443","user":"DB_USER","password":"db-password","schema":"APP_SCHEMA","hdi_user":"HDI_USER","hdi_password":"HDI_PASSWORD","url":"","database_id":"DB-1","certificate":"test-certificate"}}]}
 VCAP_APPLICATION:{"application_name":"app-demo","cf_api":"https://api.cf.eu10.hana.ondemand.com","organization_name":"example-org","space_name":"space-demo"}`);

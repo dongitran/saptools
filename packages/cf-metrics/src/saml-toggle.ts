@@ -282,7 +282,9 @@ export async function mintDashboardsCredential(
   ctx: CfExecContext,
   options: MintDashboardsCredentialOptions,
 ): Promise<DashboardsCredential> {
-  const report = options.report ?? ((message) => void message);
+  const report: StepReporter = options.report ?? (() => {
+    // Without a reporter, progress messages are discarded.
+  });
   const originalParams = parseCredentialJson(await cfServiceParams(instance, ctx), `params blob for "${instance}"`);
   report(`read params for "${instance}": ${JSON.stringify(redactForLog(originalParams))}`);
   const originalSamlEnabled = readSamlEnabled(originalParams);

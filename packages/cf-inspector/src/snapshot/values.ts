@@ -144,7 +144,7 @@ export function toStructuredValue(variable: VariableSnapshot): unknown {
       return [[index, toStructuredValue(child)]];
     });
     const maxIndex = Math.max(...indexed.map(([index]) => index));
-    const out = Array.from({ length: maxIndex + 1 }, () => null as unknown);
+    const out: unknown[] = Array.from({ length: maxIndex + 1 }, () => null);
     for (const [index, entry] of indexed) {
       out[index] = entry;
     }

@@ -200,8 +200,8 @@ async function main(): Promise<void> {
     // references can still resolve it; every package emits the same shared shape, so the merge's
     // existing identical-definition collapse keeps just one copy.
     definitions[name] = name.startsWith("cds.")
-      ? definition as HanaLensDefinition
-      : { ...definition, [PACKAGE_ANNOTATION]: packageName } as HanaLensDefinition;
+      ? definition
+      : { ...definition, [PACKAGE_ANNOTATION]: packageName };
   }
   process.stdout.write(`${JSON.stringify({ packageName, definitions, via })}\n`);
 }

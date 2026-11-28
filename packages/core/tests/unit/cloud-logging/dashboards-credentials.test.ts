@@ -23,10 +23,10 @@ function fakeExecutor(overrides: Partial<CloudLoggingCfExecutor> = {}): CloudLog
    
   return {
     ambientContext: {},
-    cfCurl: vi.fn(async () => "{}") as CloudLoggingCfExecutor["cfCurl"],
-    cfServiceGuid: vi.fn(async () => "inst-1") as CloudLoggingCfExecutor["cfServiceGuid"],
-    cfSpaceGuid: vi.fn(async () => "space-1") as CloudLoggingCfExecutor["cfSpaceGuid"],
-    isCfAuthFailure: vi.fn(() => false) as CloudLoggingCfExecutor["isCfAuthFailure"],
+    cfCurl: vi.fn(async () => "{}"),
+    cfServiceGuid: vi.fn(async () => "inst-1"),
+    cfSpaceGuid: vi.fn(async () => "space-1"),
+    isCfAuthFailure: vi.fn(() => false),
      
     withCfSession: vi.fn(async (work) => {
       // eslint-disable-next-line @typescript-eslint/no-unsafe-return
@@ -35,8 +35,8 @@ function fakeExecutor(overrides: Partial<CloudLoggingCfExecutor> = {}): CloudLog
     cfApi: vi.fn() as CloudLoggingCfExecutor["cfApi"],
     cfAuth: vi.fn() as CloudLoggingCfExecutor["cfAuth"],
     cfTargetSpace: vi.fn() as CloudLoggingCfExecutor["cfTargetSpace"],
-    readCurrentCfTarget: vi.fn(async () => undefined) as CloudLoggingCfExecutor["readCurrentCfTarget"],
-    getApiEndpointForRegion: vi.fn(() => undefined) as CloudLoggingCfExecutor["getApiEndpointForRegion"],
+    readCurrentCfTarget: vi.fn(async () => undefined),
+    getApiEndpointForRegion: vi.fn(() => undefined),
     ...overrides,
   };
 }
