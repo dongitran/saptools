@@ -1,5 +1,5 @@
 export type { LogRow, OutputFormat, RawLogSource } from "./types.js";
-export { LOG_ROW_SOURCE_FIELDS, mapHitToLogRow, resolveSpanId, resolveTraceId } from "./row-mapper.js";
+export { mapHitToLogRow, resolveSpanId, resolveTraceId } from "./row-mapper.js";
 export type { LogSearchFilters, TimeRange } from "./query-builder.js";
 export { buildSearchQuery, resolveTimeBound, resolveTimeRange } from "./query-builder.js";
 export type { CuratedField } from "./curated-fields.js";

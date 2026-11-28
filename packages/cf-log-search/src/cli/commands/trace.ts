@@ -12,6 +12,8 @@ import { withCredentialOptions, withFormatOption, withSaveOption, withTargetOpti
 /** `vcap_request_id` is a per-hop id — in practice this rarely matches more than one or two documents; bounded generously in case an app's logging framework does echo it onto several lines. */
 const TRACE_LOG_LIMIT = 50;
 const SPAN_LIMIT = 200;
+/** Router rows looked up when the row cap hid the one to join on; more than one only matters if the newest lacks a trace id. */
+const RTR_LOOKUP_LIMIT = 5;
 
 function readString(source: Record<string, unknown>, key: string): string {
   const value = source[key];
@@ -60,14 +62,14 @@ async function fetchCorrelatedSpans(
 }
 
 /** Real traces can hold many times more spans than the cap; the first page of them alone must not read as the whole trace. */
-async function appendCorrelatedSpans(client: OpenSearchClient, traceId: string, outputRows: Record<string, unknown>[]): Promise<void> {
+async function correlatedSpanRows(client: OpenSearchClient, traceId: string): Promise<readonly Record<string, unknown>[]> {
   const { spans, totalHits } = await fetchCorrelatedSpans(client, traceId);
   if (spans.length === 0) {
     printNotice(`no span found for trace id ${traceId} yet — spans can lag log ingestion by a few minutes (verified live); retry shortly, or this request may not have been sampled/traced.`);
   } else if (totalHits > spans.length) {
     printNotice(`showing the first ${String(spans.length)} of ${String(totalHits)} spans of trace id ${traceId} (by start time) — use cf-otel to analyze the whole trace.`);
   }
-  outputRows.push(...spans.map(spanToOutputRow));
+  return spans.map(spanToOutputRow);
 }
 
 function logRowToOutputRow(row: LogRow): Record<string, unknown> {
@@ -102,9 +104,9 @@ function spanToOutputRow(span: SpanSummary): Record<string, unknown> {
 
 /**
  * The trace id to join spans on: an RTR row's among the rows shown or, when
- * the oldest-first row cap cut some rows off, the RTR row's looked up
- * directly — the router logs a request when it ends, so its row is usually
- * the newest sharing the id and the first one past the cap.
+ * the oldest-first row cap cut some rows off, one looked up directly — the
+ * router logs a request when it ends, so its row is usually the newest
+ * sharing the id and the first to fall past the cap.
  */
 async function findJoinTraceId(client: OpenSearchClient, vcapRequestId: string, logRows: readonly LogRow[], totalHits: number): Promise<string | undefined> {
   const shown = logRows.find((row) => row.traceId.length > 0);
@@ -112,13 +114,16 @@ async function findJoinTraceId(client: OpenSearchClient, vcapRequestId: string, 
     return shown?.traceId;
   }
   const response = await client.search(DEFAULT_INDEX_PATTERN, {
-    size: 1,
-    query: { bool: { filter: [{ term: { "vcap_request_id.keyword": vcapRequestId } }, { term: { "source_type.keyword": "RTR" } }] } },
+    size: RTR_LOOKUP_LIMIT,
+    query: {
+      bool: {
+        filter: [{ term: { "vcap_request_id.keyword": vcapRequestId } }, { term: { "source_type.keyword": "RTR" } }, { exists: { field: "trace_id" } }],
+      },
+    },
     sort: [{ "@timestamp": "desc" }],
   });
-  const hit = response.hits[0];
-  const traceId = hit === undefined ? "" : mapHitToLogRow({ id: hit._id, source: hit._source }).traceId;
-  return traceId.length > 0 ? traceId : undefined;
+  const joinable = response.hits.map((hit) => mapHitToLogRow({ id: hit._id, source: hit._source })).find((row) => row.traceId.length > 0);
+  return joinable?.traceId;
 }
 
 async function runTrace(vcapRequestId: string, opts: TraceOpts): Promise<void> {
@@ -144,10 +149,10 @@ async function runTrace(vcapRequestId: string, opts: TraceOpts): Promise<void> {
       const traceId = await findJoinTraceId(client, vcapRequestId, logRows, logResponse.totalHits);
       if (traceId === undefined) {
         if (logRows.length > 0) {
-          printNotice("no RTR row with a real trace id was found among the matched log rows — --with-span has nothing to join on (only RTR rows carry a usable trace id; see the SKILL.md's trace_id note).");
+          printNotice("no RTR row with a real trace id was found for this request id — --with-span has nothing to join on (only RTR rows carry a usable trace id; see the SKILL.md's trace_id note).");
         }
       } else {
-        await appendCorrelatedSpans(client, traceId, outputRows);
+        outputRows.push(...(await correlatedSpanRows(client, traceId)));
       }
     }
 

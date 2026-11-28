@@ -4,13 +4,18 @@ import { CfLogSearchError } from "../errors.js";
 import type { LogSearchFilters } from "../query-builder.js";
 
 import type { LogFilterOpts } from "./commandTypes.js";
-import { collectRepeatable } from "./output.js";
+import { asGiven, collectRepeatable, once } from "./output.js";
 
 const WORD_CHARACTER = /[\p{L}\p{Nd}\p{Extended_Pictographic}]/u;
-/** A standalone upper-case AND/OR/NOT, `&&`/`||`, or a `+`/`-`/`!` in front of a word — so `ORDER`, a negative number and `re-try` pass. */
-const OPERATOR_SYNTAX = /(?:^|\s)(?:AND|OR|NOT|&&|\|\|)(?=\s|$)|(?:^|\s)[-+!]\p{L}/u;
-/** A single `*` at a word's start or end — so a masked card number, a product such as `a*b`, or `**WARN**` pass. */
-const WILDCARD = /(?:^|\s)\*[\p{L}\p{Nd}]|[\p{L}\p{Nd}]\*(?=\s|$)/u;
+/**
+ * A standalone upper-case AND/OR/NOT or `&&`/`||`, or a `+`/`-`/`!` in front
+ * of a word that starts with a letter — also when glued to a bracket or a
+ * quote, as in `NOT(x)` or `-"x"`. `ORDER`, a negative number and `re-try`
+ * pass.
+ */
+const OPERATOR_SYNTAX = /(?:^|[\s(])(?:AND|OR|NOT|&&|\|\|)(?=[\s()"]|$)|(?:^|[\s(])[-+!]["'(]*\p{L}/u;
+/** A single `*` at a word's start or end, punctuation around it included — so a masked card number, a product such as `a*b`, or `**WARN**` pass. */
+const WILDCARD = /(?:^|[\s"'(])\*[\p{L}\p{Nd}]|[\p{L}\p{Nd}]\*(?=[\s"'),.;:!?]|$)/u;
 
 function parseStatusOption(value: string): number {
   const trimmed = value.trim();
@@ -38,35 +43,15 @@ function requireSearchableText(flag: string, value: string): string {
     throw new CfLogSearchError("CONFIG", `${flag} "${value}" has no letter or digit to match on — the message is matched word by word`);
   }
   if (OPERATOR_SYNTAX.test(value)) {
-    const alternatives = flag === "--exclude-query" ? "repeat --exclude-query once per OR alternative" : "run one search per OR alternative, use --exclude-query for NOT";
-    throw new CfLogSearchError(
-      "CONFIG",
-      `${flag} "${value}" has no AND/OR/NOT, &&/|| or +/-/! operator syntax: every word is required. Drop AND, ${alternatives}, or write the word in lower case to match it literally`,
-    );
+    const advice =
+      flag === "--exclude-query"
+        ? "Drop a leading +/-/! (it is ignored) and any AND, repeat --exclude-query once per OR alternative, or write and/or/not in lower case to match the word itself"
+        : "Drop a leading +/-/! (it is ignored; --exclude-query drops rows instead) and any AND, run one search per OR alternative, or write and/or/not in lower case to match the word itself";
+    throw new CfLogSearchError("CONFIG", `${flag} "${value}" uses AND/OR/NOT, &&/|| or a leading +/-/!, which are not operators here: every word is required. ${advice}`);
   }
   if (WILDCARD.test(value)) {
     throw new CfLogSearchError("CONFIG", `${flag} "${value}" uses a * wildcard, but words only match whole: give the full word instead`);
   }
-  return value;
-}
-
-/**
- * Commander keeps only the last of a repeated single-value option; next to
- * the repeatable --exclude-* flags that silently drops a filter, so a repeat
- * is rejected. Commander passes an option's default as `previous` on its
- * first use, so a wrapped option must not have one.
- */
-function once<T>(flag: string, parse: (value: string) => T): (value: string, previous: T | undefined) => T {
-  return (value, previous) => {
-    if (previous !== undefined) {
-      const hint = flag === "--query" ? " (put every word in one --query)" : "";
-      throw new CfLogSearchError("CONFIG", `${flag} was given more than once — it takes a single value${hint}`);
-    }
-    return parse(value);
-  };
-}
-
-function asGiven(value: string): string {
   return value;
 }
 
@@ -84,11 +69,11 @@ export function withLogFilterOptions(command: Command): Command {
     .option("--source-type <type>", "filter by source type: RTR, APP/PROC/WEB, CELL, STG, API, or an APP/TASK/<id>", once("--source-type", asGiven))
     .option(
       "--query <text>",
-      "full-text match on the log message: every word must appear, in any order; plain words only, no AND/OR/NOT, +/-/! or * wildcard syntax, and letters joined by . : _ or ' count as one word (rows with a message; RTR rows have none)",
-      once("--query", (value) => requireSearchableText("--query", value)),
+      "full-text match on the log message: every word must appear, in any order; plain words only — no AND/OR/NOT, +/-/! or * wildcard syntax, and no field:value filters (use --level, --logger, ...); letters joined by . : _ or ' count as one word (rows with a message; RTR rows have none)",
+      once("--query", (value) => requireSearchableText("--query", value), " (put every word in one --query)"),
     )
     .option("--exclude-logger <name>", "drop rows from this exact logger, e.g. a chatty one drowning out the rest (repeatable; RTR rows are never dropped)", collectRepeatable, [])
-    .option("--exclude-query <text>", "drop rows whose message contains every word of <text>, in any order (repeatable; RTR rows are never dropped)", collectExcludedQuery, [])
+    .option("--exclude-query <text>", "drop rows whose message contains every word of <text>, in any order, with the same word rules as --query (repeatable; RTR rows are never dropped)", collectExcludedQuery, [])
     .option("--vcap-request-id <id>", "filter by the exact per-hop request id (see `trace <id> --with-span` to pull the correlated OTel spans)", once("--vcap-request-id", asGiven))
     .option("--correlation-id <id>", "filter by the coarser end-to-end business-transaction id (many requests share one)", once("--correlation-id", asGiven))
     .option("--status <code>", "filter RTR rows by exact HTTP response status code", once("--status", parseStatusOption));

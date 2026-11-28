@@ -94,6 +94,8 @@ describe("top-routes command", () => {
   it.each([
     ["an HTML error page", 401, "<html><script>window.location='/login'</script></html>"],
     ["a JSON body that merely mentions the word", 403, '{"error":"no permissions for the description of this index"}'],
+    ["a body that even carries a script error type", 401, '{"error":{"type":"script_exception","reason":"login required"}}'],
+    ["a body that mentions a timeout", 403, '{"error":"session timed out, sign in again"}'],
   ])("passes an auth rejection with %s through untouched, so the stale credential is still refreshed", async (_label, status, body) => {
     const rejection = new OpenSearchRequestError(`OpenSearch request to logs-cfsyslog-*/_search failed: HTTP ${String(status)} ${body}`, { status });
     searchMock.mockRejectedValueOnce(rejection);
@@ -101,6 +103,25 @@ describe("top-routes command", () => {
     registerTopRoutesCommand(program);
 
     await expect(program.parseAsync(["node", "cf-log-search", "top-routes", "--format", "json"])).rejects.toBe(rejection);
+  });
+
+  it("adds no script hint to a non-auth error page that merely contains a <script> tag", async () => {
+    const failure = new OpenSearchRequestError("OpenSearch request to logs-cfsyslog-*/_search failed: HTTP 502 <html><script>retry()</script></html>", { status: 502 });
+    searchMock.mockRejectedValueOnce(failure);
+    const program = new Command();
+    registerTopRoutesCommand(program);
+
+    await expect(program.parseAsync(["node", "cf-log-search", "top-routes", "--format", "json"])).rejects.toBe(failure);
+  });
+
+  it("recognizes OpenSearch's refusal of a script context as a script failure", async () => {
+    searchMock.mockRejectedValueOnce(
+      new OpenSearchRequestError('OpenSearch request to logs-cfsyslog-*/_search failed: HTTP 400 {"error":{"reason":"cannot execute scripts using [aggs] context"}}', { status: 400 }),
+    );
+    const program = new Command();
+    registerTopRoutesCommand(program);
+
+    await expect(program.parseAsync(["node", "cf-log-search", "top-routes", "--format", "json"])).rejects.toThrow(/--with-query-string/);
   });
 
   it("points a gateway timeout of the route script at a narrower window or --with-query-string", async () => {

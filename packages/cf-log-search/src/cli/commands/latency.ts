@@ -2,10 +2,11 @@ import type { Command } from "commander";
 
 import { DEFAULT_INDEX_PATTERN } from "../../config.js";
 import { CfLogSearchError } from "../../errors.js";
-import { buildRtrFilterClauses, routeTermsSource, withRouteScriptHint } from "../../rtr-analytics.js";
+import { buildRtrFilterClauses, routeTermsSource } from "../../rtr-analytics.js";
 import { withOpenSearchClient } from "../client-bootstrap.js";
 import type { LatencyOpts } from "../commandTypes.js";
 import { emitRows, parseFormat, parseNonNegativeIntOption } from "../output.js";
+import { withRouteScriptHint } from "../route-script-hint.js";
 import { withCredentialOptions, withFormatOption, withSaveOption, withTargetOptions, withTimeRangeOptions } from "../shared-options.js";
 
 const ALL_BUCKETS_TERMS_SIZE = 10_000;

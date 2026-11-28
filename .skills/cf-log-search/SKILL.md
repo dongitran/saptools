@@ -35,13 +35,15 @@ If `cf-log-search` is missing, install it from `@saptools/cf-log-search`:
    filterable by `--app`/`--log-space`/`--level`/`--logger`/`--source-type`, full-text `--query`
    against the message (application-log rows and platform rows such as `CELL`/`STG`/`API` carry
    one; router rows have none, they are already fully structured), and exact
-   `--vcap-request-id`/`--correlation-id`/`--status` filters. Each of these filters takes one
-   value; giving one twice is an error.
+   `--vcap-request-id`/`--correlation-id`/`--status` filters. Each of these filters, like
+   `--since`/`--until`, takes one value; giving one twice is an error.
    `--query` is plain words, every one of which must appear, in any order; quotes are ignored and
    lower-case `and`/`or`/`not` are ordinary words. There is no operator syntax: a standalone
-   upper-case `AND`/`OR`/`NOT`, `&&`/`||`, a `+`/`-`/`!` in front of a word, or a `*` at a word's
-   start or end is rejected with an explanation, since it would otherwise be matched as one more
-   literal word (`error -timeout` would require "timeout"). Letters joined by
+   upper-case `AND`/`OR`/`NOT`, `&&`/`||`, a `+`/`-`/`!` in front of a word that starts with a
+   letter, or a `*` at a word's start or end — glued to a quote or bracket too — is rejected with
+   an explanation, since it would otherwise be matched as one more literal word (`error -timeout`
+   would require "timeout"); a sign in front of a number is simply ignored. There is no
+   `field:value` syntax either: use `--level`, `--logger` and the other filters. Letters joined by
    `.`, `:`, `_` or `'` form a single word (`com.example.Service`, `prefix:name`, `snake_case`, an
    IP address), so search for the whole token: a fragment of it matches nothing.
    `--exclude-logger <name>` and `--exclude-query <text>` (both repeatable) drop a chatty logger or

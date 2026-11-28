@@ -64,8 +64,12 @@ test("count applies the same exclusions search does", async () => {
 
 test("a --limit beyond one page goes through the Point-in-Time path and returns the same newest-first rows as a plain one-page search", async () => {
   // The dataset fits one page either way; paging across pages is unit-tested.
+  const opensBefore = fakeOpenSearch.pitOpenCount();
   const onePage = await searchIds([]);
+  expect(fakeOpenSearch.pitOpenCount()).toBe(opensBefore);
+
   const paged = await searchIds(["--limit", "600"]);
+  expect(fakeOpenSearch.pitOpenCount()).toBe(opensBefore + 1);
 
   expect(onePage.length).toBe(9);
   expect(paged).toEqual(onePage);

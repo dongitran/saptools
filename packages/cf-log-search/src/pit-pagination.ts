@@ -113,7 +113,10 @@ async function pitPages<TSource>(client: OpenSearchClient, index: string, query:
       if (hits.length >= options.maxTotal) {
         return { hits: hits.slice(0, options.maxTotal), totalHits, truncated: Math.max(totalHits, hits.length) > options.maxTotal };
       }
-      if (page.rawCount < size || page.lastSort === undefined) {
+      // The exact total is known (track_total_hits), so once every match is in
+      // there is no point asking for a page that can only come back empty.
+      const allFetched = page.total !== undefined && hits.length >= totalHits;
+      if (allFetched || page.rawCount < size || page.lastSort === undefined) {
         return { hits, totalHits, truncated: hits.length < totalHits };
       }
       searchAfter = page.lastSort;

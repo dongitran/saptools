@@ -130,6 +130,15 @@ describe("pitSearchAll", () => {
     expect(state.searchCalls.map((body) => body["size"])).toEqual([2, 1]);
   });
 
+  it("stops as soon as every matching hit is in, without asking for an empty next page", async () => {
+    const { client, state } = fakeClient([{ ids: ["a", "b"], total: 2 }, { ids: [], total: 2 }]);
+
+    const result = await pitSearchAll(client, "logs-cfsyslog-*", { match_all: {} }, 2, 5);
+
+    expect(state.searchCalls).toHaveLength(1);
+    expect(result).toMatchObject({ totalHits: 2, truncated: false });
+  });
+
   it("is not truncated when maxTotal is reached exactly at the last matching hit", async () => {
     // An exact --limit fit used to print "showing N of N matching rows".
     const { client } = fakeClient([{ ids: ["a", "b"], total: 4 }, { ids: ["c", "d"], total: 4 }]);

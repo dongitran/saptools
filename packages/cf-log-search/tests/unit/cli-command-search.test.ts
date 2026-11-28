@@ -175,17 +175,22 @@ describe("search command", () => {
   });
 
   it.each([
-    ["--query", "timeout OR refused", /no AND\/OR\/NOT/],
-    ["--query", "refused AND db", /no AND\/OR\/NOT/],
-    ["--query", "NOT found", /no AND\/OR\/NOT/],
-    ["--exclude-query", "health OR ping", /no AND\/OR\/NOT/],
-    ["--query", "error -timeout", /no AND\/OR\/NOT/],
-    ["--query", "+refused db", /no AND\/OR\/NOT/],
-    ["--query", "!refused", /no AND\/OR\/NOT/],
-    ["--query", "refused && db", /no AND\/OR\/NOT/],
-    ["--query", "refused || db", /no AND\/OR\/NOT/],
+    ["--query", "timeout OR refused", /are not operators here/],
+    ["--query", "refused AND db", /are not operators here/],
+    ["--query", "NOT found", /are not operators here/],
+    ["--exclude-query", "health OR ping", /are not operators here/],
+    ["--query", "error -timeout", /are not operators here/],
+    ["--query", "+refused db", /are not operators here/],
+    ["--query", "!refused", /are not operators here/],
+    ["--query", "refused && db", /are not operators here/],
+    ["--query", "refused || db", /are not operators here/],
     ["--exclude-query", "health OR ping", /repeat --exclude-query/],
+    ["--query", 'metrics -"deadline"', /are not operators here/],
+    ["--query", "-(deadline)", /are not operators here/],
+    ["--query", "NOT(deadline)", /are not operators here/],
     ["--query", "conn*", /wildcard/],
+    ["--query", '"conn*"', /wildcard/],
+    ["--query", "conn*, retry", /wildcard/],
     ["--exclude-query", "*refused", /wildcard/],
   ])("rejects operator syntax in %s %j, which would otherwise be searched as literal words", async (flag, text, message) => {
     // A standalone OR is just one more required word and `*` is dropped by the analyzer, so these
@@ -197,6 +202,17 @@ describe("search command", () => {
 
     await expect(program.parseAsync(["node", "cf-log-search", "search", flag, text])).rejects.toThrow(message);
     expect(rawMock).not.toHaveBeenCalled();
+
+    errorSpy.mockRestore();
+  });
+
+  it("tells the user to drop a leading sign, which the search ignores, rather than lower-casing it", async () => {
+    const program = new Command();
+    registerSearchCommand(program);
+    const errorSpy = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    program.exitOverride();
+
+    await expect(program.parseAsync(["node", "cf-log-search", "search", "--query", "Unrecognized option -Xmx"])).rejects.toThrow(/drop a leading \+\/-\/!/i);
 
     errorSpy.mockRestore();
   });
@@ -232,6 +248,8 @@ describe("search command", () => {
     ["--source-type", "RTR", "--source-type", "CELL"],
     ["--vcap-request-id", "a", "--vcap-request-id", "b"],
     ["--correlation-id", "a", "--correlation-id=b", undefined],
+    ["--since", "24h", "--since", "1h"],
+    ["--until", "1h", "--until", "2h"],
   ])("rejects %s given twice instead of silently keeping only the last value", async (flag, first, again, second) => {
     const program = new Command();
     registerSearchCommand(program);

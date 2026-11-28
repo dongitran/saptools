@@ -456,6 +456,8 @@ function handleMapping(): unknown {
 export interface FakeOpenSearch {
   readonly url: string;
   readonly close: () => Promise<void>;
+  /** How many Point-in-Time searches have been opened so far, so a test can tell which path `search` took. */
+  readonly pitOpenCount: () => number;
 }
 
 /** Start the fake OpenSearch Dashboards console-proxy server, with Point-in-Time support cf-metrics's/cf-otel's fixtures do not need. */
@@ -510,6 +512,7 @@ export async function startFakeOpenSearch(): Promise<FakeOpenSearch> {
       const port = typeof address === "object" && address !== null ? address.port : 0;
       resolve({
         url: `http://127.0.0.1:${String(port)}`,
+        pitOpenCount: () => pitCounter,
         close: async () => {
           await new Promise<void>((done) => {
             server.close(() => {

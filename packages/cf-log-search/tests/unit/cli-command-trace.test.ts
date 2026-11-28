@@ -205,7 +205,13 @@ describe("trace command", () => {
 
     const rtrLookup = searchCalls.find((call) => call.index === "logs-cfsyslog-*" && JSON.stringify(call.body["query"]).includes('"source_type.keyword":"RTR"'));
     expect(rtrLookup?.body["query"]).toEqual({
-      bool: { filter: [{ term: { "vcap_request_id.keyword": "11111111-1111-4111-8111-111111111111" } }, { term: { "source_type.keyword": "RTR" } }] },
+      bool: {
+        filter: [
+          { term: { "vcap_request_id.keyword": "11111111-1111-4111-8111-111111111111" } },
+          { term: { "source_type.keyword": "RTR" } },
+          { exists: { field: "trace_id" } },
+        ],
+      },
     });
     expect(rtrLookup?.body["sort"]).toEqual([{ "@timestamp": "desc" }]);
     expect(searchCalls.find((call) => call.index === "otel-v1-apm-span-*")?.body["query"]).toEqual({ term: { traceId: "deaddeaddeaddeaddeaddeaddeaddead" } });
@@ -240,6 +246,38 @@ describe("trace command", () => {
 
     expect(searchCalls.map((call) => call.index)).toEqual(["logs-cfsyslog-*", "otel-v1-apm-span-*"]);
     expect(searchCalls[1]?.body["query"]).toEqual({ term: { traceId: "deaddeaddeaddeaddeaddeaddeaddead" } });
+    logSpy.mockRestore();
+    errSpy.mockRestore();
+  });
+
+  it("--with-span skips a looked-up router row without a trace id in favour of one that has it", async () => {
+    vi.resetModules();
+    const searchCalls: { index: string; body: Record<string, unknown> }[] = [];
+    vi.doMock("../../src/cli/client-bootstrap.js", () => ({
+      withOpenSearchClient: vi.fn(async (_opts: unknown, work: (client: unknown) => Promise<void>) => {
+        await work({
+          search: vi.fn(async (index: string, body: Record<string, unknown>) => {
+            searchCalls.push({ index, body });
+            if (index === "otel-v1-apm-span-*") {
+              return { totalHits: 0, hits: [] };
+            }
+            if (JSON.stringify(body["query"]).includes('"source_type.keyword":"RTR"')) {
+              return { totalHits: 2, hits: [fakeLogHit("rtr-new", "RTR", { trace_id: "" }), fakeLogHit("rtr-old", "RTR", { trace_id: "deaddeaddeaddeaddeaddeaddeaddead" })] };
+            }
+            return { totalHits: 61, hits: [fakeLogHit("app-1", "APP/PROC/WEB")] };
+          }),
+        });
+      }),
+    }));
+    const { registerTraceCommand } = await import("../../src/cli/commands/trace.js");
+    const program = new Command();
+    registerTraceCommand(program);
+    const logSpy = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+    const errSpy = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+
+    await program.parseAsync(["node", "cf-log-search", "trace", "11111111-1111-4111-8111-111111111111", "--with-span", "--format", "json"]);
+
+    expect(searchCalls.find((call) => call.index === "otel-v1-apm-span-*")?.body["query"]).toEqual({ term: { traceId: "deaddeaddeaddeaddeaddeaddeaddead" } });
     logSpy.mockRestore();
     errSpy.mockRestore();
   });
