@@ -40,6 +40,23 @@ function isRtr(source: RawLogSource): boolean {
   return readString(source, "source_type") === "RTR";
 }
 
+const W3C_TRACE_ID = /^[0-9a-f]{32}$/;
+const W3C_SPAN_ID = /^[0-9a-f]{16}$/;
+const ALL_ZERO = /^0+$/;
+
+/**
+ * A W3C trace-context id in the lower case spans are stored in, or `undefined`. The router copies
+ * whatever the client sent, so the field can hold any text (an e-mail address was seen live); only a
+ * well-formed, non-zero id can ever join a span, and anything else may be personal data.
+ */
+function readW3cId(source: RawLogSource, key: string, format: RegExp): string | undefined {
+  const value = readOptionalString(source, key)?.toLowerCase();
+  if (value === undefined || !format.test(value) || ALL_ZERO.test(value)) {
+    return undefined;
+  }
+  return value;
+}
+
 /**
  * The genuine OTel trace id, or `undefined`.
  *
@@ -64,12 +81,15 @@ function isRtr(source: RawLogSource): boolean {
  * non-RTR row: a value that is only sometimes real is not a safe one to
  * expose as a trace id under any circumstance, and APP-log documents are the
  * majority of volume.
+ *
+ * Even on an RTR row the value is only returned when it is a well-formed W3C
+ * trace id (32 hex digits, not all zero), lower-cased.
  */
 export function resolveTraceId(source: RawLogSource): string | undefined {
   if (!isRtr(source)) {
     return undefined;
   }
-  return readOptionalString(source, "trace_id");
+  return readW3cId(source, "trace_id", W3C_TRACE_ID);
 }
 
 /** Mirrors {@link resolveTraceId}'s RTR-only gate — `span_id` has no defined meaning on a non-RTR document either. */
@@ -77,7 +97,7 @@ export function resolveSpanId(source: RawLogSource): string | undefined {
   if (!isRtr(source)) {
     return undefined;
   }
-  return readOptionalString(source, "span_id");
+  return readW3cId(source, "span_id", W3C_SPAN_ID);
 }
 
 /** Strips trailing zeros from a decimal string's fractional part, but always keeps at least one digit after the point — "17.000" -> "17.0", "17.500" -> "17.5", "17.0" stays "17.0". */

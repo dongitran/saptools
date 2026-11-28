@@ -80,7 +80,7 @@ describe("pitSearchAll", () => {
     };
 
     await expect(pitSearchAll(client, "logs-cfsyslog-*", { match_all: {} }, 10, 100)).rejects.toThrow("boom");
-    expect(client.raw).toHaveBeenCalledWith("_search/point_in_time", "DELETE", { pit_id: ["pit-1"] });
+    expect(client.raw).toHaveBeenCalledWith("_search/point_in_time", "DELETE", { pit_id: ["pit-1"] }, expect.any(AbortSignal));
   });
 
   it("reports truncated once maxTotal is reached before the query is exhausted", async () => {
@@ -101,6 +101,34 @@ describe("pitSearchAll", () => {
       sort: [{ "@timestamp": "desc" }, { _doc: "asc" }],
       track_total_hits: true,
     });
+  });
+
+  it("closes the Point-in-Time by the newest id OpenSearch handed back, with its own deadline", async () => {
+    // A PIT id can change from one page to the next; closing the first one could leave the live one open.
+    const closes: { body: Record<string, unknown> | undefined; signal: AbortSignal | undefined }[] = [];
+    let page = 0;
+    const client: OpenSearchClient = {
+      search: vi.fn(),
+      count: vi.fn(),
+      getMapping: vi.fn(),
+      raw: vi.fn(async (path: string, method: string, body?: Record<string, unknown>, signal?: AbortSignal) => {
+        if (path.includes("/_search/point_in_time")) {
+          return { pit_id: "pit-1" };
+        }
+        if (method === "DELETE") {
+          closes.push({ body, signal });
+          return { pits: [{ successful: true }] };
+        }
+        page += 1;
+        return { pit_id: `pit-${String(page + 1)}`, hits: { total: { value: 3 }, hits: [{ _id: `h${String(page)}`, _source: {}, sort: [page, page] }] } };
+      }),
+    };
+
+    await pitSearchAll(client, "logs-cfsyslog-*", { match_all: {} }, 1, 100);
+
+    expect(closes).toHaveLength(1);
+    expect(closes[0]?.body).toEqual({ pit_id: ["pit-4"] });
+    expect(closes[0]?.signal).toBeInstanceOf(AbortSignal);
   });
 
   it("throws a clear error when OpenSearch does not return a pit_id", async () => {
@@ -210,6 +238,20 @@ describe("fetchNewestHits", () => {
     const { client } = plainSearchClient("not json");
 
     await expect(fetchNewestHits(client, "logs-cfsyslog-*", { match_all: {} }, { pageSize: 500, maxTotal: 10 })).rejects.toThrow(/unexpected response shape/);
+  });
+
+  it("refuses an answer without a hits block instead of reading it as no rows", async () => {
+    const { client } = plainSearchClient({ took: 3, timed_out: false });
+
+    await expect(fetchNewestHits(client, "logs-cfsyslog-*", { match_all: {} }, { pageSize: 500, maxTotal: 10 })).rejects.toThrow(/unexpected response shape/);
+  });
+
+  it("keeps a hit that came back without _source, as an empty source", async () => {
+    const { client } = plainSearchClient({ hits: { total: { value: 1 }, hits: [{ _id: "a" }] } });
+
+    const result = await fetchNewestHits(client, "logs-cfsyslog-*", { match_all: {} }, { pageSize: 500, maxTotal: 10 });
+
+    expect(result.hits).toEqual([{ id: "a", source: {} }]);
   });
 
   it("pages through a Point-in-Time with sourceIncludes on every page when maxTotal exceeds one page", async () => {

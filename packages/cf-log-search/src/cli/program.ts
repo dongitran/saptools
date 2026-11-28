@@ -1,8 +1,8 @@
-import { assertResultStoreWritable, attachSelfUpdate, registerSelfUpdateCommand } from "@saptools/core";
+import { assertResultStoreWritable, attachSelfUpdate, readPackageMetadata, registerSelfUpdateCommand } from "@saptools/core";
 import type { AttachSelfUpdateOptions, ResultStoreOptions } from "@saptools/core";
 import { Command } from "commander";
 
-import { CLI_NAME, CLI_VERSION, ENV_PREFIX, PACKAGE_NAME, saptoolsRootFromEnv } from "../config.js";
+import { CLI_NAME, ENV_PREFIX, PACKAGE_NAME, saptoolsRootFromEnv } from "../config.js";
 
 import type { SaveOpts } from "./commandTypes.js";
 import { registerAppsCommand } from "./commands/apps.js";
@@ -18,11 +18,11 @@ import { registerCredentialCommands } from "./credentials.js";
 import { printNotice } from "./output.js";
 import { registerResultCommands } from "./results.js";
 
-function selfUpdateOptions(): AttachSelfUpdateOptions {
+function selfUpdateOptions(currentVersion: string): AttachSelfUpdateOptions {
   const root = saptoolsRootFromEnv();
   return {
     packageName: PACKAGE_NAME,
-    currentVersion: CLI_VERSION,
+    currentVersion,
     binName: CLI_NAME,
     envPrefix: ENV_PREFIX,
     notice: printNotice,
@@ -36,6 +36,8 @@ function resultStoreOptions(): ResultStoreOptions {
 }
 
 export function buildProgram(): Command {
+  // Read here, not at module load: the library entry shares these modules and must not touch the file system on import.
+  const version = readPackageMetadata(import.meta.url, PACKAGE_NAME).version;
   const program = new Command();
   program
     .name(CLI_NAME)
@@ -44,9 +46,9 @@ export function buildProgram(): Command {
         "into SAP Cloud Logging's OpenSearch backend (logs-cfsyslog-*). Read-only. Complements cf-logs, which is " +
         "bounded by Cloud Foundry's short-lived loggregator buffer and cannot search history.",
     )
-    .version(CLI_VERSION);
+    .version(version);
 
-  const selfUpdate = selfUpdateOptions();
+  const selfUpdate = selfUpdateOptions(version);
   attachSelfUpdate(program, selfUpdate);
 
   registerSearchCommand(program);

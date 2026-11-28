@@ -26,6 +26,28 @@ function parseStatusOption(value: string): number {
   return status;
 }
 
+function parseMethodOption(value: string): string {
+  if (!/^[A-Za-z]+$/.test(value)) {
+    throw new CfLogSearchError("CONFIG", `--method "${value}" is not an HTTP method (GET, POST, PUT, PATCH, DELETE, ...)`);
+  }
+  return value.toUpperCase();
+}
+
+function parsePathPrefixOption(value: string): string {
+  if (!value.startsWith("/")) {
+    throw new CfLogSearchError("CONFIG", `--path-prefix "${value}" must start with / — it is matched against the request path, e.g. /odata/v4/`);
+  }
+  return value;
+}
+
+function parseMinResponseMsOption(value: string): number {
+  const trimmed = value.trim();
+  if (!/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    throw new CfLogSearchError("CONFIG", `--min-response-ms "${value}" is not a number of milliseconds (e.g. 1500 or 250.5)`);
+  }
+  return Number(trimmed);
+}
+
 /**
  * `--query`/`--exclude-query` are matched word by word with every word
  * required (see `buildSearchQuery`), so three kinds of input would quietly
@@ -42,17 +64,25 @@ function requireSearchableText(flag: string, value: string): string {
   if (!WORD_CHARACTER.test(value)) {
     throw new CfLogSearchError("CONFIG", `${flag} "${value}" has no letter or digit to match on — the message is matched word by word`);
   }
-  if (OPERATOR_SYNTAX.test(value)) {
+  const operator = OPERATOR_SYNTAX.exec(value);
+  if (operator !== null) {
     const advice =
       flag === "--exclude-query"
         ? "Drop a leading +/-/! (it is ignored) and any AND, repeat --exclude-query once per OR alternative, or write and/or/not in lower case to match the word itself"
         : "Drop a leading +/-/! (it is ignored; --exclude-query drops rows instead) and any AND, run one search per OR alternative, or write and/or/not in lower case to match the word itself";
-    throw new CfLogSearchError("CONFIG", `${flag} "${value}" uses AND/OR/NOT, &&/|| or a leading +/-/!, which are not operators here: every word is required. ${advice}`);
+    throw new CfLogSearchError("CONFIG", `${flag} "${value}": ${offendingWord(value, operator)} is not an operator here — every word is required. ${advice}`);
   }
   if (WILDCARD.test(value)) {
     throw new CfLogSearchError("CONFIG", `${flag} "${value}" uses a * wildcard, but words only match whole: give the full word instead`);
   }
   return value;
+}
+
+/** The whole word, as typed, that the operator-syntax match sits in. */
+function offendingWord(value: string, match: RegExpExecArray): string {
+  const matchStart = match.index + (/^\s/u.test(match[0]) ? 1 : 0);
+  const wordStart = value.slice(0, matchStart).search(/\S*$/u);
+  return /^\S*/u.exec(value.slice(wordStart))?.[0] ?? match[0].trim();
 }
 
 function collectExcludedQuery(value: string, previous: readonly string[]): readonly string[] {
@@ -66,7 +96,7 @@ export function withLogFilterOptions(command: Command): Command {
     .option("--log-space <name>", "filter by CF space name (the logs' own space_name field — see --space for which space to connect to)", once("--log-space", asGiven))
     .option("--level <level>", "filter by exact log level (debug, info, warn, error, ...) — APP-log rows only, RTR rows have none", once("--level", asGiven))
     .option("--logger <name>", "filter by exact logger name — APP-log rows only", once("--logger", asGiven))
-    .option("--source-type <type>", "filter by source type: RTR, APP/PROC/WEB, CELL, STG, API, or an APP/TASK/<id>", once("--source-type", asGiven))
+    .option("--source-type <type>", "filter by exact source type: RTR, APP/PROC/WEB, CELL, CELL/SSHD, SSH, PROXY, STG, API, or an APP/TASK/<id> (see sources)", once("--source-type", asGiven))
     .option(
       "--query <text>",
       "full-text match on the log message: every word must appear, in any order; plain words only — no AND/OR/NOT, +/-/! or * wildcard syntax, and no field:value filters (use --level, --logger, ...); letters joined by . : _ or ' count as one word (rows with a message; RTR rows have none)",
@@ -76,7 +106,10 @@ export function withLogFilterOptions(command: Command): Command {
     .option("--exclude-query <text>", "drop rows whose message contains every word of <text>, in any order, with the same word rules as --query (repeatable; RTR rows are never dropped)", collectExcludedQuery, [])
     .option("--vcap-request-id <id>", "filter by the exact per-hop request id (see `trace <id> --with-span` to pull the correlated OTel spans)", once("--vcap-request-id", asGiven))
     .option("--correlation-id <id>", "filter by the coarser end-to-end business-transaction id (many requests share one)", once("--correlation-id", asGiven))
-    .option("--status <code>", "filter RTR rows by exact HTTP response status code", once("--status", parseStatusOption));
+    .option("--status <code>", "filter RTR rows by exact HTTP response status code", once("--status", parseStatusOption))
+    .option("--method <verb>", "filter RTR rows by HTTP method, e.g. POST", once("--method", parseMethodOption))
+    .option("--path-prefix <path>", "filter RTR rows whose request starts with <path> (path then query string), e.g. /odata/v4/", once("--path-prefix", parsePathPrefixOption))
+    .option("--min-response-ms <ms>", "filter RTR rows that took at least <ms> milliseconds", once("--min-response-ms", parseMinResponseMsOption));
 }
 
 export function toLogSearchFilters(opts: LogFilterOpts): LogSearchFilters {
@@ -90,6 +123,9 @@ export function toLogSearchFilters(opts: LogFilterOpts): LogSearchFilters {
     ...(opts.vcapRequestId === undefined ? {} : { vcapRequestId: opts.vcapRequestId }),
     ...(opts.correlationId === undefined ? {} : { correlationId: opts.correlationId }),
     ...(opts.status === undefined ? {} : { status: opts.status }),
+    ...(opts.method === undefined ? {} : { method: opts.method }),
+    ...(opts.pathPrefix === undefined ? {} : { pathPrefix: opts.pathPrefix }),
+    ...(opts.minResponseMs === undefined ? {} : { minResponseMs: opts.minResponseMs }),
     ...(opts.since === undefined ? {} : { since: opts.since }),
     ...(opts.until === undefined ? {} : { until: opts.until }),
     excludeLoggers: opts.excludeLogger,

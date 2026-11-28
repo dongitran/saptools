@@ -19,4 +19,23 @@ describe("CURATED_FIELDS", () => {
     const names = CURATED_FIELDS.map((field) => field.field);
     expect(new Set(names).size).toBe(names.length);
   });
+
+  it.each(["source_type", "span_id", "method"])("lists %s as text with a .keyword sub-field, as the live mapping has it", (name) => {
+    expect(CURATED_FIELDS.find((field) => field.field === name)?.type).toBe("text (+.keyword)");
+  });
+
+  it("keeps every note within a table cell, so the default table never cuts one", () => {
+    // A table cuts a longer cell, and a cut note loses its last advice.
+    for (const field of CURATED_FIELDS) {
+      expect([...new Intl.Segmenter("en", { granularity: "grapheme" }).segment(field.notes)].length, field.field).toBeLessThanOrEqual(200);
+    }
+  });
+
+  it("names the platform source types a window can hold", () => {
+    const notes = CURATED_FIELDS.find((field) => field.field === "source_type")?.notes ?? "";
+    for (const sourceType of ["RTR", "APP/PROC/WEB", "CELL", "CELL/SSHD", "SSH", "PROXY", "STG", "API"]) {
+      expect(notes).toContain(sourceType);
+    }
+  });
 });
+

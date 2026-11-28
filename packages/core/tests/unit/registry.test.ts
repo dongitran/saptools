@@ -33,6 +33,9 @@ describe("normalizeRegistryUrl", () => {
     expect(normalizeRegistryUrl("https://registry.npmjs.org/")).toBe("https://registry.npmjs.org");
     expect(normalizeRegistryUrl("  http://127.0.0.1:4873//  ")).toBe("http://127.0.0.1:4873");
     expect(normalizeRegistryUrl("registry.npmjs.org")).toBeUndefined();
+    // fetch refuses a URL with credentials and repeats it in its error, which is printed and saved.
+    expect(normalizeRegistryUrl("https://ci:Summer@2026@npm.example.com/npm/")).toBe("https://npm.example.com/npm");
+    expect(normalizeRegistryUrl("https://ci:pa/ss@npm.example.com")).toBeUndefined();
     expect(normalizeRegistryUrl("")).toBeUndefined();
     expect(normalizeRegistryUrl(undefined)).toBeUndefined();
   });
@@ -100,6 +103,23 @@ describe("fetchLatestVersion", () => {
     const result = await fetchLatestVersion("@saptools/cf-metrics", "https://registry.example", { fetchImpl });
     expect(result).toEqual({ ok: false, reason: `fetch failed (https://registry.example/-/package/${encodeURIComponent("@saptools/cf-metrics")}/dist-tags)` });
     expect(calls).toHaveLength(1);
+  });
+
+  // A registry URL with a token in it (https://user:token@host) is a real .npmrc shape; the reason is
+  // printed and saved to the update state file, so the token must not travel with it.
+  it("never puts registry userinfo into a failure reason", async () => {
+    const { fetchImpl } = fakeFetch((url) => new TypeError(`Request cannot be constructed from a URL that includes credentials: ${url}`));
+    const result = await fetchLatestVersion("@saptools/cf-metrics", "https://ci-user:npm_s3cretT0ken@registry.example", { fetchImpl });
+    expect(result.ok).toBe(false);
+    const reason = result.ok ? "" : result.reason;
+    expect(reason).not.toContain("npm_s3cretT0ken");
+    expect(reason).toContain("https://[redacted]@registry.example");
+  });
+
+  it("never puts registry userinfo into an HTTP failure reason", async () => {
+    const { fetchImpl } = fakeFetch((url) => (url.endsWith("/dist-tags") ? json({}, 404) : json({}, 401)));
+    const result = await fetchLatestVersion("@saptools/cf-metrics", "https://ci-user:npm_s3cretT0ken@registry.example", { fetchImpl });
+    expect(result.ok ? "" : result.reason).not.toContain("npm_s3cretT0ken");
   });
 
   it("rejects a malformed or non-semver latest tag", async () => {
