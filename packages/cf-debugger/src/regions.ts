@@ -138,9 +138,20 @@ export function redactApiEndpoint(raw: string): string {
     return `${schemeLabel(parsed)}//<redacted>`;
   }
   const path = parsed.pathname.length > 1 ? "/<redacted>" : "";
-  const query = parsed.search === "" ? "" : "?<redacted>";
-  const fragment = parsed.hash === "" ? "" : "#<redacted>";
+  const query = parsed.search === "" ? bareMark(raw, "?") : "?<redacted>";
+  const fragment = parsed.hash === "" ? bareMark(raw, "#") : "#<redacted>";
   return `${schemeLabel(parsed)}//${parsed.host}${path}${query}${fragment}`;
+}
+
+// An empty query or fragment parses as "" but carries nothing, so its bare mark is kept to show
+// why the value is rejected. A "?" that only appears inside the fragment is no query mark.
+function bareMark(raw: string, mark: "?" | "#"): string {
+  const at = raw.indexOf(mark);
+  const fragmentAt = raw.indexOf("#");
+  if (at === -1 || (mark === "?" && fragmentAt !== -1 && fragmentAt < at)) {
+    return "";
+  }
+  return mark;
 }
 
 function rejectApiEndpoint(raw: string, reason: string): CfDebuggerError {
@@ -190,7 +201,9 @@ export function validateApiEndpointOverride(raw: unknown): string {
   if (parsed.username !== "" || parsed.password !== "") {
     throw rejectApiEndpoint(raw, "it must not embed userinfo credentials");
   }
-  if (parsed.search !== "" || parsed.hash !== "") {
+  // An empty query or fragment parses as "", so the raw text decides; neither "?" nor "#" can be
+  // part of a valid host.
+  if (parsed.search !== "" || parsed.hash !== "" || value.includes("?") || value.includes("#")) {
     throw rejectApiEndpoint(raw, "it must not carry a query string or fragment");
   }
   if (parsed.pathname !== "" && parsed.pathname !== "/") {

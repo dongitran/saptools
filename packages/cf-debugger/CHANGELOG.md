@@ -1,5 +1,52 @@
 # Changelog
 
+## 0.3.4 — 2026-11-28
+
+This patch closes the gaps found by independent verification of the published 0.3.3 package. Two
+fixes change observable behavior; their bullets are marked **Behavior change**.
+
+- **A failed `cf target` read no longer repeats credentials.** Its error text, which `start`,
+  `stop` and `status` print when they read the current target, carried whatever `cf target`
+  printed on stderr, unmasked and unbounded. The values of `SAP_EMAIL`, `SAP_PASSWORD`,
+  `CF_USERNAME` and `CF_PASSWORD` are now masked in it, and it is capped at 4096 characters. A
+  library caller's `env` passed to `readCurrentCfTarget` is kept out of the `cf target` child and
+  masked the same way.
+- **A failing `cf` command's output is bounded.** Its error carried the command's whole stderr, up
+  to the 16 MiB output buffer, in the message and again in the transport details the CLI prints.
+  Each now holds at most 4096 characters, masked before the cut.
+- **Credential masking ignores letter case.** CF and tunnel diagnostics mask those four values in
+  any letter case, in one pass, so a user name that `cf` prints in another case than the one
+  configured is masked too.
+- **`list` and `status` no longer wait ten seconds per leftover home while the state lock is
+  busy.** Every lock wait of the unclaimed-home sweep, its snapshot read included, now lasts at
+  most a second; `start`'s sweep gets the same cap within its startup deadline. A lock that stays
+  busy ends the sweep and leaves the rest for a later run; a home that cannot be deleted is
+  skipped, so it never strands the homes after it. Before, the sweep waited ten seconds at its
+  snapshot read, or ten seconds per remaining old home once the lock turned busy after it.
+- **The sweep never removes a home while a backup of an invalid state remains.** It now checks
+  for that backup again under the lock before each removal. Before, a sweep whose own snapshot
+  read repaired the state could remove the home of the record that repair dropped.
+- **Behavior change: a key beside `--session-id` is checked without Cloud Foundry, and every key
+  option is checked.**
+  - `stop --session-id` and `status --session-id` no longer read the current `cf target` to
+    complete a key that selects nothing. Before, `status --session-id <id> --app <app>` and the
+    same `stop` failed with `CF_TARGET_FAILED` when no target was set, or with the borrow refusal
+    when the target was on another landscape.
+  - An invalid `--instance`, `--node-pid` or `--process` (not an integer, out of range, empty, or
+    starting with a hyphen) given without `--app` now fails with `UNSAFE_INPUT` instead of being
+    ignored. That applies beside `--session-id`, where `stop --session-id <id> --instance abc`
+    used to stop the session anyway, and to a plain `stop`, which reported `SESSION_NOT_FOUND`.
+    The 0.3.3 entry below already claimed this for `status --session-id`; it held only together
+    with `--app`.
+- **Behavior change: an empty query or fragment in `--api-endpoint` is rejected**
+  (`https://host/?`, `https://host#`), as a non-empty one already was, by `start`, `stop`,
+  `status` and the library's `startDebugger`. 0.3.3 accepted such a value and used the bare host.
+  The rejected value is echoed with its bare `?` or `#`, so the message shows what is wrong.
+- The README states which values CF and tunnel diagnostics mask and when SSH output is withheld
+  instead. It lists the endpoint spellings that compare equal, and gives the exit status of
+  `start` after another terminal's `stop` when cleanup is incomplete. The `stop` and `status` help
+  describes `--api-endpoint` as checked and compared in canonical form.
+
 ## 0.3.3 — 2026-11-28
 
 This patch closes gaps found by independent testing of the published 0.3.2 package. Two fixes

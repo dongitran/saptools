@@ -208,6 +208,13 @@ describe("resolveApiEndpoint", () => {
     ["user:pw@host.example", "<redacted>"],
     ["not-a-url", "<redacted>"],
     ["secret://h.example", "<redacted>://h.example"],
+    // An empty query or fragment carries nothing, so its bare mark shows why the value is rejected.
+    ["https://h.example/?", "https://h.example?"],
+    ["https://h.example#", "https://h.example#"],
+    ["https://h.example/?#", "https://h.example?#"],
+    ["https://h.example/x#a?b", "https://h.example/<redacted>#<redacted>"],
+    // The first "?" decides, so a "?" inside the fragment does not hide an empty query before it.
+    ["https://h.example?#?", "https://h.example?#<redacted>"],
     ["", ""],
   ])("describes %j for errors as %j", (endpoint, described) => {
     expect(redactApiEndpoint(endpoint)).toBe(described);
@@ -239,6 +246,21 @@ describe("resolveApiEndpoint", () => {
       .toBe(`https://api.example.com${slashes}x`);
     expect(canonicalApiEndpoint(`https://api.example.com/x${slashes}`)).toBe("https://api.example.com/x");
     expect(performance.now() - started).toBeLessThan(1_000);
+  });
+
+  it.each([
+    "https://api.cf.private.example.com/?",
+    "https://api.cf.private.example.com?",
+    "https://api.cf.private.example.com#",
+    "https://api.cf.private.example.com/?#",
+  ])("rejects the empty query or fragment in %j", (endpoint) => {
+    // The URL parser reports an empty query or fragment as "", so the raw text decides.
+    expect(() => validateApiEndpointOverride(endpoint)).toThrow(
+      expect.objectContaining({
+        code: "UNSAFE_INPUT",
+        message: expect.stringContaining("it must not carry a query string or fragment"),
+      }),
+    );
   });
 
   it("returns an accepted override in the canonical form the cf CLI receives", () => {

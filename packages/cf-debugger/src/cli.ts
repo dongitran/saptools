@@ -19,7 +19,12 @@ import {
   parseSeconds,
   readRequiredOption,
 } from "./cli-input.js";
-import { mergeSelector, resolveOptionalSessionKey, resolveSessionKey } from "./cli-scope.js";
+import {
+  mergeSelector,
+  resolveOptionalSessionKey,
+  resolveSessionKey,
+  validateKeyOptions,
+} from "./cli-scope.js";
 import { DEFAULT_NODE_INSPECTOR_PORT } from "./cloud-foundry/node-process.js";
 import { MAX_STARTUP_TIMEOUT_MS } from "./debug-session/constants.js";
 import { runDoctor } from "./debug-session/doctor.js";
@@ -422,7 +427,13 @@ async function handleStop(
     await handleStopAll(options.force === true);
     return;
   }
-  const key = await resolveOptionalSessionKey(options);
+  // Beside --session-id a key selects nothing, so it is checked but never resolved against cf.
+  let key: ResolvedSessionKey | undefined;
+  if (options.sessionId === undefined) {
+    key = await resolveOptionalSessionKey(options);
+  } else {
+    validateKeyOptions(options);
+  }
   const result = await stopDebugger({
     ...(options.sessionId === undefined ? {} : { sessionId: options.sessionId }),
     ...(key === undefined ? {} : { key }),
@@ -453,7 +464,7 @@ async function handleStatus(
   const options = validateEndpointOption(mergeSelector(selector, rawOptions));
   if (options.sessionId !== undefined) {
     // A key beside --session-id selects nothing, but is checked exactly as stop checks it.
-    await resolveOptionalSessionKey(options);
+    validateKeyOptions(options);
   }
   const session = options.sessionId === undefined
     ? await getSession(await resolveSessionKey(options))
@@ -504,7 +515,7 @@ function registerStartCommand(program: Command): void {
 function addKeyOptions(command: Command): Command {
   return command
     .option("--region <key>", "CF region key; defaults to the current cf target")
-    .option("--api-endpoint <url>", "Exact API endpoint selector")
+    .option("--api-endpoint <url>", "API endpoint selector, checked like start and compared in canonical form")
     .option("--org <name>", "CF org; defaults to the current cf target")
     .option("--space <name>", "CF space; defaults to the current cf target")
     .option("--app <name>", "CF app name")

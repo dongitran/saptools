@@ -128,21 +128,39 @@ async function resolveCfScope(
   };
 }
 
+interface CheckedScopeOptions {
+  readonly region: string | undefined;
+  readonly org: string | undefined;
+  readonly space: string | undefined;
+}
+
+// The checks of a key that need no Cloud Foundry call, split so both callers report in one order:
+// the app, then the scope, then the remote process selectors.
+function checkScopeOptions(options: SessionKeyOptions): CheckedScopeOptions {
+  return {
+    region: readOptionalScopeOption(options.region, "--region"),
+    org: readOptionalScopeOption(options.org, "--org"),
+    space: readOptionalScopeOption(options.space, "--space"),
+  };
+}
+
+function checkTargetOptions(options: SessionKeyOptions): ReturnType<typeof resolveNodeTarget> {
+  const nodePid = parseOptionalInteger(options.nodePid, "--node-pid", 1);
+  const instance = parseOptionalInteger(options.instance, "--instance", 0);
+  return resolveNodeTarget({
+    ...(options.process === undefined ? {} : { process: options.process }),
+    ...(instance === undefined ? {} : { instance }),
+    ...(nodePid === undefined ? {} : { nodePid }),
+  });
+}
+
 export async function resolveSessionKey(
   options: SessionKeyOptions,
   signal?: AbortSignal,
 ): Promise<ResolvedSessionKey> {
   const app = readRequiredOption(options.app, "--app or selector");
-  const region = readOptionalScopeOption(options.region, "--region");
-  const org = readOptionalScopeOption(options.org, "--org");
-  const space = readOptionalScopeOption(options.space, "--space");
-  const nodePid = parseOptionalInteger(options.nodePid, "--node-pid", 1);
-  const instance = parseOptionalInteger(options.instance, "--instance", 0);
-  const target = resolveNodeTarget({
-    ...(options.process === undefined ? {} : { process: options.process }),
-    ...(instance === undefined ? {} : { instance }),
-    ...(nodePid === undefined ? {} : { nodePid }),
-  });
+  const { region, org, space } = checkScopeOptions(options);
+  const target = checkTargetOptions(options);
   const scope = await resolveCfScope(region, org, space, options.apiEndpoint, signal);
   return {
     ...scope,
@@ -154,23 +172,29 @@ export async function resolveSessionKey(
   };
 }
 
-/** Rejects an empty or padded --region, --org or --space and reports whether any was given. */
-function validateScopeOptions(options: SessionKeyOptions): boolean {
-  return [
-    readOptionalScopeOption(options.region, "--region"),
-    readOptionalScopeOption(options.org, "--org"),
-    readOptionalScopeOption(options.space, "--space"),
-  ].some((value) => value !== undefined);
+/**
+ * Rejects every bad value in a key given beside --session-id, and a scope without an app, as a
+ * partial key is refused without --session-id. A given app is checked first, as resolveSessionKey
+ * does; without one, the scope's own values are checked before the missing app is reported. It
+ * never reads the current cf target: the key selects nothing there, so it must not depend on Cloud
+ * Foundry.
+ */
+export function validateKeyOptions(options: SessionKeyOptions): void {
+  if (options.app !== undefined) {
+    readRequiredOption(options.app, "--app or selector");
+  }
+  const { region, org, space } = checkScopeOptions(options);
+  if (region !== undefined || org !== undefined || space !== undefined) {
+    readRequiredOption(options.app, "--app or selector");
+  }
+  checkTargetOptions(options);
 }
 
 export async function resolveOptionalSessionKey(
   options: SessionKeyOptions,
 ): Promise<ResolvedSessionKey | undefined> {
   if (options.app === undefined) {
-    // An empty or padded scope value is reported as such, even beside --session-id.
-    if (validateScopeOptions(options)) {
-      readRequiredOption(options.app, "--app or selector");
-    }
+    validateKeyOptions(options);
     return undefined;
   }
   return await resolveSessionKey(options);

@@ -30,7 +30,7 @@ import type {
   StateFile,
 } from "../types.js";
 
-import { discoverOrphanHomes } from "./doctor-homes.js";
+import { discoverOrphanHomes, hasInvalidStateBackup } from "./doctor-homes.js";
 import {
   findLegacyArtifacts,
   type DoctorLegacyFinding,
@@ -252,28 +252,45 @@ async function findOrphanHomes(
   return { findings, warnings: discovery.warnings };
 }
 
-export async function cleanupOrphanHome(
+export interface OrphanHomeRecheckOptions {
+  /** Keeps the home while a backup of an invalid state remains, checked under the same lock. */
+  readonly keepWhileInvalidStateBackup?: boolean;
+}
+
+/**
+ * Removes an orphan home once the state, read again under its lock, still does not claim it. A
+ * home that cannot be deleted is "failed"; a lock that cannot be taken throws.
+ */
+export async function recheckAndRemoveOrphanHome(
   sessionId: string,
   path: string,
   stateAccess?: StateAccessOptions,
+  options: OrphanHomeRecheckOptions = {},
 ): Promise<DoctorCleanupStatus> {
+  return await withFileLock(
+    stateLockPath(),
+    async (): Promise<DoctorCleanupStatus> => {
+      if (options.keepWhileInvalidStateBackup === true && await hasInvalidStateBackup()) {
+        return "skipped";
+      }
+      const current = await readDoctorState();
+      if (
+        !current.homeCleanupSafe ||
+        current.state.sessions.some((session) => session.sessionId === sessionId)
+      ) {
+        return "skipped";
+      }
+      return await tryRemoveOwnedSessionCfHome(sessionId, path)
+        ? "removed"
+        : "failed";
+    },
+    stateAccess,
+  );
+}
+
+async function cleanupOrphanHome(sessionId: string, path: string): Promise<DoctorCleanupStatus> {
   try {
-    return await withFileLock(
-      stateLockPath(),
-      async (): Promise<DoctorCleanupStatus> => {
-        const current = await readDoctorState();
-        if (
-          !current.homeCleanupSafe ||
-          current.state.sessions.some((session) => session.sessionId === sessionId)
-        ) {
-          return "skipped";
-        }
-        return await tryRemoveOwnedSessionCfHome(sessionId, path)
-          ? "removed"
-          : "failed";
-      },
-      stateAccess,
-    );
+    return await recheckAndRemoveOrphanHome(sessionId, path);
   } catch {
     return "failed";
   }

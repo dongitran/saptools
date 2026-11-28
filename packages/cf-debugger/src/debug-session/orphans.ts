@@ -11,14 +11,16 @@ import { readAndPruneActiveSessions, readSessionSnapshot } from "../state.js";
 import type { StateAccessOptions } from "../state.js";
 import type { ActiveSession } from "../types.js";
 
-import { discoverOrphanHomes } from "./doctor-homes.js";
-import { cleanupOrphanHome } from "./doctor.js";
+import { discoverOrphanHomes, hasInvalidStateBackup } from "./doctor-homes.js";
+import { recheckAndRemoveOrphanHome } from "./doctor.js";
 import { tryRemoveOwnedSessionCfHome } from "./session-home.js";
 
 const STALE_TEMP_AGE_MS = 24 * 60 * 60 * 1_000;
 // A session writes its record before it creates its home, so an unclaimed home this old cannot
 // belong to a session that is still registering.
 const UNCLAIMED_HOME_GRACE_MS = 10 * 60 * 1_000;
+// The sweep is opportunistic: a lock busy for longer than this leaves the homes for a later run.
+const SWEEP_LOCK_WAIT_MS = 1_000;
 
 export interface PruneCleanupResult {
   readonly sessions: readonly ActiveSession[];
@@ -51,20 +53,22 @@ async function cleanupStaleStateTemps(): Promise<void> {
   }
 }
 
-// A repair drops the records it cannot read and keeps the original as a backup; restoring it would
-// claim their homes again, so while one remains only `doctor --cleanup` decides about them.
-async function hasInvalidStateBackup(): Promise<boolean> {
-  const entries = await readdir(saptoolsDir()).catch((): readonly string[] => []);
-  return entries.some((name) => name.startsWith(`${CF_DEBUGGER_STATE_FILENAME}.corrupt-`));
-}
-
 // A prune killed between rewriting the state and deleting a home leaves a credential-bearing home
-// that no record claims; a later prune removes it instead of waiting for `doctor --cleanup`.
+// that no record claims; a later prune removes it instead of waiting for `doctor --cleanup`. While a
+// backup of an invalid state remains, only `doctor --cleanup` decides about such homes: the check
+// runs here and again under the lock before each removal, because the sweep's own snapshot read
+// can be the repair that drops a record.
 async function removeUnclaimedHomes(stateAccess?: StateAccessOptions): Promise<void> {
   if (await hasInvalidStateBackup()) {
     return;
   }
-  const { candidates } = await discoverOrphanHomes(await readSessionSnapshot(stateAccess));
+  // Every lock wait of the sweep, its snapshot read included, keeps the caller's signal but is
+  // capped, so a busy lock costs list or status at most a second per wait.
+  const sweepAccess: StateAccessOptions = {
+    ...(stateAccess?.signal === undefined ? {} : { signal: stateAccess.signal }),
+    timeoutMs: Math.min(stateAccess?.timeoutMs ?? SWEEP_LOCK_WAIT_MS, SWEEP_LOCK_WAIT_MS),
+  };
+  const { candidates } = await discoverOrphanHomes(await readSessionSnapshot(sweepAccess));
   const now = Date.now();
   for (const candidate of candidates) {
     // start passes its startup deadline: once it is over, the remaining homes wait for a later run.
@@ -77,8 +81,16 @@ async function removeUnclaimedHomes(stateAccess?: StateAccessOptions): Promise<v
     const mtimeMs = await modifiedAt(candidate.path);
     if (mtimeMs !== undefined && now - mtimeMs >= UNCLAIMED_HOME_GRACE_MS) {
       // As in doctor, the claim is checked again under the state lock right before the removal,
-      // so neither a stale snapshot nor clock skew between hosts can remove a claimed home.
-      await cleanupOrphanHome(candidate.sessionId, candidate.path, stateAccess);
+      // so neither a stale snapshot nor clock skew between hosts can remove a claimed home. A lock
+      // that stays busy ends the sweep, so it never waits once per remaining home; a home that
+      // cannot be deleted does not, since homes are tried in name order and it would strand the rest.
+      try {
+        await recheckAndRemoveOrphanHome(candidate.sessionId, candidate.path, sweepAccess, {
+          keepWhileInvalidStateBackup: true,
+        });
+      } catch {
+        return;
+      }
     }
   }
 }
