@@ -2,6 +2,24 @@
 
 All notable changes to `@saptools/cf-log-search` are documented in this file.
 
+## Unreleased
+
+### Fixed
+
+- `search --query` and `count --query` now require every word of the text to appear in the message, in any order. They used to match rows containing any single one of the words, so common words pulled in unrelated rows, and because results are sorted by time rather than relevance the real matches could be buried among them.
+- `top-routes` and `latency --by route` now group router rows by request path, with the query string removed. Every distinct query string (for example each OData `$filter` value) used to count as its own route, which split a busy endpoint into many small rows and could push it out of the ranking entirely. `--with-query-string` keeps the previous grouping.
+- `search` no longer reports a result as cut short when `--limit` is exactly the number of matching rows.
+
+### Added
+
+- `search` and `count`: `--logger <name>`, and the repeatable `--exclude-logger <name>` and `--exclude-query <text>`, to filter by logger and to drop a chatty logger or a recurring message that drowns out the rest of a level.
+- `trace` prints a notice when more log rows or more spans match than it shows, instead of silently returning the first page.
+
+### Changed
+
+- `search` answers a result that fits in one page (the default `--limit 100` does) with a single plain request instead of opening and closing a Point-in-Time, and asks OpenSearch only for the fields a row is built from. Both noticeably shorten a search through the Dashboards console proxy; larger fetches still page through a Point-in-Time.
+- `latency` rounds percentiles to 0.1 ms instead of printing raw estimator floats.
+
 ## 0.3.0
 
 ### Added

@@ -1,7 +1,8 @@
 import type { Command } from "commander";
 
 import { DEFAULT_INDEX_PATTERN } from "../../config.js";
-import { buildRtrFilterClauses } from "../../rtr-analytics.js";
+import { CfLogSearchError } from "../../errors.js";
+import { buildRtrFilterClauses, routeTermsSource } from "../../rtr-analytics.js";
 import { withOpenSearchClient } from "../client-bootstrap.js";
 import type { LatencyOpts } from "../commandTypes.js";
 import { emitRows, parseFormat, parseNonNegativeIntOption } from "../output.js";
@@ -15,8 +16,8 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function bucketField(by: "app" | "route"): string {
-  return by === "route" ? "request.keyword" : "app_name.keyword";
+function bucketSource(opts: LatencyOpts): Record<string, unknown> {
+  return opts.by === "route" ? routeTermsSource(opts.withQueryString) : { field: "app_name.keyword" };
 }
 
 function parseByOption(value: string): "app" | "route" {
@@ -34,9 +35,10 @@ interface LatencyRow {
   readonly DOC_COUNT: number;
 }
 
+/** Percentiles are t-digest estimates; 0.1 ms is the precision the router's own access log reports latency in. */
 function readPercentile(values: Record<string, unknown>, key: string): number | null {
   const value = values[key];
-  return typeof value === "number" ? value : null;
+  return typeof value === "number" ? Math.round(value * 10) / 10 : null;
 }
 
 function parseLatencyBuckets(aggregations: Record<string, unknown> | undefined): readonly LatencyRow[] {
@@ -64,6 +66,9 @@ function parseLatencyBuckets(aggregations: Record<string, unknown> | undefined):
 
 async function runLatency(opts: LatencyOpts): Promise<void> {
   const format = parseFormat(opts.format);
+  if (opts.withQueryString && opts.by !== "route") {
+    throw new CfLogSearchError("CONFIG", "--with-query-string only applies to --by route");
+  }
   await withOpenSearchClient(opts, async (client) => {
     const clauses = buildRtrFilterClauses({
       ...(opts.app === undefined ? {} : { app: opts.app }),
@@ -74,7 +79,7 @@ async function runLatency(opts: LatencyOpts): Promise<void> {
     const response = await client.search(DEFAULT_INDEX_PATTERN, {
       size: 0,
       query: { bool: { filter: clauses } },
-      aggs: { by_bucket: { terms: { field: bucketField(opts.by), size }, aggs: { latency_percentiles: { percentiles: { field: "response_time_ms", percents: PERCENTS } } } } },
+      aggs: { by_bucket: { terms: { ...bucketSource(opts), size }, aggs: { latency_percentiles: { percentiles: { field: "response_time_ms", percents: PERCENTS } } } } },
     });
     const rows = parseLatencyBuckets(response.aggregations);
     await emitRows({ command: "latency", format, save: opts.save, rows: rows as unknown as Record<string, unknown>[] });
@@ -86,7 +91,8 @@ export function registerLatencyCommand(program: Command): void {
     .command("latency")
     .description(`RTR-only: p50/p95/p99 response_time_ms, bucketed by app or route, over a time window (${DEFAULT_INDEX_PATTERN})`)
     .option("--app <name>", "restrict to one CF app name")
-    .option("--by <bucket>", 'bucket by "app" or "route"', parseByOption, "app")
+    .option("--by <bucket>", 'bucket by "app" or "route" (the request path, query string removed)', parseByOption, "app")
+    .option("--with-query-string", "with --by route: bucket each distinct full request (path and query string) separately", false)
     .option("--limit <n>", "maximum buckets to return, 0 for no limit", parseNonNegativeIntOption, DEFAULT_LATENCY_LIMIT);
   withTimeRangeOptions(command);
   withFormatOption(command);

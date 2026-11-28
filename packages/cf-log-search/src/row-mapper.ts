@@ -1,5 +1,26 @@
 import type { LogRow, RawLogSource } from "./types.js";
 
+/** Every `_source` field {@link mapHitToLogRow} reads; `search` asks OpenSearch for only these. */
+export const LOG_ROW_SOURCE_FIELDS: readonly string[] = [
+  "@timestamp",
+  "source_type",
+  "app_name",
+  "app_id",
+  "space_name",
+  "organization_name",
+  "level",
+  "logger",
+  "msg",
+  "correlation_id",
+  "vcap_request_id",
+  "trace_id",
+  "span_id",
+  "method",
+  "request",
+  "response_status",
+  "response_time_ms",
+];
+
 function readString(source: RawLogSource, key: string): string {
   const value = source[key];
   return typeof value === "string" ? value : "";

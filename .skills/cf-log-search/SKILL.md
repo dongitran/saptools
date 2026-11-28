@@ -32,10 +32,13 @@ If `cf-log-search` is missing, install it from `@saptools/cf-log-search`:
    list — this index's real field-name space is enormous and dumping it is deliberately not the
    default; pass `--raw --index <one-concrete-index>` only if you need the real mapping).
 2. `search` is the core command — time-bounded (`--since`/`--until`, default `--since 1h`),
-   filterable by `--app`/`--log-space`/`--level`/`--source-type`, full-text `--query` against the
-   message (application-log rows only — router rows have no message field, they are already fully
-   structured), and exact `--vcap-request-id`/`--correlation-id`/`--status` filters.
-3. `count` answers "how many", without fetching rows — cheap even over a wide time range.
+   filterable by `--app`/`--log-space`/`--level`/`--logger`/`--source-type`, full-text `--query`
+   against the message (every word must appear, in any order; application-log rows only — router
+   rows have no message field, they are already fully structured), and exact
+   `--vcap-request-id`/`--correlation-id`/`--status` filters. `--exclude-logger <name>` and
+   `--exclude-query <text>` (both repeatable) drop a chatty logger or a recurring message.
+3. `count` answers "how many", without fetching rows — cheap even over a wide time range. It takes
+   exactly the same filters as `search`.
 4. Retention is **not fixed** — it shrinks as ingestion volume grows. Do not assume "logs from N
    days ago" will always be available; if a search that should match something returns nothing,
    check whether the window has aged out before assuming a filter is wrong.
@@ -98,6 +101,7 @@ The core search command:
 ```bash
 cf-log-search search --app my-app --level error --since 6h
 cf-log-search search --query "connection refused" --since 24h
+cf-log-search search --level error --exclude-logger noisy-logger --exclude-query "health check" --since 6h
 cf-log-search search --source-type RTR --status 500 --since 1h
 cf-log-search search --vcap-request-id 11111111-1111-4111-8111-111111111111
 ```
@@ -116,6 +120,10 @@ cf-log-search latency --by route --since 1h
 cf-log-search top-routes --since 24h --limit 10
 ```
 
+A route is the request path with its query string removed, so one OData endpoint called with many
+different `$filter`/`$select` values is counted once. Pass `--with-query-string` (on `top-routes`,
+or on `latency --by route`) to rank each distinct full request separately instead.
+
 Correlate a log line to its trace:
 
 ```bash
@@ -125,7 +133,8 @@ cf-log-search trace <vcap-request-id> --with-span
 `--with-span` joins on the matched RTR row's own trace id, not on `vcap_request_id` — only an RTR
 row carries a usable trace id (see "The traceId Field" above). A `--with-span` result with no span
 rows and a stderr notice about ingestion lag is normal for a request from the last few minutes;
-retry shortly rather than assuming correlation failed.
+retry shortly rather than assuming correlation failed. `trace` shows at most 50 log rows and 200
+spans; when more match, a stderr notice says how many there are — use `cf-otel` for a large trace.
 
 Saved results:
 
@@ -158,8 +167,15 @@ an APP-log row, not RTR — RTR rows have no message field at all, so `--query` 
 Use `--source-type RTR --status <code>`/`--source-type RTR` filters for router rows instead.
 
 **A filter you expect to match returns nothing**: check the field is filtered as `.keyword` (exact
-match), not full text — `--app`/`--log-space`/`--level`/`--source-type` all match the value
-exactly, including case. Use `apps`/`sources` to see the real values first.
+match), not full text — `--app`/`--log-space`/`--level`/`--logger`/`--source-type` all match the
+value exactly, including case. Use `apps`/`sources` to see the real values first. Levels are
+whatever the app logs: some apps write both `warn` and `warning`. `--query` needs every word to be
+in the message; drop words you are unsure of rather than adding more.
+
+**`search --level error` is all one recurring message**: a single chatty logger or a periodic
+failure can be nearly every row of a level. Drop it with `--exclude-logger <name>` or
+`--exclude-query <text>` (both repeatable, and `count` takes them too, so you can measure how much
+they remove) instead of narrowing the time window.
 
 **Credential discovery fails with "Could not resolve Cloud Logging dashboards credentials"**: the
 message lists every service key and fallback binding tried and why. Pass `--service-key <name>` or

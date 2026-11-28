@@ -6,7 +6,7 @@ import { registerTopRoutesCommand } from "../../src/cli/commands/top-routes.js";
 interface SearchBody {
   readonly aggs?: {
     readonly by_route?: {
-      readonly terms?: { readonly field?: string; readonly size?: number };
+      readonly terms?: { readonly field?: string; readonly size?: number; readonly script?: { readonly lang?: string; readonly source?: string } };
     };
   };
   readonly query?: { readonly bool?: { readonly filter?: readonly unknown[] } };
@@ -46,16 +46,32 @@ describe("top-routes command", () => {
     logSpy.mockRestore();
   });
 
-  it("queries the correct field 'request.keyword'", async () => {
+  it("groups by request path, not by the raw request with its query string", async () => {
+    // `request` is the full request target: grouping on request.keyword directly ranked every OData
+    // $filter/$select variant as its own route (verified live: thousands of distinct values a day).
     const program = new Command();
     registerTopRoutesCommand(program);
     const logSpy = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
 
     await program.parseAsync(["node", "cf-log-search", "top-routes", "--format", "json"]);
 
-    const call = searchMock.mock.calls[0];
-    expect(call).toBeDefined();
-    expect(call?.[1].aggs?.by_route?.terms?.field).toBe("request.keyword");
+    const terms = searchMock.mock.calls[0]?.[1].aggs?.by_route?.terms;
+    expect(terms?.field).toBeUndefined();
+    expect(terms?.script?.lang).toBe("painless");
+    expect(terms?.script?.source).toContain("request.keyword");
+    logSpy.mockRestore();
+  });
+
+  it("--with-query-string groups by the raw request.keyword field instead", async () => {
+    const program = new Command();
+    registerTopRoutesCommand(program);
+    const logSpy = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+
+    await program.parseAsync(["node", "cf-log-search", "top-routes", "--with-query-string", "--format", "json"]);
+
+    const terms = searchMock.mock.calls[0]?.[1].aggs?.by_route?.terms;
+    expect(terms?.field).toBe("request.keyword");
+    expect(terms?.script).toBeUndefined();
     logSpy.mockRestore();
   });
 

@@ -49,13 +49,25 @@ function mapHitToSpanSummary(source: Record<string, unknown>): SpanSummary {
 async function fetchCorrelatedSpans(
   client: OpenSearchClient,
   traceId: string,
-): Promise<readonly SpanSummary[]> {
+): Promise<{ readonly spans: readonly SpanSummary[]; readonly totalHits: number }> {
   const response = await client.search(OTEL_SPANS_INDEX_PATTERN, {
     size: SPAN_LIMIT,
     query: { term: { traceId } },
     sort: [{ startTime: "asc" }],
+    track_total_hits: true,
   });
-  return response.hits.map((hit) => mapHitToSpanSummary(hit._source));
+  return { spans: response.hits.map((hit) => mapHitToSpanSummary(hit._source)), totalHits: response.totalHits };
+}
+
+/** Real traces can hold many times more spans than the cap; the first page of them alone must not read as the whole trace. */
+async function appendCorrelatedSpans(client: OpenSearchClient, traceId: string, outputRows: Record<string, unknown>[]): Promise<void> {
+  const { spans, totalHits } = await fetchCorrelatedSpans(client, traceId);
+  if (spans.length === 0) {
+    printNotice(`no span found for trace id ${traceId} yet — spans can lag log ingestion by a few minutes (verified live); retry shortly, or this request may not have been sampled/traced.`);
+  } else if (totalHits > spans.length) {
+    printNotice(`showing the first ${String(spans.length)} of ${String(totalHits)} spans of trace id ${traceId} (by start time) — use cf-otel to analyze the whole trace.`);
+  }
+  outputRows.push(...spans.map(spanToOutputRow));
 }
 
 function logRowToOutputRow(row: LogRow): Record<string, unknown> {
@@ -100,6 +112,8 @@ async function runTrace(vcapRequestId: string, opts: TraceOpts): Promise<void> {
 
     if (logRows.length === 0) {
       printNotice(`no logs-cfsyslog-* document has vcap_request_id "${vcapRequestId}" — check the id, or that it falls within this instance's current retention window.`);
+    } else if (logResponse.totalHits > logRows.length) {
+      printNotice(`showing the first ${String(logRows.length)} of ${String(logResponse.totalHits)} log rows sharing vcap_request_id "${vcapRequestId}" (oldest first) — search --vcap-request-id with a wide enough --since and a higher --limit returns all of them.`);
     }
 
     const outputRows: Record<string, unknown>[] = logRows.map(logRowToOutputRow);
@@ -111,11 +125,7 @@ async function runTrace(vcapRequestId: string, opts: TraceOpts): Promise<void> {
           printNotice("no RTR row with a real trace id was found among the matched log rows — --with-span has nothing to join on (only RTR rows carry a usable trace id; see the SKILL.md's trace_id note).");
         }
       } else {
-        const spans = await fetchCorrelatedSpans(client, rtrRow.traceId);
-        if (spans.length === 0) {
-          printNotice(`no span found for trace id ${rtrRow.traceId} yet — spans can lag log ingestion by a few minutes (verified live); retry shortly, or this request may not have been sampled/traced.`);
-        }
-        outputRows.push(...spans.map(spanToOutputRow));
+        await appendCorrelatedSpans(client, rtrRow.traceId, outputRows);
       }
     }
 

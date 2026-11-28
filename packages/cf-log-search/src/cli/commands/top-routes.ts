@@ -2,7 +2,7 @@ import type { Command } from "commander";
 
 import { extractBuckets } from "../../aggregations.js";
 import { DEFAULT_INDEX_PATTERN } from "../../config.js";
-import { buildRtrFilterClauses } from "../../rtr-analytics.js";
+import { buildRtrFilterClauses, routeTermsSource } from "../../rtr-analytics.js";
 import { withOpenSearchClient } from "../client-bootstrap.js";
 import type { TopRoutesOpts } from "../commandTypes.js";
 import { emitRows, parseFormat, parsePositiveIntOption } from "../output.js";
@@ -22,7 +22,7 @@ async function runTopRoutes(opts: TopRoutesOpts): Promise<void> {
     const response = await client.search(DEFAULT_INDEX_PATTERN, {
       size: 0,
       query: { bool: { filter: clauses } },
-      aggs: { by_route: { terms: { field: "request.keyword", size: Math.min(opts.limit, MAX_ROUTES_LIMIT) } } },
+      aggs: { by_route: { terms: { ...routeTermsSource(opts.withQueryString), size: Math.min(opts.limit, MAX_ROUTES_LIMIT) } } },
     });
     const buckets = extractBuckets(response.aggregations, "by_route");
     const rows = buckets.map((bucket) => ({ ROUTE: bucket.key, DOC_COUNT: bucket.docCount }));
@@ -33,8 +33,9 @@ async function runTopRoutes(opts: TopRoutesOpts): Promise<void> {
 export function registerTopRoutesCommand(program: Command): void {
   const command = program
     .command("top-routes")
-    .description(`RTR-only: busiest routes by request count, over a time window (${DEFAULT_INDEX_PATTERN})`)
+    .description(`RTR-only: busiest routes (request path, query string removed) by request count, over a time window (${DEFAULT_INDEX_PATTERN})`)
     .option("--app <name>", "restrict to one CF app name")
+    .option("--with-query-string", "rank each distinct full request (path and query string) separately instead of by path", false)
     .option("--limit <n>", "how many routes to rank (a deliberate top-N cut, not a truncation)", parsePositiveIntOption, DEFAULT_TOP_ROUTES_LIMIT);
   withTimeRangeOptions(command);
   withFormatOption(command);

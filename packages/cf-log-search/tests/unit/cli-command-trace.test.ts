@@ -114,6 +114,85 @@ describe("trace command", () => {
     errSpy.mockRestore();
   });
 
+  it("--with-span says how many spans were left out when the trace is bigger than the span cap", async () => {
+    // Real traces can exceed the span cap many times over; a silent first page reads as the whole trace.
+    vi.resetModules();
+    const searchCalls: { index: string; body: Record<string, unknown> }[] = [];
+    vi.doMock("../../src/cli/client-bootstrap.js", () => ({
+      withOpenSearchClient: vi.fn(async (_opts: unknown, work: (client: unknown) => Promise<void>) => {
+        await work({
+          search: vi.fn(async (index: string, body: Record<string, unknown>) => {
+            searchCalls.push({ index, body });
+            if (index === "logs-cfsyslog-*") {
+              return { totalHits: 1, hits: [fakeLogHit("rtr-1", "RTR", { trace_id: "deaddeaddeaddeaddeaddeaddeaddead" })] };
+            }
+            return { totalHits: 1200, hits: [{ _id: "span-1", _source: { traceId: "deaddeaddeaddeaddeaddeaddeaddead", spanId: "beefbeefbeefbeef", startTime: "2026-09-12T06:00:00.100Z" } }] };
+          }),
+        });
+      }),
+    }));
+    const { registerTraceCommand } = await import("../../src/cli/commands/trace.js");
+    const program = new Command();
+    registerTraceCommand(program);
+    const logSpy = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+    const errSpy = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+
+    await program.parseAsync(["node", "cf-log-search", "trace", "11111111-1111-4111-8111-111111111111", "--with-span", "--format", "json"]);
+
+    const stderr = errSpy.mock.calls.map((call) => String(call[0])).join("");
+    expect(stderr).toMatch(/showing the first 1 of 1200 spans/);
+    expect(searchCalls.find((call) => call.index === "otel-v1-apm-span-*")?.body["track_total_hits"]).toBe(true);
+    logSpy.mockRestore();
+    errSpy.mockRestore();
+  });
+
+  it("says how many log rows were left out when more documents share the id than the row cap", async () => {
+    vi.resetModules();
+    vi.doMock("../../src/cli/client-bootstrap.js", () => ({
+      withOpenSearchClient: vi.fn(async (_opts: unknown, work: (client: unknown) => Promise<void>) => {
+        await work({ search: vi.fn(async () => ({ totalHits: 120, hits: [fakeLogHit("app-1", "APP/PROC/WEB")] })) });
+      }),
+    }));
+    const { registerTraceCommand } = await import("../../src/cli/commands/trace.js");
+    const program = new Command();
+    registerTraceCommand(program);
+    const logSpy = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+    const errSpy = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+
+    await program.parseAsync(["node", "cf-log-search", "trace", "11111111-1111-4111-8111-111111111111", "--format", "json"]);
+
+    expect(errSpy.mock.calls.map((call) => String(call[0])).join("")).toMatch(/showing the first 1 of 120 log rows/);
+    logSpy.mockRestore();
+    errSpy.mockRestore();
+  });
+
+  it("prints no truncation notice when every matching log row and span was returned", async () => {
+    vi.resetModules();
+    vi.doMock("../../src/cli/client-bootstrap.js", () => ({
+      withOpenSearchClient: vi.fn(async (_opts: unknown, work: (client: unknown) => Promise<void>) => {
+        await work({
+          search: vi.fn(async (index: string) => {
+            if (index === "logs-cfsyslog-*") {
+              return { totalHits: 1, hits: [fakeLogHit("rtr-1", "RTR", { trace_id: "deaddeaddeaddeaddeaddeaddeaddead" })] };
+            }
+            return { totalHits: 1, hits: [{ _id: "span-1", _source: { traceId: "deaddeaddeaddeaddeaddeaddeaddead", spanId: "beefbeefbeefbeef", startTime: "2026-09-12T06:00:00.100Z" } }] };
+          }),
+        });
+      }),
+    }));
+    const { registerTraceCommand } = await import("../../src/cli/commands/trace.js");
+    const program = new Command();
+    registerTraceCommand(program);
+    const logSpy = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+    const errSpy = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+
+    await program.parseAsync(["node", "cf-log-search", "trace", "11111111-1111-4111-8111-111111111111", "--with-span", "--format", "json"]);
+
+    expect(errSpy.mock.calls.map((call) => String(call[0])).join("")).not.toMatch(/showing the first/);
+    logSpy.mockRestore();
+    errSpy.mockRestore();
+  });
+
   it("prints a not-found notice, at exit 0, when no log document matches the id at all", async () => {
     vi.resetModules();
     vi.doMock("../../src/cli/client-bootstrap.js", () => ({

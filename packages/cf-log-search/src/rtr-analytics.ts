@@ -15,6 +15,31 @@ export interface RtrAnalyticsFilters {
  * Rule of Three — is why this is a shared helper rather than copied a third
  * time (contrast with Phase 1's `apps`/`sources`, which stayed at two).
  */
+/**
+ * Painless that buckets an RTR row by its request path, the query string
+ * cut off. `request` is the raw request target (path and query), so a terms
+ * aggregation on `request.keyword` ranks every distinct OData
+ * `$filter`/`$select`/`$top` combination as its own route — verified live:
+ * thousands of distinct values a day, and one of the busiest endpoints
+ * missing from the top 20 because no single variant of it was frequent
+ * enough. The script costs more on the cluster than a plain field terms
+ * aggregation but stayed well inside the request timeout over a seven-day
+ * window. `containsKey` guards an index generation without a
+ * `request.keyword` mapping, where `doc[...]` would throw.
+ */
+export const ROUTE_PATH_SCRIPT =
+  "if (!doc.containsKey('request.keyword') || doc['request.keyword'].size() == 0) { return null; } " +
+  "String target = doc['request.keyword'].value; int query = target.indexOf('?'); " +
+  "return query < 0 ? target : target.substring(0, query);";
+
+/** The terms-aggregation source for a route bucket: the request path by default, or the raw request (path + query string) when `withQueryString` is set. */
+export function routeTermsSource(withQueryString: boolean): Record<string, unknown> {
+  if (withQueryString) {
+    return { field: "request.keyword" };
+  }
+  return { script: { lang: "painless", source: ROUTE_PATH_SCRIPT } };
+}
+
 export function buildRtrFilterClauses(filters: RtrAnalyticsFilters, now: () => Date = () => new Date()): Record<string, unknown>[] {
   const clauses: Record<string, unknown>[] = [{ term: { "source_type.keyword": "RTR" } }];
   const range = resolveTimeRange(filters.since, filters.until, now);

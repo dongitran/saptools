@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { mapHitToLogRow, resolveSpanId, resolveTraceId } from "../../src/row-mapper.js";
+import { LOG_ROW_SOURCE_FIELDS, mapHitToLogRow, resolveSpanId, resolveTraceId } from "../../src/row-mapper.js";
 
 describe("resolveTraceId", () => {
   it("returns the trace_id on an RTR document", () => {
@@ -119,5 +119,91 @@ describe("mapHitToLogRow", () => {
 
   it("never throws on a document missing every optional field", () => {
     expect(() => mapHitToLogRow({ id: "x", source: {} })).not.toThrow();
+  });
+});
+
+describe("LOG_ROW_SOURCE_FIELDS", () => {
+  function onlySourceFields(source: Record<string, unknown>): Record<string, unknown> {
+    return Object.fromEntries(Object.entries(source).filter(([key]) => LOG_ROW_SOURCE_FIELDS.includes(key)));
+  }
+
+  // `search` asks OpenSearch for only these `_source` fields, so a field the mapper reads but this
+  // list omits would silently map to "" on every row. Real documents carry dozens of fields; the extra
+  // ones below (instance_id, x_forwarded_for, ...) must not be needed.
+  it("keeps every field an RTR row is built from", () => {
+    const restricted = onlySourceFields({
+      "@timestamp": "2026-09-12T05:10:00.122Z",
+      source_type: "RTR",
+      app_name: "acme-svc-config",
+      app_id: "0f0f0f0f-1111-4222-8333-444455556666",
+      space_name: "app",
+      organization_name: "acme-demo-org",
+      method: "GET",
+      request: "/CatalogService/Products?$top=1",
+      response_status: 200,
+      response_time_ms: 12.345,
+      vcap_request_id: "aaaaaaaa-1111-4222-8333-bbbbbbbbbbbb",
+      correlation_id: "cccccccc-1111-4222-8333-dddddddddddd",
+      trace_id: "0123456789abcdef0123456789abcdef",
+      span_id: "fedcba9876543210",
+      instance_id: "0",
+      x_forwarded_for: "203.0.113.7",
+      user_agent: "example-client/1.0",
+    });
+
+    expect(mapHitToLogRow({ id: "r", source: restricted })).toEqual({
+      id: "r",
+      timestamp: "2026-09-12T05:10:00.122Z",
+      sourceType: "RTR",
+      appName: "acme-svc-config",
+      appId: "0f0f0f0f-1111-4222-8333-444455556666",
+      spaceName: "app",
+      orgName: "acme-demo-org",
+      level: "",
+      logger: "",
+      message: "GET /CatalogService/Products?$top=1 -> 200 (12.3ms)",
+      correlationId: "cccccccc-1111-4222-8333-dddddddddddd",
+      vcapRequestId: "aaaaaaaa-1111-4222-8333-bbbbbbbbbbbb",
+      traceId: "0123456789abcdef0123456789abcdef",
+      spanId: "fedcba9876543210",
+      method: "GET",
+      path: "/CatalogService/Products?$top=1",
+      responseStatus: 200,
+      responseTimeMs: 12.345,
+    });
+  });
+
+  it("keeps every field an APP-log row is built from", () => {
+    const restricted = onlySourceFields({
+      "@timestamp": "2026-09-12T05:09:42.760Z",
+      source_type: "APP/PROC/WEB",
+      app_name: "acme-svc-quality",
+      app_id: "1a1a1a1a-2b2b-4c3c-8d4d-5e5e5e5e5e5e",
+      space_name: "app",
+      organization_name: "acme-demo-org",
+      level: "error",
+      logger: "metrics-exporter",
+      msg: "metrics export failed: deadline exceeded",
+      correlation_id: "66666666-6666-4666-8666-666666666666",
+      vcap_request_id: "77777777-7777-4777-8777-777777777777",
+      instance_id: "1",
+      process_instance_id: "abcdabcd-0000-4111-8222-3333",
+    });
+
+    const row = mapHitToLogRow({ id: "a", source: restricted });
+
+    expect(row).toMatchObject({
+      timestamp: "2026-09-12T05:09:42.760Z",
+      sourceType: "APP/PROC/WEB",
+      appName: "acme-svc-quality",
+      appId: "1a1a1a1a-2b2b-4c3c-8d4d-5e5e5e5e5e5e",
+      spaceName: "app",
+      orgName: "acme-demo-org",
+      level: "error",
+      logger: "metrics-exporter",
+      message: "metrics export failed: deadline exceeded",
+      correlationId: "66666666-6666-4666-8666-666666666666",
+      vcapRequestId: "77777777-7777-4777-8777-777777777777",
+    });
   });
 });
