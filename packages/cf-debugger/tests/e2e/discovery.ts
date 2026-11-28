@@ -168,7 +168,8 @@ async function discoverConfiguredTargets(
   return await withIsolatedCfHome(async ({ env }) => {
     const authenticated = await loginTo(apiEndpoint, email, password, env);
     if (!authenticated) {
-      return [];
+      // A pinned run that cannot log in is a misconfiguration, not a reason to skip silently.
+      throw new Error(`Could not log in to ${apiEndpoint} for the pinned live E2E targets.`);
     }
 
     try {
@@ -204,7 +205,10 @@ export async function discoverDebugTargets(
     return await discoverConfiguredTargets(email, password, count);
   }
   if (PIN_VARIABLES.some((name) => (process.env[name] ?? "").trim().length > 0)) {
-    throw new Error(`Set all of ${PIN_VARIABLES.join(", ")} to pin live E2E targets, or none of them.`);
+    throw new Error(
+      `Set all of ${PIN_VARIABLES.join(", ")} (with at least one app name) to pin live E2E ` +
+        "targets, or none of them.",
+    );
   }
 
   const regions = candidateRegions();

@@ -132,6 +132,8 @@ export interface SshEnablement {
   readonly state: SshEnablementState;
   /** The layer `cf ssh-enabled` names as disabling SSH; older CLIs name none. */
   readonly disabledScope?: SshDisabledScope;
+  /** The redacted probe failure, when `cf ssh-enabled` itself failed. */
+  readonly detail?: string;
 }
 
 function sshDisabledScope(lines: readonly string[]): SshDisabledScope | undefined {
@@ -175,7 +177,8 @@ export async function cfSshEnabled(
     return parseSshEnabledOutput(stdout);
   } catch (err: unknown) {
     rethrowControlFlowError(err);
-    return { state: "unknown" };
+    // CfDebuggerError messages from runCf are already redacted.
+    return { state: "unknown", detail: err instanceof Error ? err.message : String(err) };
   }
 }
 

@@ -2,20 +2,31 @@
 
 ## Unreleased
 
-- **Disabled app SSH is no longer reported as a permission problem.** CF CLI v7+ prints the same
-  "not authorized" error for an app whose own SSH flag is off as for a user without the Space
-  Developer role. A read-only `cf ssh-enabled` probe now tells them apart: a disabled app fails
-  with `SSH_NOT_ENABLED` and the enable/restart guidance, so `--allow-ssh-enable-restart` works
-  with CF CLI v7+. `SSH_PERMISSION_DENIED` now means `cf ssh-enabled` reports SSH as enabled (check
-  the Space Developer role, or restart an app whose SSH was enabled after it started) or could not
-  verify the SSH state.
-- **Space and platform SSH policies are never worked around.** When `cf ssh-enabled` names a space
-  or platform policy, startup fails with `SSH_NOT_ENABLED` (with the `cf allow-space-ssh` hint for
-  a space) instead of running `cf enable-ssh`, even with restart permission.
+- **Disabled app SSH is no longer reported as a permission problem.** CF CLI v6.40+ and v7+ print
+  the same "not authorized" error for an app whose own SSH flag is off as for a user without the
+  Space Developer role. After any SSH access failure, a read-only `cf ssh-enabled` probe now runs
+  before the restart permission is checked and tells them apart: a disabled app fails with
+  `SSH_NOT_ENABLED` and the enable/restart guidance, and `SSH_PERMISSION_DENIED` now means
+  `cf ssh-enabled` reports SSH as enabled (check the role and the space policy, or restart an app
+  whose SSH was enabled after it started) or could not verify the SSH state, in which case the
+  probe error is included.
+- **Behavior change: an existing restart opt-in can now act on CF CLI v7+.** `--allow-ssh-enable-restart`,
+  `CF_DEBUGGER_ALLOW_RESTART=1`, and a programmatic `allowSshEnableRestart: true` were unreachable
+  with these CLIs because the failure was misclassified. They now enable SSH and restart the app once
+  when `cf ssh-enabled` names the app itself as the disabling layer.
+- **New `SSH_POLICY_DISABLED` code.** When `cf ssh-enabled` names a space or platform policy,
+  startup fails with `SSH_POLICY_DISABLED` (with the `cf allow-space-ssh` hint for a space) and never
+  runs `cf enable-ssh`, even with restart permission. Callers that special-case `SSH_NOT_ENABLED`
+  keep meaning "the app's own SSH is off".
 - **Behavior change: enablement requires a named app-level layer.** `cf enable-ssh` and the restart
   now run only when `cf ssh-enabled` names the app itself as the disabling layer, which CF CLI v7+
   does. A probe that names no layer, such as CF CLI v6 output, now fails as `SSH_STATE_UNKNOWN` with
   the manual commands instead of enabling SSH, because it cannot rule out a space or platform policy.
+- **Copy-paste remediation commands name their target.** They start with
+  `cf target -o <org> -s <space> &&`, name the session's API endpoint, and shell-quote names that
+  need it, because cf-debugger works in its own `CF_HOME` and the user's shell may target a
+  different landscape. Refusals no longer suggest `--allow-ssh-enable-restart` when
+  `CF_DEBUGGER_ALLOW_RESTART=0` or `--node-pid` would block it anyway.
 - **Faster startup.** The app existence check runs `cf app <app> --guid`, one lookup instead of the
   full health summary; in one measurement against a remote landscape this saved about 2.4 seconds
   per start.
@@ -26,7 +37,8 @@
   like CF command timeouts.
 - Live E2E discovery passes `cf auth` credentials through the environment instead of argv. Pinned
   `CF_DEBUGGER_E2E_REGION`/`ORG`/`SPACE`/`APPS` targets no longer fall back to scanning other
-  regions, orgs, and spaces, and setting only some of them fails instead of scanning.
+  regions, orgs, and spaces; setting only some of them, or failing to log in with them, fails
+  instead of scanning or skipping.
 - Docs describe the inspector's lifetime after `stop` and the Node log lines that confirm
   activation, attach, and detach.
 

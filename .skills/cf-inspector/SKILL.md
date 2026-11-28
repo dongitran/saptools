@@ -147,14 +147,24 @@ cf-inspector snapshot \
   --capture 'req.url, this.user'
 ```
 
-### `CF SSH permission was denied`
+### `SSH is disabled for <app>` (`SSH_NOT_ENABLED`)
 
 The tunnel needs SSH. It is usually off per app while the space still allows it, and you may
-enable it yourself, so enable it and restart:
+enable it yourself, so enable it and restart in the app's own org and space (the message prints
+this command with the right target):
 
 ```bash
-cf enable-ssh <app> && cf restart <app>
+cf target -o <org> -s <space> && cf enable-ssh <app> && cf restart <app>
 ```
+
+If the error is `SSH_POLICY_DISABLED` instead, a space or platform policy blocks SSH: do not
+enable or restart anything, because a space or org manager has to allow SSH for the space.
+
+### `CF SSH permission was denied` (`SSH_PERMISSION_DENIED`)
+
+`cf ssh-enabled` already reports SSH as enabled (or could not verify it), so enabling it again
+does not help. Check that the user has the Space Developer role and that the space allows SSH;
+restart only if SSH was enabled after the app last started.
 
 ### Mode 2: Existing inspector port
 

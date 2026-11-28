@@ -586,13 +586,14 @@ describe("startDebugger orchestration", () => {
       stdoutTruncated: false,
       stderrTruncated: false,
     });
+    mocks.cfSshEnabled.mockResolvedValue({ state: "disabled", disabledScope: "app" });
 
     await expect(startDebugger(withCredentials())).rejects.toMatchObject({
       code: "SSH_NOT_ENABLED",
       message: expect.stringContaining("--allow-ssh-enable-restart"),
     });
 
-    expect(mocks.cfSshEnabled).not.toHaveBeenCalled();
+    expect(mocks.cfSshEnabled).toHaveBeenCalledTimes(1);
     expect(mocks.cfEnableSsh).not.toHaveBeenCalled();
     expect(mocks.cfRestartApp).not.toHaveBeenCalled();
     expect(mocks.cfSshOneShot).toHaveBeenCalledTimes(1);
@@ -609,12 +610,16 @@ describe("startDebugger orchestration", () => {
       stdoutTruncated: false,
       stderrTruncated: false,
     });
+    mocks.cfSshEnabled.mockResolvedValue({ state: "disabled", disabledScope: "app" });
 
     await expect(startDebugger(withCredentials({
       allowSshEnableRestart: true,
-    }))).rejects.toMatchObject({ code: "SSH_NOT_ENABLED" });
+    }))).rejects.toMatchObject({
+      code: "SSH_NOT_ENABLED",
+      message: expect.not.stringContaining("Re-run with --allow-ssh-enable-restart"),
+    });
 
-    expect(mocks.cfSshEnabled).not.toHaveBeenCalled();
+    expect(mocks.cfSshEnabled).toHaveBeenCalledTimes(1);
     expect(mocks.cfEnableSsh).not.toHaveBeenCalled();
     expect(mocks.cfRestartApp).not.toHaveBeenCalled();
   });
@@ -629,12 +634,12 @@ describe("startDebugger orchestration", () => {
       stdoutTruncated: false,
       stderrTruncated: false,
     });
+    mocks.cfSshEnabled.mockResolvedValue({ state: "disabled", disabledScope: "app" });
 
     await expect(startDebugger(withCredentials())).rejects.toMatchObject({
       code: "SSH_NOT_ENABLED",
     });
 
-    expect(mocks.cfSshEnabled).not.toHaveBeenCalled();
     expect(mocks.cfEnableSsh).not.toHaveBeenCalled();
     expect(mocks.cfRestartApp).not.toHaveBeenCalled();
   });
@@ -869,7 +874,7 @@ describe("startDebugger orchestration", () => {
         await expect(startDebugger(withCredentials({
           allowSshEnableRestart: true,
         }))).rejects.toMatchObject({
-          code: "SSH_NOT_ENABLED",
+          code: "SSH_POLICY_DISABLED",
           message: expect.stringContaining(guidance),
         });
 
@@ -886,7 +891,7 @@ describe("startDebugger orchestration", () => {
       mocks.cfSshEnabled.mockResolvedValue({ state: "disabled", disabledScope });
 
       await expect(startDebugger(withCredentials())).rejects.toMatchObject({
-        code: "SSH_NOT_ENABLED",
+        code: "SSH_POLICY_DISABLED",
         message: expect.stringContaining(guidance),
       });
 
@@ -909,38 +914,67 @@ describe("startDebugger orchestration", () => {
       },
     );
 
+    it("names the debugged target and API endpoint in every copy-paste remediation command", async () => {
+      mocks.cfSshEnabled.mockResolvedValue({ state: "disabled", disabledScope: "app" });
+
+      await expect(startDebugger(withCredentials())).rejects.toMatchObject({
+        code: "SSH_NOT_ENABLED",
+        message: expect.stringContaining(
+          "`cf target -o org-a -s dev && cf enable-ssh demo-app && cf restart demo-app` " +
+            "(API endpoint https://api.example.com)",
+        ),
+      });
+
+      mocks.cfSshEnabled.mockResolvedValue({ state: "disabled" });
+      await expect(startDebugger(withCredentials())).rejects.toMatchObject({
+        code: "SSH_STATE_UNKNOWN",
+        message: expect.stringContaining(
+          "`cf target -o org-a -s dev && cf space-ssh-allowed dev` (API endpoint https://api.example.com)",
+        ),
+      });
+    });
+
     it("shell-quotes names that need it in copy-paste remediation commands", async () => {
       mocks.cfSshEnabled.mockResolvedValue({ state: "disabled", disabledScope: "app" });
 
       await expect(startDebugger(withCredentials({ app: "demo app" }))).rejects.toMatchObject({
         code: "SSH_NOT_ENABLED",
-        message: expect.stringContaining("`cf enable-ssh 'demo app' && cf restart 'demo app'`"),
+        message: expect.stringContaining("cf enable-ssh 'demo app' && cf restart 'demo app'`"),
       });
 
       mocks.cfSshEnabled.mockResolvedValue({ state: "disabled", disabledScope: "space" });
       await expect(startDebugger(withCredentials({ space: "team space" }))).rejects.toMatchObject({
-        code: "SSH_NOT_ENABLED",
-        message: expect.stringContaining("`cf allow-space-ssh 'team space'`"),
+        code: "SSH_POLICY_DISABLED",
+        message: expect.stringContaining(
+          "`cf target -o org-a -s 'team space' && cf allow-space-ssh 'team space'`",
+        ),
       });
     });
 
-    it("also points at a missing restart when SSH is reported enabled", async () => {
+    it("points at the role, the space policy, and a missing restart when SSH is reported enabled", async () => {
       mocks.cfSshEnabled.mockResolvedValue({ state: "enabled" });
 
       await expect(startDebugger(withCredentials())).rejects.toMatchObject({
         code: "SSH_PERMISSION_DENIED",
-        message: expect.stringContaining("restart the app if SSH was enabled after it last started"),
+        message: expect.stringMatching(
+          /Space Developer role in org-a\/dev.*cf space-ssh-allowed dev.*restart the app if SSH was enabled after it last started/,
+        ),
       });
     });
 
     it("fails closed as a permission denial when the SSH state cannot be verified", async () => {
-      mocks.cfSshEnabled.mockResolvedValue({ state: "unknown" });
+      mocks.cfSshEnabled.mockResolvedValue({
+        state: "unknown",
+        detail: "cf ssh-enabled demo-app failed: request timed out",
+      });
 
       await expect(startDebugger(withCredentials({
         allowSshEnableRestart: true,
       }))).rejects.toMatchObject({
         code: "SSH_PERMISSION_DENIED",
-        message: expect.stringContaining("could not be verified"),
+        message: expect.stringContaining(
+          "could not be verified with `cf ssh-enabled` (cf ssh-enabled demo-app failed: request timed out)",
+        ),
       });
 
       expect(mocks.cfEnableSsh).not.toHaveBeenCalled();
@@ -953,7 +987,10 @@ describe("startDebugger orchestration", () => {
 
       await expect(startDebugger(withCredentials({
         allowSshEnableRestart: true,
-      }))).rejects.toMatchObject({ code: "SSH_NOT_ENABLED" });
+      }))).rejects.toMatchObject({
+        code: "SSH_NOT_ENABLED",
+        message: expect.stringContaining("CF_DEBUGGER_ALLOW_RESTART=0 forbids automatic enablement"),
+      });
 
       expect(mocks.cfEnableSsh).not.toHaveBeenCalled();
       expect(mocks.cfRestartApp).not.toHaveBeenCalled();
@@ -1006,12 +1043,36 @@ describe("startDebugger orchestration", () => {
     await expect(startDebugger(withCredentials({
       allowSshEnableRestart: true,
     }))).rejects.toMatchObject({
-      code: "SSH_NOT_ENABLED",
+      code: "SSH_POLICY_DISABLED",
       message: expect.stringContaining("cf allow-space-ssh dev"),
     });
 
     expect(mocks.cfSshEnabled).toHaveBeenCalledTimes(1);
     expect(mocks.cfEnableSsh).not.toHaveBeenCalled();
+    expect(mocks.cfRestartApp).not.toHaveBeenCalled();
+  });
+
+  it("does not restart after enable-ssh when the confirming probe still reports disabled", async () => {
+    mocks.cfSshOneShot.mockResolvedValue({
+      exitCode: 1,
+      stdout: "",
+      stderr: "SSH support is disabled",
+      outputTruncated: false,
+      stdoutTruncated: false,
+      stderrTruncated: false,
+    });
+    mocks.cfSshEnabled
+      .mockResolvedValueOnce({ state: "disabled", disabledScope: "app" })
+      .mockResolvedValueOnce({ state: "disabled", disabledScope: "space" });
+
+    await expect(startDebugger(withCredentials({
+      allowSshEnableRestart: true,
+    }))).rejects.toMatchObject({
+      code: "SSH_STATE_UNKNOWN",
+      message: expect.stringContaining("SSH flag may now be on"),
+    });
+
+    expect(mocks.cfEnableSsh).toHaveBeenCalledTimes(1);
     expect(mocks.cfRestartApp).not.toHaveBeenCalled();
   });
 
@@ -1024,15 +1085,17 @@ describe("startDebugger orchestration", () => {
       stdoutTruncated: false,
       stderrTruncated: false,
     });
+    mocks.cfSshEnabled.mockResolvedValue({ state: "disabled", disabledScope: "app" });
 
     await expect(startDebugger(withCredentials({
       allowSshEnableRestart: false,
       nodePid: 9876,
     }))).rejects.toMatchObject({
       code: "SSH_NOT_ENABLED",
+      message: expect.stringContaining("select the new Node PID"),
     });
 
-    expect(mocks.cfSshEnabled).not.toHaveBeenCalled();
+    expect(mocks.cfSshEnabled).toHaveBeenCalledTimes(1);
     expect(mocks.cfEnableSsh).not.toHaveBeenCalled();
     expect(mocks.cfRestartApp).not.toHaveBeenCalled();
     expect(mocks.cfSshOneShot).toHaveBeenCalledTimes(1);
@@ -1049,15 +1112,18 @@ describe("startDebugger orchestration", () => {
       stderrTruncated: false,
     });
 
+    mocks.cfSshEnabled.mockResolvedValue({ state: "disabled", disabledScope: "app" });
+
     await expect(startDebugger(withCredentials({
       allowSshEnableRestart: true,
       nodePid: 9876,
     }))).rejects.toMatchObject({
       code: "NODE_PID_RESTART_UNSAFE",
+      message: expect.stringContaining("cf enable-ssh demo-app && cf restart demo-app"),
     });
 
     expect(mocks.cfSshOneShot).toHaveBeenCalledTimes(1);
-    expect(mocks.cfSshEnabled).not.toHaveBeenCalled();
+    expect(mocks.cfSshEnabled).toHaveBeenCalledTimes(1);
     expect(mocks.cfEnableSsh).not.toHaveBeenCalled();
     expect(mocks.cfRestartApp).not.toHaveBeenCalled();
     expect(mocks.spawnSshTunnel).not.toHaveBeenCalled();
@@ -1774,6 +1840,9 @@ describe("stopDebugger", () => {
     session = createSession(tempDir, { pid: 77_001, status: "ready" });
     mocks.isPortListening.mockReset();
     mocks.isPidAlive.mockReset();
+    mocks.inspectPortOwnership.mockReset();
+    mocks.clearSessionStopIntent.mockReset();
+    mocks.clearSessionStopIntent.mockResolvedValue(undefined);
     mocks.readAndPruneActiveSessions.mockResolvedValue({ sessions: [session], removed: [] });
     mocks.readSessionSnapshot.mockImplementation(async () => [session]);
     mocks.isPortListening.mockResolvedValueOnce(true).mockResolvedValue(false);
@@ -2151,6 +2220,8 @@ describe("session readers", () => {
   beforeEach(async () => {
     tempDir = await mkdtemp(join(tmpdir(), "cf-debugger-readers-"));
     session = createSession(tempDir, { pid: 77_001, status: "ready" });
+    // The stopDebugger setup queues an isPortListening value that its tests may leave unused.
+    mocks.isPortListening.mockReset();
     mocks.readActiveSessions.mockResolvedValue([]);
     mocks.readAndPruneActiveSessions.mockResolvedValue({ sessions: [], removed: [session] });
     mocks.readSessionSnapshot.mockResolvedValue([session]);

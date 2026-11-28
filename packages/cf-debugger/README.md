@@ -117,7 +117,11 @@ When region, org, or space is omitted, the current `cf target` supplies it.
 > restarting the named app is acceptable. `CF_DEBUGGER_ALLOW_RESTART=0` keeps
 > the guard enabled for a production shell and also vetoes a programmatic
 > `allowSshEnableRestart: true`. The environment value `1` can opt in the CLI,
-> but never grants permission to a programmatic caller by itself.
+> but never grants permission to a programmatic caller by itself. CF CLI v7+
+> used to reach this path as `SSH_PERMISSION_DENIED`, so an existing opt-in
+> (flag, environment value, or programmatic option) could never restart an app
+> with those CLIs; it now can, when `cf ssh-enabled` names the app itself as the
+> layer that disables SSH.
 
 `--api-endpoint` accepts arbitrary hostnames but requires an absolute `https:`
 URL with no userinfo, query, fragment, or non-root path. Invalid values are
@@ -127,32 +131,38 @@ endpoint.
 
 Even with permission, a restart occurs only when all of these are true:
 
-1. the one-shot SSH attempt fails with an SSH-disabled diagnostic, or with the
-   generic "not authorized" error that CF CLI v7+ prints for an app whose own
-   SSH flag is off;
+1. the one-shot SSH attempt fails with the generic "not authorized" error that
+   CF CLI v6.40+ and v7+ print for an app whose own SSH flag is off, or with an
+   older "SSH support is disabled" diagnostic;
 2. `cf ssh-enabled <app>` names the app itself as the layer that disables SSH
    (CF CLI v7+ prints that reason line);
 3. this invocation runs `cf enable-ssh <app>`;
 4. a second probe proves SSH is now enabled.
 
-An unknown probe result, an already-enabled app, a space or platform SSH
-policy, or a probe that does not name the disabling layer (for example from CF
-CLI v6) never changes the app. A space policy is reported with the
-`cf allow-space-ssh` command a space or org manager can run, and a platform
-policy is reported as such; an unnamed layer fails as `SSH_STATE_UNKNOWN` with
-the manual commands. Only Space Developers and admins may change an app's SSH
-feature (Space Supporters may restart apps but not enable SSH), so a user
-without SSH access is stopped at `cf enable-ssh` before any restart. Before an
-allowed restart, stderr names the app and org/space. With an explicit
-`--node-pid`, automatic restart is always rejected because the container
-replacement invalidates that PID.
+The CLI prints the same "not authorized" error for an app whose SSH flag is
+off as for a user without the Space Developer role, so after any such failure
+cf-debugger first runs the read-only `cf ssh-enabled <app>` probe, and only
+then checks the restart permission:
 
-CF CLI v7+ prints the same "not authorized" error for an app whose SSH flag is
-off as for a user without the Space Developer role, so cf-debugger runs the
-read-only `cf ssh-enabled <app>` probe before it chooses between
-`SSH_NOT_ENABLED`, `SSH_STATE_UNKNOWN`, and `SSH_PERMISSION_DENIED`. On that
-path the probe runs before the restart permission is checked, so a policy is
-reported even without `--allow-ssh-enable-restart`.
+| Probe result | Outcome |
+| --- | --- |
+| SSH enabled | `SSH_PERMISSION_DENIED`: check the role and the space policy, or restart an app whose SSH was enabled after it started |
+| State unknown (probe failed) | `SSH_PERMISSION_DENIED` (or `SSH_STATE_UNKNOWN` after the older diagnostic), with the probe error |
+| Disabled by a space or platform policy | `SSH_POLICY_DISABLED`; the app is never changed |
+| Disabled, but no layer named (for example CF CLI v6) | `SSH_STATE_UNKNOWN`; the app is never changed |
+| Disabled for the app itself | `SSH_NOT_ENABLED` with the opt-in hint, or the guarded enable and restart |
+
+Copy-paste commands in these messages start with
+`cf target -o <org> -s <space> &&` and name the session's API endpoint,
+because cf-debugger uses its own `CF_HOME` and your shell may target another
+landscape. Only Space Developers and admins may change an app's SSH feature
+(Space Supporters may restart apps but not enable SSH), so a user without SSH
+access is stopped at `cf enable-ssh` before any restart. If the confirming
+probe fails after `cf enable-ssh`, startup fails with `SSH_STATE_UNKNOWN`
+without a restart, and the app's SSH flag may already be on. Before an allowed
+restart, stderr names the app and org/space. With an explicit `--node-pid`,
+automatic restart is always rejected because the container replacement
+invalidates that PID.
 
 Read-only CF commands have a 60-second per-attempt cap and retry transient
 transport errors with bounded exponential delays while the single overall
@@ -376,7 +386,8 @@ domain code; it is never converted into success.
 | `CF_MUTATION_TIMEOUT` | A deployment mutation timed out, was not retried, and may still be completing remotely |
 | `STARTUP_TIMEOUT`, `ABORTED` | Overall deadline expired, or caller/stop intent cancelled startup |
 | `APP_NOT_FOUND` | The targeted app does not exist in the selected org/space |
-| `SSH_NOT_ENABLED`, `SSH_PERMISSION_DENIED`, `SSH_STATE_UNKNOWN` | SSH is off for the app or blocked by a space or platform policy, enablement failed, or a restart would not help; `cf ssh-enabled` reports SSH as enabled (or cannot verify it) yet access is denied; or the probe could not prove which layer disables SSH |
+| `SSH_NOT_ENABLED`, `SSH_PERMISSION_DENIED`, `SSH_STATE_UNKNOWN` | SSH is off for the app itself, enablement failed, or a restart would not help; `cf ssh-enabled` reports SSH as enabled (or cannot verify it) yet access is denied; or the probe could not prove which layer disables SSH, or could not confirm SSH after `cf enable-ssh` ran (the app's SSH flag may then be on; no restart was attempted) |
+| `SSH_POLICY_DISABLED` | A space or platform policy disables SSH; cf-debugger never changes policy or the app, even with restart permission |
 | `NODE_PID_RESTART_UNSAFE` | Explicit PID cannot survive an app restart |
 | `NODE_PROCESS_NOT_FOUND`, `NODE_PROCESS_AMBIGUOUS`, `NODE_PID_INVALID` | Remote Node selection failed closed |
 | `USR1_SIGNAL_FAILED`, `INSPECTOR_NOT_READY`, `INSPECTOR_OWNER_MISMATCH`, `INSPECTOR_OUTPUT_TOO_LARGE` | Remote signal/ownership protocol failed |
@@ -439,8 +450,10 @@ Not by default. Inspector activation sends `SIGUSR1` to the verified Node
 process, but app-level SSH enablement and `cf restart` require explicit
 `--allow-ssh-enable-restart` permission. Even with permission, restart occurs
 only after this run changes app SSH from proven disabled to proven enabled; an
-already-enabled, unknown, permission-denied, or space/platform-policy result
-never restarts the app.
+already-enabled, unknown, permission-denied, or space/platform-policy result,
+or a probe that does not name the app as the disabling layer, never restarts
+the app. If `cf enable-ssh` ran but its effect could not be confirmed, startup
+stops before the restart and says that the app's SSH flag may now be on.
 
 The inspector that `SIGUSR1` opens listens on the container's loopback
 interface and stays open after `stop`, which closes only the local tunnel. It

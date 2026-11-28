@@ -650,7 +650,10 @@ describe("cloud-foundry command wrappers", () => {
   });
 
   it("reports an unknown SSH state, never a disabled one, when the probe itself fails", async () => {
-    await expect(cfSshEnabled("missing-app", context)).resolves.toEqual({ state: "unknown" });
+    await expect(cfSshEnabled("missing-app", context)).resolves.toEqual({
+      state: "unknown",
+      detail: expect.stringContaining("App 'missing-app' not found."),
+    });
   });
 
   it("checks app existence with a GUID-only lookup instead of the full app summary", async () => {
