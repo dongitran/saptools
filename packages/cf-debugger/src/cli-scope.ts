@@ -8,7 +8,7 @@ import {
   readRequiredOption,
 } from "./cli-input.js";
 import { resolveNodeTarget } from "./cloud-foundry/node-process.js";
-import { redactApiEndpoint, resolveApiEndpoint } from "./regions.js";
+import { canonicalApiEndpoint, redactApiEndpoint, resolveApiEndpoint } from "./regions.js";
 import type { ResolvedSessionKey } from "./types.js";
 import { CfDebuggerError } from "./types.js";
 
@@ -82,8 +82,7 @@ function missingCurrentTargetError(): CfDebuggerError {
 }
 
 function sameApiEndpoint(left: string, right: string): boolean {
-  const normalize = (endpoint: string): string => endpoint.trim().replace(/\/+$/, "").toLowerCase();
-  return normalize(left) === normalize(right);
+  return canonicalApiEndpoint(left) === canonicalApiEndpoint(right);
 }
 
 async function resolveCfScope(

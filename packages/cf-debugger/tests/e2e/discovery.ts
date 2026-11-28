@@ -1,4 +1,4 @@
-import { listKnownRegionKeys, resolveApiEndpoint } from "../../src/regions.js";
+import { resolveApiEndpoint } from "../../src/regions.js";
 
 import {
   cfExec,
@@ -51,15 +51,25 @@ function scoreTargets(
   }));
 }
 
-function candidateRegions(): readonly string[] {
-  const override = process.env["CF_DEBUGGER_E2E_REGIONS"];
-  if (override !== undefined && override.trim().length > 0) {
-    return override
-      .split(",")
-      .map((s) => s.trim())
-      .filter((s) => s.length > 0);
-  }
-  return listKnownRegionKeys();
+function namedRegions(): readonly string[] {
+  return (process.env["CF_DEBUGGER_E2E_REGIONS"] ?? "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+}
+
+/** The skip reason of a live test whose targets nobody chose; see `liveTargetsChosen`. */
+export const LIVE_TARGETS_NOT_CHOSEN =
+  "live E2E targets not chosen: set CF_DEBUGGER_E2E_REGIONS, or pin CF_DEBUGGER_E2E_REGION/ORG/SPACE/APPS";
+
+/**
+ * Live tests signal the Node process of every app they use, so they run only on targets someone
+ * chose: pinned ones, or the first running apps in the regions CF_DEBUGGER_E2E_REGIONS names.
+ * Scanning every region would reach whichever landscape the credentials happen to see first.
+ */
+export function liveTargetsChosen(): boolean {
+  return PIN_VARIABLES.some((name) => (process.env[name] ?? "").trim().length > 0) ||
+    namedRegions().length > 0;
 }
 
 function configuredTargetInput(): {
@@ -211,9 +221,7 @@ export async function discoverDebugTargets(
     );
   }
 
-  const regions = candidateRegions();
-
-  for (const regionKey of regions) {
+  for (const regionKey of namedRegions()) {
     const apiEndpoint = resolveApiEndpoint(regionKey);
     const targets = await discoverTargetsInRegion(regionKey, apiEndpoint, email, password, count);
     if (targets.length >= count) {

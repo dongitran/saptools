@@ -76,7 +76,11 @@ export async function pruneAndCleanupOrphans(
       await tryRemoveOwnedSessionCfHome(removed.sessionId, removed.cfHomeDir);
     }
   }
-  await removeUnclaimedHomes(stateAccess);
+  try {
+    await removeUnclaimedHomes(stateAccess);
+  } catch {
+    // The prune already succeeded; `doctor` still reports any home this sweep could not reach.
+  }
   await cleanupStaleStateTemps();
   return result;
 }

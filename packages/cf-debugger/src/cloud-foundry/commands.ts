@@ -1,4 +1,4 @@
-import { listKnownRegionKeys, resolveApiEndpoint } from "../regions.js";
+import { canonicalApiEndpoint, listKnownRegionKeys, resolveApiEndpoint } from "../regions.js";
 import { CfDebuggerError } from "../types.js";
 
 import {
@@ -284,16 +284,13 @@ function parseTargetFields(stdout: string): Map<string, string> {
 }
 
 export function regionKeyForApiEndpoint(apiEndpoint: string): string | undefined {
-  const normalized = normalizeApiEndpoint(apiEndpoint);
-  const known = listKnownRegionKeys().find((key) => normalizeApiEndpoint(resolveApiEndpoint(key)) === normalized);
+  const canonical = canonicalApiEndpoint(apiEndpoint);
+  const known = listKnownRegionKeys()
+    .find((key) => canonicalApiEndpoint(resolveApiEndpoint(key)) === canonical);
   if (known !== undefined) {
     return known;
   }
-  return regionKeyFromSapApiEndpoint(normalized);
-}
-
-function normalizeApiEndpoint(apiEndpoint: string): string {
-  return apiEndpoint.trim().replace(/\/+$/, "").toLowerCase();
+  return regionKeyFromSapApiEndpoint(canonical);
 }
 
 export function regionKeyFromSapApiEndpoint(apiEndpoint: string): string | undefined {

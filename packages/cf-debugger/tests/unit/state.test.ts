@@ -235,6 +235,19 @@ describe("state management", () => {
     )).toBe(false);
   });
 
+  it("matchesKey compares API endpoints in their canonical form", () => {
+    const key = { region: "eu10", org: "org-a", space: "dev", app: "demo-app" };
+    // A record written by 0.3.2 or earlier keeps the spelling its start was given.
+    expect(matchesKey(
+      { ...key, apiEndpoint: "https://api.cf.eu10.hana.ondemand.com/" },
+      { ...key, apiEndpoint: "HTTPS://API.cf.eu10.hana.ondemand.com:443" },
+    )).toBe(true);
+    expect(matchesKey(
+      { ...key, apiEndpoint: "https://api.cf.eu10.hana.ondemand.com" },
+      { ...key, apiEndpoint: "https://api.cf.eu10-004.hana.ondemand.com" },
+    )).toBe(false);
+  });
+
   it("rejects a v1 state payload placed in the isolated v2 namespace", async () => {
     await writeFile(
       join(tempDir, "state.json"),
@@ -530,9 +543,17 @@ describe("state management", () => {
       nodePid: 202,
     });
 
+    // Another spelling of the same endpoint is the same landscape, so it finds the same session.
+    const respelled = await registerNewSession({
+      ...base,
+      apiEndpoint: "https://API-A.example.com:443/",
+      nodePid: 101,
+    });
+
     expect(first.existing).toBeUndefined();
     expect(otherEndpoint.existing).toBeUndefined();
     expect(otherNode.existing?.sessionId).toBe(first.session.sessionId);
+    expect(respelled.existing?.sessionId).toBe(first.session.sessionId);
     expect(new Set([
       first.session.localPort,
       otherEndpoint.session.localPort,

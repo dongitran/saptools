@@ -90,6 +90,20 @@ function parseHierarchicalUrl(raw: string): URL | undefined {
   }
 }
 
+/**
+ * The one spelling of an API endpoint that two equivalent spellings share: a lower-case scheme and
+ * host, no default port, no trailing slash. A path is kept, because one host may serve several
+ * landscapes. A value that is not a URL with a host keeps its trimmed, lower-cased text.
+ */
+export function canonicalApiEndpoint(endpoint: string): string {
+  const parsed = parseHierarchicalUrl(endpoint);
+  if (parsed === undefined) {
+    return endpoint.trim().replace(/\/+$/, "").toLowerCase();
+  }
+  const path = parsed.pathname.replace(/\/+$/, "");
+  return `${parsed.protocol}//${parsed.host}${path}${parsed.search}${parsed.hash}`;
+}
+
 function schemeLabel(parsed: URL): string {
   return KNOWN_SCHEMES.has(parsed.protocol) ? parsed.protocol : "<redacted>:";
 }
@@ -173,7 +187,9 @@ export function validateApiEndpointOverride(raw: unknown): string {
   if (parsed.hostname === "") {
     throw rejectApiEndpoint(raw, "it has no host");
   }
-  return value;
+  // The checks above read the value as a WHATWG URL, so cf gets the same URL in a spelling no other
+  // parser reads differently, and every spelling of one endpoint is recorded alike.
+  return canonicalApiEndpoint(value);
 }
 
 export function resolveApiEndpoint(

@@ -1,7 +1,11 @@
 import { describe, expect, it } from "vitest";
 
-import { regionKeyFromSapApiEndpoint } from "../../src/cloud-foundry/commands.js";
 import {
+  regionKeyForApiEndpoint,
+  regionKeyFromSapApiEndpoint,
+} from "../../src/cloud-foundry/commands.js";
+import {
+  canonicalApiEndpoint,
   listKnownRegionKeys,
   redactApiEndpoint,
   resolveApiEndpoint,
@@ -191,6 +195,38 @@ describe("resolveApiEndpoint", () => {
     ["", ""],
   ])("describes %j for errors as %j", (endpoint, described) => {
     expect(redactApiEndpoint(endpoint)).toBe(described);
+  });
+
+  it.each([
+    ["https://api.cf.eu10.hana.ondemand.com", "https://api.cf.eu10.hana.ondemand.com"],
+    ["HTTPS://API.cf.EU10.hana.ondemand.com/", "https://api.cf.eu10.hana.ondemand.com"],
+    ["https://api.cf.eu10.hana.ondemand.com:443", "https://api.cf.eu10.hana.ondemand.com"],
+    ["https:/api.cf.eu10.hana.ondemand.com", "https://api.cf.eu10.hana.ondemand.com"],
+    ["https://api.cf.eu10.hana.ondemand.%63om", "https://api.cf.eu10.hana.ondemand.com"],
+    ["https://api.example.com:8443//", "https://api.example.com:8443"],
+    // A path is kept: one host may serve several landscapes behind distinct paths.
+    ["https://proxy.example.com/landscape-a/", "https://proxy.example.com/landscape-a"],
+    [" not a url/ ", "not a url"],
+  ])("compares the API endpoint %j as %j", (endpoint, canonical) => {
+    expect(canonicalApiEndpoint(endpoint)).toBe(canonical);
+  });
+
+  it("returns an accepted override in the canonical form the cf CLI receives", () => {
+    // The checks above read the value as a WHATWG URL; cf must not get a spelling it reads otherwise.
+    expect(validateApiEndpointOverride("HTTPS://API.cf.private.example.com:443/")).toBe(
+      "https://api.cf.private.example.com",
+    );
+    expect(validateApiEndpointOverride("https:/api.cf.private.example.com")).toBe(
+      "https://api.cf.private.example.com",
+    );
+  });
+
+  it.each([
+    "https://api.cf.eu10.hana.ondemand.com:443",
+    "HTTPS://API.CF.EU10.HANA.ONDEMAND.COM/",
+    "https://api.cf.eu10.hana.ondemand.%63om",
+  ])("recognizes the region of the current target's endpoint %j", (endpoint) => {
+    expect(regionKeyForApiEndpoint(endpoint)).toBe("eu10");
   });
 
   it("accepts a private HTTPS API endpoint without host allowlisting", () => {

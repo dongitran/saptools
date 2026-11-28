@@ -703,6 +703,12 @@ test("User can see duplicate-session protection before a second tunnel starts", 
     const duplicate = await runCliCommand(env, ["start", ...TARGET_ARGS]);
     expect(duplicate.code).not.toBe(0);
     expect(duplicate.stderr).toContain("SESSION_ALREADY_RUNNING");
+    // Another spelling of the session's API endpoint is the same landscape, not a second session.
+    const respelled = await runCliCommand(env, [
+      "start", ...TARGET_ARGS, "--api-endpoint", "HTTPS://API.cf.eu10.hana.ondemand.com:443/",
+    ]);
+    expect(respelled.code).not.toBe(0);
+    expect(respelled.stderr).toContain("SESSION_ALREADY_RUNNING");
   } finally {
     if (session !== undefined) {
       await stopCli(session.child);
@@ -1135,14 +1141,25 @@ test("Org and space are borrowed from the current cf target only for a session o
     ]);
     expect(otherEndpoint.code, otherEndpoint.stderr).toBe(1);
     expect(otherEndpoint.stderr).toContain("but this session uses https://api.cf.eu10-004.hana.ondemand.com");
-    // status and stop take the endpoint unvalidated as a selector, but still never echo its secrets.
+    // status and stop validate the endpoint as start does, before reading the target, and never
+    // echo its secrets.
     for (const command of ["status", "stop"]) {
       const secretEndpoint = await runCliCommand(env, [
         command, "demo-app", "--api-endpoint", "https://alice:s3cret-pass@api.example.com/p?token=s3cret-token",
       ]);
       expect(secretEndpoint.code, secretEndpoint.stderr).toBe(1);
-      expect(secretEndpoint.stderr).toContain("but this session uses https://<redacted>;");
+      expect(secretEndpoint.stderr).toContain(
+        "Error [UNSAFE_INPUT]: Invalid --api-endpoint \"https://<redacted>\": it must not embed userinfo",
+      );
       expect(secretEndpoint.stderr).not.toContain("s3cret");
+    }
+    // Another spelling of the target's own endpoint is the same landscape: its region is known and
+    // its org and space may be borrowed.
+    await targetAmbient("https://api.cf.eu10.hana.ondemand.com:443");
+    for (const args of [["status", "demo-app"], ["status", "demo-app", "--region", "eu10"]]) {
+      const respelled = await runCliCommand(env, args);
+      expect(respelled.code, respelled.stderr).toBe(0);
+      expect(respelled.stdout.trim()).toBe("null");
     }
     // Only the ambient target was read; nothing logged in or targeted a mixed scope.
     expect(await readFakeCommands(homeDir)).toEqual(["target", "target", "target", "target"]);
@@ -1154,6 +1171,12 @@ test("Org and space are borrowed from the current cf target only for a session o
     ], 10_000);
     const ready = ((await readState(homeDir)) as DebuggerStateForTest | undefined)?.sessions[0];
     expect(ready).toMatchObject({ org: "ambient-org", space: "ambient-space", status: "ready" });
+    // status finds the session under any spelling of its endpoint.
+    const found = await runCliCommand(env, [
+      "status", "demo-app", "--region", "custom", "--api-endpoint", "HTTPS://API.cf.private.example.com:443/",
+    ]);
+    expect(found.code, found.stderr).toBe(0);
+    expect(found.stdout).toContain(`"sessionId": "${ready?.sessionId ?? "missing"}"`);
   } finally {
     if (session !== undefined) {
       await stopCli(session.child);

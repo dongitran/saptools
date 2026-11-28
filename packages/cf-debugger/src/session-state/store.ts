@@ -17,6 +17,7 @@ import {
   stateFilePath,
   stateLockPath,
 } from "../paths.js";
+import { canonicalApiEndpoint } from "../regions.js";
 import { CfDebuggerError } from "../types.js";
 import type { ActiveSession, SessionKey, StateFile } from "../types.js";
 
@@ -265,6 +266,12 @@ function matchesSelectedNodePid(
   return session.nodePid === requestedNodePid || remoteNodePid === requestedNodePid;
 }
 
+// Records written before 0.3.3 keep the spelling their start was given.
+function sameApiEndpoint(recorded: string | undefined, requested: string | undefined): boolean {
+  return requested === undefined ||
+    (recorded !== undefined && canonicalApiEndpoint(recorded) === canonicalApiEndpoint(requested));
+}
+
 export function matchesKey(session: SessionKey, key: SessionKey): boolean {
   const sessionTarget = resolveNodeTarget(session);
   const keyTarget = resolveNodeTarget(key);
@@ -275,7 +282,7 @@ export function matchesKey(session: SessionKey, key: SessionKey): boolean {
     session.app === key.app &&
     sessionTarget.process === keyTarget.process &&
     sessionTarget.instance === keyTarget.instance &&
-    (key.apiEndpoint === undefined || session.apiEndpoint === key.apiEndpoint) &&
+    sameApiEndpoint(session.apiEndpoint, key.apiEndpoint) &&
     matchesSelectedNodePid(session, keyTarget.nodePid)
   );
 }

@@ -142,7 +142,10 @@ in `20000`–`20999` and prints a warning naming it.
 URL with no userinfo, query, fragment, or non-root path. Invalid values are
 rejected before `cf api` or `cf auth`. Version 0.2.2 intentionally rejects
 plaintext `http://` landscapes because credentials would be sent to that
-endpoint.
+endpoint. An accepted endpoint is recorded, compared, and passed to `cf api` in
+one canonical spelling, so letter case, a default `:443` port, and trailing
+slashes do not make a second session for the same app. `stop` and `status`
+check their `--api-endpoint` the same way.
 
 Even with permission, a restart occurs only when all of these are true:
 
@@ -328,8 +331,9 @@ Verbose retries repeat the current phase with a message and remaining budget.
 After `starting` is emitted, startup failure emits terminal `error` and never
 follows it with `stopped`. Option/credential/region validation can reject before
 the status stream begins, in which case no callback is emitted.
-Unexpected tunnel failure after readiness likewise emits terminal `error`;
-cleanup still runs without claiming a normal stop sequence.
+Unexpected tunnel failure after readiness likewise emits terminal `error`. The
+CLI then cleans up without claiming a normal stop sequence; a library caller
+gets that cleanup from `dispose()` (see [Programmatic API](#programmatic-api)).
 
 ## State and security
 
@@ -434,7 +438,7 @@ domain code; it is never converted into success.
 | `70` | Tunnel or lifecycle cleanup failed; ownership state or a credential-bearing home may remain, even when a signal started the stop, or after a `stop` that removed the record but not the home. The startup error is printed first, then each cleanup step that did not finish |
 | SSH child's nonzero code | An unexpected numeric SSH exit is preserved, for example `255` |
 | `128 + signal` | Tunnel child died from a signal, for example `137` for `SIGKILL` |
-| `129`, `130`, `143` | Stopped by `SIGHUP` (terminal closed), `SIGINT`, or `SIGTERM` after an orderly stop |
+| `129`, `130`, `143` | Stopped by `SIGHUP` (terminal closed), `SIGINT`, or `SIGTERM` after an orderly stop. A `cf-debugger stop` from another terminal that cancels a starting session also exits `130` (`Aborted: Operation aborted by caller`); one after `ready` exits `0` |
 
 ## Programmatic API
 
@@ -462,6 +466,32 @@ await handle.dispose();
 const summary = await stopAllDebuggers();
 // Outcomes and counts distinguish stopped/forced/stale/pending/failed.
 ```
+
+What the CLI does for you, a library caller does itself:
+
+- **Signals.** The library installs no signal handlers. Call `handle.dispose()`
+  on `SIGINT`, `SIGTERM`, and `SIGHUP`, and before your process exits.
+  Otherwise the tunnel keeps forwarding the inspector port, and its record and
+  credential-bearing `CF_HOME` remain until `cf-debugger stop` removes them.
+- **Unexpected tunnel exit.** `waitForExit()` resolves with the tunnel's exit
+  code and `onStatus` emits `error`; the record and home are removed when you
+  call `dispose()`, or by a later prune.
+- **Cancellation.** `signal` aborts startup only; after `ready`, use `dispose()`.
+- **Stop results.** `status` on a `stopDebugger()` result is the status the
+  session had before the stop. `homeRetained: true` means the record was
+  removed but its credential-bearing `CF_HOME` could not be (the CLI exits `70`).
+- **Reads have side effects.** `listSessions()` and `getSession()` take the
+  state lock (waiting up to 10 seconds, then `STATE_LOCK_TIMEOUT`), prune
+  records proven stale, delete owned homes as `list` does, and back up a
+  corrupt state file.
+- **Incomplete cleanup.** A failure whose cleanup did not finish is an
+  `AggregateError`: `errors[0]` is the original failure and the later entries
+  are the cleanup steps that did not finish.
+- **Output.** The library writes `[cf-debugger] warning: …` lines to
+  `process.stderr`, for example for a busy preferred port, a synthesized region
+  endpoint, the SSH restart notice, an `onStatus` callback that throws, and
+  state repair; with `verbose`, also `[cf-debugger tunnel …]` lines with the
+  tunnel's output.
 
 Persisted schema additions in 0.2.0 are optional. Absence means compatible
 fallback behavior because an older mixed-version writer may strip fields it

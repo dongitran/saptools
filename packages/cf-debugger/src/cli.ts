@@ -273,7 +273,9 @@ function deadlineTimedOut(
     );
 }
 
-function validateStartEndpoint(options: StartCommandOptions): StartCommandOptions {
+// stop and status select by --api-endpoint, so they check it as start does: a value start rejects
+// matches no session, and an accepted one is compared in its canonical form.
+function validateEndpointOption<T extends { readonly apiEndpoint?: string }>(options: T): T {
   return options.apiEndpoint === undefined
     ? options
     : {
@@ -303,7 +305,7 @@ async function handleStart(
 ): Promise<void> {
   // `start ... | head -1` closes stdout early; that must never stop the session from cleaning up.
   ignoreClosedOutput();
-  const options = validateStartEndpoint(mergeSelector(selector, rawOptions));
+  const options = validateEndpointOption(mergeSelector(selector, rawOptions));
   const app = readRequiredOption(options.app, "--app or selector");
   const verbose = options.verbose ?? false;
   const startupTimeoutMs = resolveStartupTimeoutMs(
@@ -419,7 +421,7 @@ async function handleStop(
   command: Command,
 ): Promise<void> {
   rejectScopedStopAll(selector, rawOptions, command);
-  const options = mergeSelector(selector, rawOptions);
+  const options = validateEndpointOption(mergeSelector(selector, rawOptions));
   if (options.all === true) {
     await handleStopAll(options.force === true);
     return;
@@ -452,7 +454,7 @@ async function handleStatus(
   selector: string | undefined,
   rawOptions: StatusCommandOptions,
 ): Promise<void> {
-  const options = mergeSelector(selector, rawOptions);
+  const options = validateEndpointOption(mergeSelector(selector, rawOptions));
   if (options.sessionId !== undefined) {
     validateScopeOptions(options);
   }
@@ -480,14 +482,14 @@ function registerStartCommand(program: Command): void {
     .option("--process <name>", "CF process name", "web")
     .option("-i, --instance <index>", "CF process instance", "0")
     .option("--node-pid <pid>", "Explicit remote Node.js PID")
-    .option("--port <number>", "Preferred local port")
+    .option("--port <number>", "Preferred local port; a busy one falls back to a free port in 20000-20999")
     .option(
       "--remote-port <number>",
       "Port where cf-debugger looks for an existing remote inspector",
       DEFAULT_NODE_INSPECTOR_PORT.toString(),
     )
     .option("--timeout <seconds>", "Tunnel/inspector readiness timeout", "180")
-    .option("--startup-timeout <seconds>", "Overall startup deadline", "300")
+    .option("--startup-timeout <seconds>", "Overall startup deadline (maximum 1800)", "300")
     .option(
       "--allow-ssh-enable-restart",
       "Allow app-level SSH enablement and an app restart (opt-in)",
@@ -547,7 +549,7 @@ function registerStopCommand(program: Command): void {
 function registerReadCommands(program: Command): void {
   program
     .command("list")
-    .description("Print every active debugger session as JSON")
+    .description("Print every active debugger session as JSON, pruning stale records and their CF homes")
     .action(async (): Promise<void> => {
       await handleList();
     });

@@ -4,7 +4,12 @@ import { existsSync } from "node:fs";
 import { expect, test } from "@playwright/test";
 
 import { readState, startCli, stopCli, type StartedSession, waitForCliExit } from "./cli-helpers.js";
-import { discoverDebugTargets, type DebugTarget } from "./discovery.js";
+import {
+  LIVE_TARGETS_NOT_CHOSEN,
+  discoverDebugTargets,
+  liveTargetsChosen,
+  type DebugTarget,
+} from "./discovery.js";
 import { CLI_PATH, buildEnv, canConnect, cleanupHome, createIsolatedHome, readLiveCreds } from "./helpers.js";
 
 interface StateSession {
@@ -128,6 +133,7 @@ test("two different apps can be debugged in parallel on distinct ports", async (
 
   const creds = readLiveCreds();
   test.skip(!creds, "SAP_EMAIL / SAP_PASSWORD not set — parallel test skipped");
+  test.skip(!liveTargetsChosen(), LIVE_TARGETS_NOT_CHOSEN);
   if (!creds) {
     return;
   }
@@ -169,6 +175,7 @@ test("a second app can start after the first is ready without clobbering the act
 
   const creds = readLiveCreds();
   test.skip(!creds, "SAP_EMAIL / SAP_PASSWORD not set — parallel test skipped");
+  test.skip(!liveTargetsChosen(), LIVE_TARGETS_NOT_CHOSEN);
   if (!creds) {
     return;
   }
@@ -224,6 +231,7 @@ test("three different apps can be debugged in parallel on distinct ports", async
 
   const creds = readLiveCreds();
   test.skip(!creds, "SAP_EMAIL / SAP_PASSWORD not set — parallel test skipped");
+  test.skip(!liveTargetsChosen(), LIVE_TARGETS_NOT_CHOSEN);
   if (!creds) {
     return;
   }
@@ -266,6 +274,7 @@ test("stopping one of three active sessions keeps the others reachable and allow
 
   const creds = readLiveCreds();
   test.skip(!creds, "SAP_EMAIL / SAP_PASSWORD not set — parallel test skipped");
+  test.skip(!liveTargetsChosen(), LIVE_TARGETS_NOT_CHOSEN);
   if (!creds) {
     return;
   }
@@ -351,6 +360,7 @@ test("stop --all removes every active session after multi-app startup", async ()
 
   const creds = readLiveCreds();
   test.skip(!creds, "SAP_EMAIL / SAP_PASSWORD not set — parallel test skipped");
+  test.skip(!liveTargetsChosen(), LIVE_TARGETS_NOT_CHOSEN);
   if (!creds) {
     return;
   }

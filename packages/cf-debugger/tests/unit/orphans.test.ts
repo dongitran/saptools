@@ -97,6 +97,20 @@ describe("orphan CF home cleanup", () => {
     await expect(access(claimed.cfHomeDir)).resolves.toBeUndefined();
   });
 
+  it("keeps the prune result when the unclaimed-home sweep fails", async (): Promise<void> => {
+    // The sweep is opportunistic: a lock timeout or unreadable homes root must not fail list.
+    const staleTemp = join(tempDir, "cf-debugger-state-v2.json.dead.tmp");
+    await writeFile(staleTemp, "stale", "utf8");
+    const oldTime = new Date(Date.now() - 25 * 60 * 60 * 1_000);
+    await utimes(staleTemp, oldTime, oldTime);
+    mocks.readAndPruneActiveSessions.mockResolvedValue({ sessions: [], removed: [] });
+    mocks.readSessionSnapshot.mockRejectedValue(new Error("Timed out acquiring debugger state lock"));
+
+    await expect(pruneAndCleanupOrphans()).resolves.toEqual({ sessions: [], removed: [] });
+
+    await expect(access(staleTemp)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
   afterEach(async (): Promise<void> => {
     vi.clearAllMocks();
     await rm(tempDir, { recursive: true, force: true });
