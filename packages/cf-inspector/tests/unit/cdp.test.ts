@@ -527,4 +527,29 @@ describe("CdpClient progress events", () => {
       vi.useRealTimers();
     }
   });
+
+  it("asks V8 to skip all pauses before it enables the Debugger domain", async () => {
+    const { client, transport } = await connect();
+    const target = {
+      description: "node.js instance",
+      id: "target-1",
+      type: "node",
+      title: "fixture",
+      url: "file:///app.js",
+      webSocketDebuggerUrl: "ws://test",
+    };
+    const setup = sessionInternals.initSession(client, target, { kind: "main" }, true, true);
+    const sent = transport.sent.map((raw) => JSON.parse(raw) as { id: number; method: string; params: unknown });
+    expect(sent.map((message) => message.method)).toEqual([
+      "Runtime.enable",
+      "Debugger.setSkipAllPauses",
+      "Debugger.enable",
+    ]);
+    expect(sent[1]?.params).toEqual({ skip: true });
+    for (const message of sent) {
+      transport.receive({ id: message.id, result: {} });
+    }
+    await setup;
+    client.dispose();
+  });
 });

@@ -236,13 +236,14 @@ export async function connectInspector(options: InspectorConnectOptions): Promis
   });
   const workerDiscovery = new NodeWorkerDiscovery(client);
   const enableDomains = options.enableDomains !== false;
+  const skipAllPauses = options.skipAllPauses === true;
   try {
     return await abortableConnectStep(client, options.signal, async () => {
       if (options.workerIndex === undefined && options.workerId === undefined) {
         // Independent CDP domains: sent together to save a round trip.
         const [, session] = await Promise.all([
           workerDiscovery.enable(),
-          initSession(client, target, { kind: "main" }, enableDomains),
+          initSession(client, target, { kind: "main" }, enableDomains, skipAllPauses),
         ]);
         return withWorkerMetadata(session, workerDiscovery, targetIndex, targets.length);
       }
@@ -250,11 +251,10 @@ export async function connectInspector(options: InspectorConnectOptions): Promis
       return await initWorkerSession(
         client,
         workerDiscovery,
-        options.workerIndex,
-        options.workerId,
+        { workerIndex: options.workerIndex, workerId: options.workerId },
         targetIndex,
         targets.length,
-        enableDomains,
+        { enableDomains, skipAllPauses },
       );
     });
   } catch (err: unknown) {
@@ -268,14 +268,23 @@ export async function connectInspector(options: InspectorConnectOptions): Promis
   }
 }
 
+interface WorkerSelector {
+  readonly workerIndex: number | undefined;
+  readonly workerId: string | undefined;
+}
+
+interface DomainSetup {
+  readonly enableDomains: boolean;
+  readonly skipAllPauses: boolean;
+}
+
 async function initWorkerSession(
   parent: CdpClient,
   discovery: NodeWorkerDiscovery,
-  workerIndex: number | undefined,
-  workerId: string | undefined,
+  { workerIndex, workerId }: WorkerSelector,
   targetIndex: number,
   targetCount: number,
-  enableDomains: boolean,
+  setup: DomainSetup,
 ): Promise<InspectorSession> {
   if (!discovery.supported) {
     throw new CfInspectorError(
@@ -300,7 +309,7 @@ async function initWorkerSession(
   const session = await initSession(client, workerToInspectorTarget(worker), {
     kind: "worker",
     workerId: worker.workerId,
-  }, enableDomains);
+  }, setup.enableDomains, setup.skipAllPauses);
   return withWorkerMetadata(session, discovery, targetIndex, targetCount, workerIndex, parent);
 }
 
@@ -322,20 +331,20 @@ export async function connectInspectorGroup(
   throwIfConnectAborted(options.signal);
   const parent = await CdpClient.connect({ url: target.webSocketDebuggerUrl, connectTimeoutMs });
   const discovery = new NodeWorkerDiscovery(parent);
+  const skipAllPauses = options.skipAllPauses === true;
   try {
     return await abortableConnectStep(parent, options.signal, async () => {
       // Independent CDP domains: sent together to save a round trip. Workers
       // reported meanwhile are kept by the discovery and attached below.
       const [, main] = await Promise.all([
         discovery.enable(),
-        initSession(parent, target, { kind: "main" }),
+        initSession(parent, target, { kind: "main" }, true, skipAllPauses),
       ]);
       const group = new DynamicInspectorSessionGroup(
         parent,
         discovery,
         main,
-        targetIndex,
-        targets.length,
+        { targetIndex, targetCount: targets.length, skipAllPauses },
       );
       await group.initialize();
       return group;
@@ -361,14 +370,19 @@ class DynamicInspectorSessionGroup implements InspectorSessionGroup {
   private disposed = false;
 
   public readonly workerDiscoverySupported: boolean;
+  public readonly targetIndex: number;
+  public readonly targetCount: number;
+  private readonly skipAllPauses: boolean;
 
   public constructor(
     private readonly parent: CdpClient,
     private readonly discovery: NodeWorkerDiscovery,
     main: InspectorSession,
-    public readonly targetIndex: number,
-    public readonly targetCount: number,
+    placement: { readonly targetIndex: number; readonly targetCount: number; readonly skipAllPauses: boolean },
   ) {
+    this.targetIndex = placement.targetIndex;
+    this.targetCount = placement.targetCount;
+    this.skipAllPauses = placement.skipAllPauses;
     this.workerDiscoverySupported = discovery.supported;
     this.sessions.set("main", main);
     this.detachDiscoveryListeners = [
@@ -476,7 +490,7 @@ class DynamicInspectorSessionGroup implements InspectorSessionGroup {
       const session = await initSession(client, workerToInspectorTarget(worker), {
         kind: "worker",
         workerId: worker.workerId,
-      });
+      }, true, this.skipAllPauses);
       if (this.disposed || this.detachedSessionIds.delete(worker.sessionId)) {
         await session.dispose();
         return;
@@ -572,6 +586,7 @@ async function initSession(
   target: InspectorSession["target"],
   isolate: NonNullable<InspectorSession["isolate"]>,
   enableDomains = true,
+  skipAllPauses = false,
 ): Promise<InspectorSession> {
   const scripts = new Map<string, ScriptInfo>();
   const pauseBuffer: PauseEvent[] = [];
@@ -583,8 +598,11 @@ async function initSession(
     // Independent domains: sent together to save a round trip. Debugger.enable
     // answers after one scriptParsed per loaded script; a large app sends many
     // megabytes, so the request times out only once that stream stalls.
+    // Skipping pauses is set first: V8 keeps it when the domain is enabled, so
+    // no `debugger` statement can stop the target in between.
     await Promise.all([
       client.send("Runtime.enable"),
+      ...(skipAllPauses ? [client.send("Debugger.setSkipAllPauses", { skip: true })] : []),
       client.send("Debugger.enable", {}, { progressEvents: ["Debugger.scriptParsed"] }),
     ]);
   }

@@ -302,6 +302,14 @@ export interface InspectorConnectOptions {
    * script. The connection is closed and the call rejects with `ABORTED`.
    */
   readonly signal?: AbortSignal;
+  /**
+   * Never pause the inspectee on behalf of this connection (default: false),
+   * set before the Debugger domain is enabled. Breakpoint conditions still
+   * run, so non-pausing logpoints keep working, while `debugger` statements,
+   * exceptions, and breakpoints no longer stop the target. Another debugger
+   * client can still pause it.
+   */
+  readonly skipAllPauses?: boolean;
 }
 
 export type CdpMessage =

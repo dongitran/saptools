@@ -57,7 +57,9 @@ export async function handleLog(opts: LogCommandOptions): Promise<void> {
       });
       summary.written = true;
       writeLogSummary(result.stoppedReason, result.emitted, opts.json);
-    }, undefined, signal).catch((error: unknown) => {
+      // A logpoint never pauses, so neither may anything else on its behalf,
+      // such as a `debugger` statement in the application.
+    }, undefined, signal, { skipAllPauses: true }).catch((error: unknown) => {
       // A signal while the tunnel or the connection was still being set up.
       if (summary.written || !isAbortedBy(signal, error)) {
         throw error;

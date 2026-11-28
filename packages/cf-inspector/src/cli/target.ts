@@ -261,11 +261,17 @@ export async function withSession<T>(
   }
 }
 
+export interface SessionConnectOptions {
+  /** See `InspectorConnectOptions.skipAllPauses`. */
+  readonly skipAllPauses?: boolean;
+}
+
 export async function withSessions<T>(
   target: Target,
   fn: (group: InspectorSessionGroup, port: number) => Promise<T>,
   reportProgress?: ProgressReporter,
   signal?: AbortSignal,
+  connectOptions: SessionConnectOptions = {},
 ): Promise<T> {
   const lock = await acquireDebugSessionLock(target);
   try {
@@ -278,14 +284,16 @@ export async function withSessions<T>(
       const autoAttach = target.targetIndex === undefined && target.workerIndex === undefined &&
         target.workerId === undefined && target.mainOnly !== true;
       const abort = signal === undefined ? {} : { signal };
+      const pauses = connectOptions.skipAllPauses === true ? { skipAllPauses: true } : {};
       if (autoAttach) {
-        group = await connectInspectorGroup({ port: tunnel.port, host: tunnel.host, ...abort });
+        group = await connectInspectorGroup({ port: tunnel.port, host: tunnel.host, ...abort, ...pauses });
       } else {
         const session = await connectInspector({
           port: tunnel.port,
           host: tunnel.host,
           ...selectionOptions(target.targetIndex, target.workerIndex, target.workerId),
           ...abort,
+          ...pauses,
         });
         group = singleSessionGroup(session);
       }
