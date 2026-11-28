@@ -173,8 +173,9 @@ export async function resolveSessionKey(
 }
 
 /**
- * Rejects every bad value in a key given beside --session-id, in the order resolveSessionKey
- * reports them, and a scope without an app, as a partial key is refused without --session-id. It
+ * Rejects every bad value in a key given beside --session-id, and a scope without an app, as a
+ * partial key is refused without --session-id. A given app is checked first, as resolveSessionKey
+ * does; without one, the scope's own values are checked before the missing app is reported. It
  * never reads the current cf target: the key selects nothing there, so it must not depend on Cloud
  * Foundry.
  */

@@ -213,6 +213,8 @@ describe("resolveApiEndpoint", () => {
     ["https://h.example#", "https://h.example#"],
     ["https://h.example/?#", "https://h.example?#"],
     ["https://h.example/x#a?b", "https://h.example/<redacted>#<redacted>"],
+    // The first "?" decides, so a "?" inside the fragment does not hide an empty query before it.
+    ["https://h.example?#?", "https://h.example?#<redacted>"],
     ["", ""],
   ])("describes %j for errors as %j", (endpoint, described) => {
     expect(redactApiEndpoint(endpoint)).toBe(described);

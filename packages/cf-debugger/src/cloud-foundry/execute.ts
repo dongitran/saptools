@@ -10,6 +10,7 @@ export const DEFAULT_CF_OPERATION_TIMEOUT_MS = 300_000;
 export const MUTATING_CF_ATTEMPT_TIMEOUT_MS = 180_000;
 const MUTATION_DIAGNOSTIC_RESERVE_MS = 250;
 const REDACTED_ARG = "<redacted>";
+const DIAGNOSTIC_TEXT_LIMIT = 4_096;
 const MAX_RETRY_DELAY_MS = 10_000;
 
 export interface CfRetryStatus {
@@ -107,8 +108,17 @@ export function resolveBin(context: CfExecContext): string {
 }
 
 export function redactSensitiveText(text: string, values: readonly string[]): string {
-  return normalizeSensitiveValues(values)
-    .reduce((current, value) => current.split(value).join(REDACTED_ARG), text);
+  const pattern = sensitiveValuesPattern(values);
+  return pattern === undefined ? text : text.replace(pattern, REDACTED_ARG);
+}
+
+// One pass, longest value first, so no value is matched inside an earlier mask; letter case is
+// ignored because cf may print a user name in another case than the one configured.
+function sensitiveValuesPattern(values: readonly string[]): RegExp | undefined {
+  const normalized = normalizeSensitiveValues(values);
+  return normalized.length === 0
+    ? undefined
+    : new RegExp(normalized.map((value) => value.replace(/[\\^$.*+?()[\]{}|]/gu, "\\$&")).join("|"), "giu");
 }
 
 export function normalizeSensitiveValues(values: readonly string[]): readonly string[] {
@@ -413,13 +423,30 @@ function retryDelayMs(attempt: number): number {
   return Math.min(1000 * (2 ** Math.min(attempt - 1, 10)), MAX_RETRY_DELAY_MS);
 }
 
+/**
+ * Diagnostic text a CLI error carries, bounded to 4096 characters and cut before a surrogate pair
+ * rather than through it. Callers mask it first, so no credential is cut in half and left partly
+ * shown.
+ */
+export function boundDiagnosticText(text: string): string {
+  if (text.length <= DIAGNOSTIC_TEXT_LIMIT) {
+    return text;
+  }
+  const lastKept = text.charCodeAt(DIAGNOSTIC_TEXT_LIMIT - 1);
+  const end = lastKept >= 0xd8_00 && lastKept <= 0xdb_ff
+    ? DIAGNOSTIC_TEXT_LIMIT - 1
+    : DIAGNOSTIC_TEXT_LIMIT;
+  return `${text.slice(0, end)}…`;
+}
+
 function createCfCliError(
   args: readonly string[],
   failure: CfFailureDetails,
   redactionValues: readonly string[],
 ): CfDebuggerError {
-  const stderr = redactSensitiveText(failure.stderr?.trim() ?? "", redactionValues);
-  const fallback = redactSensitiveText(failure.message, redactionValues);
+  // A failing cf command's stderr appears in the message and again as its transport details.
+  const stderr = boundDiagnosticText(redactSensitiveText(failure.stderr?.trim() ?? "", redactionValues));
+  const fallback = boundDiagnosticText(redactSensitiveText(failure.message, redactionValues));
   const detail = stderr.length > 0 ? stderr : fallback;
   return new CfDebuggerError(
     "CF_CLI_FAILED",

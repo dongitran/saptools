@@ -11,7 +11,7 @@ import { readAndPruneActiveSessions, readSessionSnapshot } from "../state.js";
 import type { StateAccessOptions } from "../state.js";
 import type { ActiveSession } from "../types.js";
 
-import { discoverOrphanHomes } from "./doctor-homes.js";
+import { discoverOrphanHomes, hasInvalidStateBackup } from "./doctor-homes.js";
 import { recheckAndRemoveOrphanHome } from "./doctor.js";
 import { tryRemoveOwnedSessionCfHome } from "./session-home.js";
 
@@ -53,15 +53,11 @@ async function cleanupStaleStateTemps(): Promise<void> {
   }
 }
 
-// A repair drops the records it cannot read and keeps the original as a backup; restoring it would
-// claim their homes again, so while one remains only `doctor --cleanup` decides about them.
-async function hasInvalidStateBackup(): Promise<boolean> {
-  const entries = await readdir(saptoolsDir()).catch((): readonly string[] => []);
-  return entries.some((name) => name.startsWith(`${CF_DEBUGGER_STATE_FILENAME}.corrupt-`));
-}
-
 // A prune killed between rewriting the state and deleting a home leaves a credential-bearing home
-// that no record claims; a later prune removes it instead of waiting for `doctor --cleanup`.
+// that no record claims; a later prune removes it instead of waiting for `doctor --cleanup`. While a
+// backup of an invalid state remains, only `doctor --cleanup` decides about such homes: the check
+// runs here and again under the lock before each removal, because the sweep's own snapshot read
+// can be the repair that drops a record.
 async function removeUnclaimedHomes(stateAccess?: StateAccessOptions): Promise<void> {
   if (await hasInvalidStateBackup()) {
     return;
@@ -89,7 +85,9 @@ async function removeUnclaimedHomes(stateAccess?: StateAccessOptions): Promise<v
       // that stays busy ends the sweep, so it never waits once per remaining home; a home that
       // cannot be deleted does not, since homes are tried in name order and it would strand the rest.
       try {
-        await recheckAndRemoveOrphanHome(candidate.sessionId, candidate.path, sweepAccess);
+        await recheckAndRemoveOrphanHome(candidate.sessionId, candidate.path, sweepAccess, {
+          keepWhileInvalidStateBackup: true,
+        });
       } catch {
         return;
       }

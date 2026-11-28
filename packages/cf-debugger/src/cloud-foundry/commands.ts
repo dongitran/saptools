@@ -7,6 +7,7 @@ import {
 import { CfDebuggerError } from "../types.js";
 
 import {
+  boundDiagnosticText,
   type CfExecContext,
   credentialEnvValues,
   executeFileBounded,
@@ -16,7 +17,6 @@ import {
 } from "./execute.js";
 
 const CURRENT_TARGET_TIMEOUT_MS = 30_000;
-const TARGET_FAILURE_DETAIL_LIMIT = 4_096;
 
 function rethrowControlFlowError(error: unknown): void {
   if (
@@ -218,12 +218,15 @@ export async function cfRestartApp(appName: string, context: CfExecContext): Pro
 export async function readCurrentCfTarget(
   options: CurrentCfTargetReadOptions = {},
 ): Promise<CurrentCfTarget | undefined> {
+  // A library caller's env joins the process env, so its credentials are kept out of the child and
+  // masked in the failure text the same way.
+  const env = { ...process.env, ...options.env };
   try {
     const { stdout } = await executeFileBounded(
       options.command ?? process.env["CF_DEBUGGER_CF_BIN"] ?? "cf",
       ["target"],
       {
-        env: { ...withoutCredentialEnv(process.env), ...options.env, CF_COLOR: "false" },
+        env: { ...withoutCredentialEnv(env), CF_COLOR: "false" },
         maxBuffer: 16 * 1024 * 1024,
         timeoutMs: options.timeoutMs ?? CURRENT_TARGET_TIMEOUT_MS,
         ...(options.signal === undefined ? {} : { signal: options.signal }),
@@ -237,18 +240,16 @@ export async function readCurrentCfTarget(
     ) {
       throw new CfDebuggerError("ABORTED", "Current CF target discovery was aborted.");
     }
-    throw new CfDebuggerError("CF_TARGET_FAILED", `cf target failed: ${targetFailureDetail(error)}`);
+    throw new CfDebuggerError("CF_TARGET_FAILED", `cf target failed: ${targetFailureDetail(error, env)}`);
   }
 }
 
-// `cf target` may print whoever is logged in, and its failure text reaches CLI error details, so
-// the credential values this process knows are masked and the text is bounded like other CF output.
-function targetFailureDetail(error: unknown): string {
+// `cf target` may print whoever is logged in on stderr, and its failure text reaches CLI error
+// details, so the credential values this process knows are masked and the text is bounded like
+// other CF output.
+function targetFailureDetail(error: unknown, env: NodeJS.ProcessEnv): string {
   const message = error instanceof Error ? error.message : String(error);
-  const masked = redactSensitiveText(message, credentialEnvValues(process.env));
-  return masked.length <= TARGET_FAILURE_DETAIL_LIMIT
-    ? masked
-    : `${masked.slice(0, TARGET_FAILURE_DETAIL_LIMIT)}…`;
+  return boundDiagnosticText(redactSensitiveText(message, credentialEnvValues(env)));
 }
 
 export function parseCurrentCfTarget(stdout: string): CurrentCfTarget | undefined {

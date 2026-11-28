@@ -38,7 +38,7 @@ vi.mock("../../src/session-state/store.js", () => ({
   inspectSessionHealth: mocks.inspectSessionHealth,
 }));
 
-const { runDoctor } = await import("../../src/debug-session/doctor.js");
+const { recheckAndRemoveOrphanHome, runDoctor } = await import("../../src/debug-session/doctor.js");
 
 function createSession(home: string, overrides: Partial<ActiveSession> = {}): ActiveSession {
   return {
@@ -109,6 +109,22 @@ describe("doctor and garbage collection", () => {
     } finally {
       await chmod(homesRoot, 0o700);
     }
+  });
+
+  it("keeps an orphan home while an invalid-state backup exists, when the caller asks", async () => {
+    // A repair can drop a record between a sweep's snapshot and its recheck; only the backup,
+    // checked under the same lock, still shows that the record existed.
+    const home = join(toolsDir, CF_DEBUGGER_HOMES_DIRNAME, "safe-orphan");
+    await mkdir(home, { recursive: true });
+    await writeFile(join(toolsDir, `${CF_DEBUGGER_STATE_FILENAME}.corrupt-race`), "{", "utf8");
+
+    await expect(
+      recheckAndRemoveOrphanHome("safe-orphan", home, undefined, { keepWhileInvalidStateBackup: true }),
+    ).resolves.toBe("skipped");
+    await expect(access(home)).resolves.toBeUndefined();
+    // doctor --cleanup decides about these homes itself, so without the option the home goes.
+    await expect(recheckAndRemoveOrphanHome("safe-orphan", home)).resolves.toBe("removed");
+    await expectMissing(home);
   });
 
   async function createOrphanAndStrayHomes(): Promise<{ orphanHome: string; strayFile: string }> {

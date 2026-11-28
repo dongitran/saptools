@@ -4,12 +4,22 @@ import { join } from "node:path";
 
 import {
   CF_DEBUGGER_HOMES_DIRNAME,
+  CF_DEBUGGER_STATE_FILENAME,
   isOwnedSessionCfHomeDir,
   saptoolsDir,
 } from "../paths.js";
 import type { ActiveSession } from "../types.js";
 
 import { inspectSessionHomesRoot } from "./session-home.js";
+
+/**
+ * Whether a backup of an invalid state file remains. A repair drops the records it cannot read and
+ * keeps the original as that backup, and restoring it would claim their homes again.
+ */
+export async function hasInvalidStateBackup(): Promise<boolean> {
+  const entries = await readdir(saptoolsDir()).catch((): readonly string[] => []);
+  return entries.some((name) => name.startsWith(`${CF_DEBUGGER_STATE_FILENAME}.corrupt-`));
+}
 
 export interface DoctorHomeCandidate {
   readonly sessionId: string;

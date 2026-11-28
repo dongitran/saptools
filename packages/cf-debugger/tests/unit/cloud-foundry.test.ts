@@ -27,6 +27,7 @@ import {
   runCf,
 } from "../../src/cloud-foundry/execute.js";
 import { createStartupDeadline } from "../../src/debug-session/startup-deadline.js";
+import { CfDebuggerError } from "../../src/types.js";
 
 interface LoggedCommand {
   readonly args: readonly string[];
@@ -77,6 +78,9 @@ switch (args[0]) {
   case "api": {
     if (process.env.CF_DEBUGGER_TEST_FAIL_API === "1") {
       fail("api unavailable");
+    }
+    if (process.env.CF_DEBUGGER_TEST_FAIL_API === "long") {
+      fail("api unavailable " + "y".repeat(200000));
     }
     if (process.env.CF_DEBUGGER_TEST_FAIL_API === "transient-once") {
       const counterPath = join(cfHome, "api-count.txt");
@@ -599,6 +603,24 @@ describe("cloud-foundry command wrappers", () => {
     });
   });
 
+  it("bounds a failing cf command's output in its message and its transport details", async () => {
+    // Both carried the whole stderr, up to the 16 MiB buffer, and the CLI prints both.
+    process.env["CF_DEBUGGER_TEST_FAIL_API"] = "long";
+
+    const failure: unknown = await cfApi("https://api.example.com", context).then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+
+    expect(failure).toMatchObject({ code: "CF_CLI_FAILED" });
+    const message = failure instanceof Error ? failure.message : "";
+    expect(message).toContain("api unavailable");
+    expect(message.length).toBeLessThan(4_200);
+    expect(message.endsWith("…")).toBe(true);
+    const stderr = failure instanceof CfDebuggerError ? failure.stderr ?? "" : "";
+    expect(stderr.length).toBe(4_097);
+  });
+
   it("preserves caller abort errors through CF command wrappers", async () => {
     const controller = new AbortController();
     controller.abort();
@@ -730,13 +752,25 @@ describe("cf child process environment", () => {
     await writeFile(script, [
       "#!/usr/bin/env node",
       "process.stderr.write(\"FAILED target for target-sentinel@example.com / target-sentinel-pw\\n\");",
-      "process.stderr.write(\"x\".repeat(100000));",
+      // cf may print the user name in another letter case than the one the user typed.
+      "process.stderr.write(\"user: TARGET-SENTINEL@EXAMPLE.COM cf-user-sentinel cf-pass-sentinel\\n\");",
+      // Repeated so that the cut falls inside an occurrence, which must already be masked by then.
+      "process.stderr.write(\"Qz9-lower-name-Qz9\".repeat(1000));",
       "process.exit(1);",
     ].join("\n"));
     await chmod(script, 0o755);
-    const saved = { email: process.env["SAP_EMAIL"], password: process.env["SAP_PASSWORD"] };
-    process.env["SAP_EMAIL"] = "target-sentinel@example.com";
-    process.env["SAP_PASSWORD"] = "target-sentinel-pw";
+    const credentials = {
+      SAP_EMAIL: "target-sentinel@example.com",
+      SAP_PASSWORD: "target-sentinel-pw",
+      CF_USERNAME: "cf-user-sentinel",
+      CF_PASSWORD: "cf-pass-sentinel",
+      // Environment names are case-insensitive on Windows.
+      cf_password: "Qz9-lower-name-Qz9",
+    };
+    const saved = Object.fromEntries(
+      Object.keys(credentials).map((name) => [name, process.env[name]] as const),
+    );
+    Object.assign(process.env, credentials);
     try {
       const failure: unknown = await readCurrentCfTarget({ command: script }).then(
         () => undefined,
@@ -745,16 +779,46 @@ describe("cf child process environment", () => {
       expect(failure).toMatchObject({ code: "CF_TARGET_FAILED" });
       const message = failure instanceof Error ? failure.message : "";
       expect(message).toContain("FAILED target for <redacted> / <redacted>");
-      expect(message).not.toContain("target-sentinel");
-      expect(message.length).toBeLessThan(5_000);
+      expect(message).toContain("user: <redacted> <redacted> <redacted>");
+      expect(message.toLowerCase()).not.toMatch(/sentinel|qz9/);
+      // Exactly 4096 characters of detail, then the cut mark, inside a mask rather than a credential.
+      expect(message).toHaveLength("cf target failed: ".length + 4_096 + 1);
+      expect(message).toMatch(/(?:<[a-z]*|>)…$/);
     } finally {
-      for (const [name, value] of [["SAP_EMAIL", saved.email], ["SAP_PASSWORD", saved.password]] as const) {
+      for (const [name, value] of Object.entries(saved)) {
         if (value === undefined) {
           Reflect.deleteProperty(process.env, name);
         } else {
           process.env[name] = value;
         }
       }
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps credentials a library caller passes in env out of the cf target child and its error", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "cf-debugger-target-lib-env-"));
+    const logPath = join(dir, "env.log");
+    const script = join(dir, "fake-cf.mjs");
+    await writeFile(script, [
+      "#!/usr/bin/env node",
+      "import { writeFileSync } from \"node:fs\";",
+      `writeFileSync(${JSON.stringify(logPath)}, JSON.stringify(["SAP_PASSWORD", "CF_PASSWORD"]` +
+        ".filter((name) => process.env[name] !== undefined)));",
+      "process.stderr.write(\"FAILED with lib-only-secret-1 and lib-only-secret-2\\n\");",
+      "process.exit(1);",
+    ].join("\n"));
+    await chmod(script, 0o755);
+    try {
+      const failure: unknown = await readCurrentCfTarget({
+        command: script,
+        env: { SAP_PASSWORD: "lib-only-secret-1", CF_PASSWORD: "lib-only-secret-2" },
+      }).then(() => undefined, (error: unknown) => error);
+      expect(JSON.parse(await readFile(logPath, "utf8"))).toEqual([]);
+      const message = failure instanceof Error ? failure.message : "";
+      expect(message).toContain("FAILED with <redacted> and <redacted>");
+      expect(message).not.toContain("lib-only-secret");
+    } finally {
       await rm(dir, { recursive: true, force: true });
     }
   });

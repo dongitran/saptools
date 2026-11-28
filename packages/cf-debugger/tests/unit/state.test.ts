@@ -22,6 +22,7 @@ import {
   stopAllDebuggers,
   stopDebugger,
 } from "../../src/debug-session/sessions.js";
+import { withFileLock } from "../../src/lock.js";
 import * as paths from "../../src/paths.js";
 import { decodeSession } from "../../src/session-state/decoder.js";
 import * as health from "../../src/session-state/health.js";
@@ -233,6 +234,33 @@ describe("state management", () => {
       sessionWithRemotePid,
       { ...key, nodePid: 9876 },
     )).toBe(false);
+  });
+
+  it("waits for the state lock only as long as a snapshot read is told", async () => {
+    // The unclaimed-home sweep relies on this bound; the default wait is ten seconds.
+    let markAcquired = (): void => undefined;
+    const acquired = new Promise<void>((resolve) => {
+      markAcquired = resolve;
+    });
+    let release = (): void => undefined;
+    const released = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const holder = withFileLock(paths.stateLockPath(), async (): Promise<void> => {
+      markAcquired();
+      await released;
+    });
+    await acquired;
+    try {
+      const started = Date.now();
+      await expect(readSessionSnapshot({ timeoutMs: 50 })).rejects.toMatchObject({
+        code: "STATE_LOCK_TIMEOUT",
+      });
+      expect(Date.now() - started).toBeLessThan(2_000);
+    } finally {
+      release();
+      await holder;
+    }
   });
 
   it("matchesKey compares API endpoints in their canonical form", () => {

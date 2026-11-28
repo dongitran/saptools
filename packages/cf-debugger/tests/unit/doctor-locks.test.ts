@@ -5,7 +5,7 @@ import nodeProcess from "node:process";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { CF_DEBUGGER_LOCK_FILENAME } from "../../src/paths.js";
+import { CF_DEBUGGER_HOMES_DIRNAME, CF_DEBUGGER_LOCK_FILENAME } from "../../src/paths.js";
 
 const mocks = vi.hoisted(() => ({
   inspectListeningProcesses: vi.fn(),
@@ -29,7 +29,7 @@ vi.mock("../../src/debug-session/process-identity.js", () => ({
   readProcessIdentity: mocks.readProcessIdentity,
 }));
 
-const { runDoctor } = await import("../../src/debug-session/doctor.js");
+const { recheckAndRemoveOrphanHome, runDoctor } = await import("../../src/debug-session/doctor.js");
 
 const HOUR_MS = 60 * 60 * 1_000;
 const OWNER_PID = 41_101;
@@ -102,6 +102,21 @@ describe("doctor state-lock cleanup eligibility", () => {
       process.env["HOME"] = originalHome;
     }
     await rm(tempHome, { recursive: true, force: true });
+  });
+
+  it("gives up an orphan-home recheck within the lock wait it is given, leaving the home", async () => {
+    // The unclaimed-home sweep passes a one-second wait; losing it would cost ten seconds per home.
+    stubPidProbe("alive");
+    await writeLock(LOCK_NAME, lockOwner(), 0);
+    const home = join(toolsDir, CF_DEBUGGER_HOMES_DIRNAME, "safe-orphan");
+    await mkdir(home, { recursive: true });
+
+    const started = Date.now();
+    await expect(recheckAndRemoveOrphanHome("safe-orphan", home, { timeoutMs: 50 }))
+      .rejects.toMatchObject({ code: "STATE_LOCK_TIMEOUT" });
+
+    expect(Date.now() - started).toBeLessThan(2_000);
+    await expect(exists(home)).resolves.toBe(true);
   });
 
   it("keeps a lock younger than one hour without probing its owner", async () => {

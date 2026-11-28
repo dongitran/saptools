@@ -146,10 +146,10 @@ endpoint. An accepted endpoint is recorded, compared, and passed to `cf api` in
 one canonical spelling, so letter case, a default `:443` port, `https:/` with
 one slash, a percent-encoded host, a root dot after the host name, a trailing
 slash, or any other spelling that a WHATWG URL parser reads as the same https
-host does not make a second session for the same app. `stop` and
-`status` check their `--api-endpoint` the same way; a session recorded by an
-older version under an endpoint this rejects is still selected by
-`--session-id`, by its key without `--api-endpoint`, or by `stop --all`.
+host does not make a second session for the same app. `stop` and `status`
+check their `--api-endpoint` the same way; a session recorded by an older
+version under an endpoint this rejects is still selected by `--session-id`, by
+its key without `--api-endpoint`, or by `stop --all`.
 
 Even with permission, a restart occurs only when all of these are true:
 
@@ -244,20 +244,20 @@ that cannot be inspected remains explicit rather than being guessed. Like
 `start`, `list` and `status` remove the owned, credential-bearing `CF_HOME` of
 each record they prune, any owned `CF_HOME` that no record from any host claims
 once it is ten minutes old (left by an interrupted prune), and state and lock
-temp files older than a day. Each unclaimed home is checked again under the state
-lock right before its removal. Every lock wait of this sweep lasts at most a
-second; a lock that stays busy leaves the remaining homes for a later run, and a
-home that cannot be deleted is skipped.
-While a backup of an invalid state file (`*.corrupt-*`) remains, unclaimed homes
-are left to `doctor --cleanup`, because restoring that backup would claim them
-again.
+temp files older than a day. Each unclaimed home is checked again under the
+state lock right before its removal. Every lock wait of this sweep lasts at most
+a second; a lock that stays busy leaves the remaining homes for a later run, and
+a home that cannot be deleted is skipped. While a backup of an invalid state
+file (`*.corrupt-*`) remains, unclaimed homes are left to `doctor --cleanup`,
+because restoring that backup would claim them again; the sweep checks for one
+again under the lock before each removal.
 
 `status` prints `null` only when no exact session matches. Ambiguity is a coded
 `SESSION_AMBIGUOUS` failure; refine with session ID, API endpoint, or Node PID.
 A key given beside `--session-id` selects nothing. `status` and `stop` still
-reject a bad value in it (an empty `--app` or `--process`, a padded or empty
-scope option, a non-integer `--instance` or `--node-pid`) and a scope without
-`--app`, but never read the current `cf target` to complete it.
+reject a bad value in it (an empty `--app`, a padded or empty scope option, an
+invalid `--instance`, `--node-pid` or `--process`) and a scope without `--app`,
+but never read the current `cf target` to complete it.
 
 ### `doctor`
 
@@ -405,11 +405,14 @@ and `CF_PASSWORD` in its environment. An API endpoint shown in an error, whether
 from `--api-endpoint` or from the current `cf target`, keeps at most its scheme and
 host. A value containing `@` keeps only its scheme, and one that does not parse as a
 URL with a host is not shown at all, so embedded credentials or tokens never reach
-the error. CF command and tunnel diagnostics are bounded, and the `SAP_EMAIL`
-and `SAP_PASSWORD` values are masked in them before they reach errors or verbose
-output. SSH output is withheld entirely when such a value is longer than 4 KiB or
-contains a line break, so it cannot be masked reliably. Any other text a `cf`
-command or the tunnel prints is shown as it is, within those bounds.
+the error. CF command and tunnel diagnostics are bounded (a failing `cf`
+command's error, including a failed `cf target` read, keeps at most 4096
+characters of its output), and the `SAP_EMAIL` and `SAP_PASSWORD` values (and
+those of `CF_USERNAME` and `CF_PASSWORD`) are masked in them, in any letter
+case, before they reach errors or verbose output. SSH output is withheld
+entirely when such a value is longer than 4 KiB or contains a line break, so it
+cannot be masked reliably. Any other text a `cf` command or the tunnel prints is
+shown as it is, within those bounds.
 `CF_COLOR=false` is forced so ANSI escapes cannot corrupt output parsing.
 
 ## Environment variables

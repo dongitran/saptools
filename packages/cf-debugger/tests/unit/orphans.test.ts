@@ -42,6 +42,9 @@ vi.mock("../../src/state.js", () => ({
 
 const { pruneAndCleanupOrphans } = await import("../../src/debug-session/orphans.js");
 
+// The sweep asks every locked recheck to leave the home while a backup of an invalid state remains.
+const KEEP_WHILE_BACKUP = { keepWhileInvalidStateBackup: true };
+
 function createSession(tempDir: string, overrides: Partial<ActiveSession> = {}): ActiveSession {
   return {
     sessionId: "session-a",
@@ -109,7 +112,7 @@ describe("orphan CF home cleanup", () => {
     // The sweep is opportunistic, so a busy lock costs it at most a second, for its own snapshot
     // read as well.
     expect(mocks.recheckAndRemoveOrphanHome.mock.calls).toEqual([
-      ["unclaimed-old", unclaimedOld, { timeoutMs: 1_000 }],
+      ["unclaimed-old", unclaimedOld, { timeoutMs: 1_000 }, KEEP_WHILE_BACKUP],
     ]);
     expect(mocks.readSessionSnapshot).toHaveBeenCalledWith({ timeoutMs: 1_000 });
   });
@@ -135,7 +138,7 @@ describe("orphan CF home cleanup", () => {
 
     const recheckAccess = { signal: deadline.signal, timeoutMs: 1_000 };
     expect(mocks.recheckAndRemoveOrphanHome.mock.calls).toEqual([
-      ["unclaimed-a", join(homesRoot, "unclaimed-a"), recheckAccess],
+      ["unclaimed-a", join(homesRoot, "unclaimed-a"), recheckAccess, KEEP_WHILE_BACKUP],
     ]);
     expect(mocks.readSessionSnapshot).toHaveBeenCalledWith(recheckAccess);
   });
@@ -156,7 +159,7 @@ describe("orphan CF home cleanup", () => {
 
     // A caller's shorter wait is kept.
     expect(mocks.recheckAndRemoveOrphanHome.mock.calls).toEqual([
-      ["unclaimed-a", join(homesRoot, "unclaimed-a"), { timeoutMs: 300 }],
+      ["unclaimed-a", join(homesRoot, "unclaimed-a"), { timeoutMs: 300 }, KEEP_WHILE_BACKUP],
     ]);
   });
 
