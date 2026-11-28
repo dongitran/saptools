@@ -106,7 +106,31 @@ describe("orphan CF home cleanup", () => {
 
     // Only the old unclaimed home goes to doctor's locked recheck; a session writes its record
     // before its home, but a new unclaimed home may still be registering.
-    expect(mocks.cleanupOrphanHome.mock.calls).toEqual([["unclaimed-old", unclaimedOld]]);
+    expect(mocks.cleanupOrphanHome.mock.calls).toEqual([["unclaimed-old", unclaimedOld, undefined]]);
+  });
+
+  it("gives each locked recheck the caller's deadline and stops once it is aborted", async (): Promise<void> => {
+    // start passes its startup deadline; a lock held elsewhere must not outlast it once per home.
+    const homesRoot = join(tempDir, "cf-debugger-homes-v2");
+    const elevenMinutesAgo = new Date(Date.now() - 11 * 60 * 1_000);
+    for (const name of ["unclaimed-a", "unclaimed-b"]) {
+      await mkdir(join(homesRoot, name, ".cf"), { recursive: true });
+      await utimes(join(homesRoot, name), elevenMinutesAgo, elevenMinutesAgo);
+    }
+    mocks.isOwnedSessionCfHomeDir.mockReturnValue(true);
+    mocks.readAndPruneActiveSessions.mockResolvedValue({ sessions: [], removed: [] });
+    const deadline = new AbortController();
+    const stateAccess = { signal: deadline.signal, timeoutMs: 1_234 };
+    mocks.cleanupOrphanHome.mockImplementation(async (): Promise<string> => {
+      deadline.abort();
+      return "skipped";
+    });
+
+    await pruneAndCleanupOrphans(stateAccess);
+
+    expect(mocks.cleanupOrphanHome.mock.calls).toEqual([
+      ["unclaimed-a", join(homesRoot, "unclaimed-a"), stateAccess],
+    ]);
   });
 
   it("leaves unclaimed homes to doctor while a backup of an invalid state remains", async (): Promise<void> => {

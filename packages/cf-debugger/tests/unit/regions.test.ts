@@ -230,6 +230,17 @@ describe("resolveApiEndpoint", () => {
     expect(canonicalApiEndpoint(endpoint)).toBe(canonical);
   });
 
+  it("strips trailing slashes in linear time, whatever a library caller passes", () => {
+    // A backtracking /\/+$/ takes seconds on this input (polynomial ReDoS).
+    const slashes = "/".repeat(200_000);
+    const started = performance.now();
+    expect(canonicalApiEndpoint(`${slashes}x`)).toBe(`${slashes}x`);
+    expect(canonicalApiEndpoint(`https://api.example.com${slashes}x`))
+      .toBe(`https://api.example.com${slashes}x`);
+    expect(canonicalApiEndpoint(`https://api.example.com/x${slashes}`)).toBe("https://api.example.com/x");
+    expect(performance.now() - started).toBeLessThan(1_000);
+  });
+
   it("returns an accepted override in the canonical form the cf CLI receives", () => {
     // The checks above read the value as a WHATWG URL; cf must not get a spelling it reads otherwise.
     expect(validateApiEndpointOverride("HTTPS://API.cf.private.example.com:443/")).toBe(

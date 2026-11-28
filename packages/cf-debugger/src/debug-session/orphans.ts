@@ -67,6 +67,10 @@ async function removeUnclaimedHomes(stateAccess?: StateAccessOptions): Promise<v
   const { candidates } = await discoverOrphanHomes(await readSessionSnapshot(stateAccess));
   const now = Date.now();
   for (const candidate of candidates) {
+    // start passes its startup deadline: once it is over, the remaining homes wait for a later run.
+    if (stateAccess?.signal?.aborted === true) {
+      return;
+    }
     if (!candidate.cleanupEligible) {
       continue;
     }
@@ -74,7 +78,7 @@ async function removeUnclaimedHomes(stateAccess?: StateAccessOptions): Promise<v
     if (mtimeMs !== undefined && now - mtimeMs >= UNCLAIMED_HOME_GRACE_MS) {
       // As in doctor, the claim is checked again under the state lock right before the removal,
       // so neither a stale snapshot nor clock skew between hosts can remove a claimed home.
-      await cleanupOrphanHome(candidate.sessionId, candidate.path);
+      await cleanupOrphanHome(candidate.sessionId, candidate.path, stateAccess);
     }
   }
 }

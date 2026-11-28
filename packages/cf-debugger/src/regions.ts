@@ -99,12 +99,21 @@ function parseHierarchicalUrl(raw: string): URL | undefined {
 export function canonicalApiEndpoint(endpoint: string): string {
   const parsed = parseHierarchicalUrl(endpoint);
   if (parsed === undefined) {
-    return endpoint.trim().replace(/\/+$/, "").toLowerCase();
+    return withoutTrailingSlashes(endpoint.trim()).toLowerCase();
   }
   const hostname = parsed.hostname.length > 1 ? parsed.hostname.replace(/\.$/, "") : parsed.hostname;
   const host = parsed.port === "" ? hostname : `${hostname}:${parsed.port}`;
-  const path = parsed.pathname.replace(/\/+$/, "");
+  const path = withoutTrailingSlashes(parsed.pathname);
   return `${parsed.protocol}//${host}${path}${parsed.search}${parsed.hash}`;
+}
+
+// A scan from the end instead of /\/+$/, which backtracks quadratically on long runs of "/".
+function withoutTrailingSlashes(value: string): string {
+  let end = value.length;
+  while (end > 0 && value[end - 1] === "/") {
+    end -= 1;
+  }
+  return value.slice(0, end);
 }
 
 function schemeLabel(parsed: URL): string {
