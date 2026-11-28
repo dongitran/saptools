@@ -1267,6 +1267,8 @@ test("Explicit empty or padded --region, --org and --space values fail before an
     ],
     [["status", "--session-id", "any-session", "--instance", "abc"], "--instance must be an integer."],
     [["stop", "--session-id", "any-session", "--node-pid", "abc"], "--node-pid must be an integer."],
+    // Without --app or --session-id, stop still checks every key option it is given.
+    [["stop", "--instance", "abc"], "--instance must be an integer."],
   ];
 
   try {
@@ -1398,14 +1400,15 @@ test("A stop that cannot delete the session's credential-bearing home exits 70",
     const stop = await runCliCommand(env, ["stop", ...TARGET_ARGS]);
     expect(stop.code, stop.stderr).toBe(70);
     expect(stop.stderr).toContain("could not be deleted");
-    await waitForCliExitWithin(session.child, 10_000);
+    // The start whose session another terminal stopped reports the same incomplete cleanup.
+    expect((await waitForCliExitWithin(session.child, 10_000)).code).toBe(70);
 
     // stop --all reports the same incomplete cleanup, although no entry failed.
     session = await startCli(env, ["start", ...TARGET_ARGS, "--port", port.toString()], 10_000);
     const stopAll = await runCliCommand(env, ["stop", "--all"]);
     expect(stopAll.code, stopAll.stderr).toBe(70);
     expect(stopAll.stdout).toContain("Stop summary: 1 stopped, 0 forced, 0 stale, 0 pending, 0 failed.");
-    await waitForCliExitWithin(session.child, 10_000);
+    expect((await waitForCliExitWithin(session.child, 10_000)).code).toBe(70);
   } finally {
     for (const sessionHome of await readdir(homesRoot).catch(() => [])) {
       await chmod(join(homesRoot, sessionHome, "locked"), 0o700).catch(() => undefined);

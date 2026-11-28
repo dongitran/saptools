@@ -12,7 +12,7 @@ import type { StateAccessOptions } from "../state.js";
 import type { ActiveSession } from "../types.js";
 
 import { discoverOrphanHomes } from "./doctor-homes.js";
-import { cleanupOrphanHome } from "./doctor.js";
+import { recheckAndRemoveOrphanHome } from "./doctor.js";
 import { tryRemoveOwnedSessionCfHome } from "./session-home.js";
 
 const STALE_TEMP_AGE_MS = 24 * 60 * 60 * 1_000;
@@ -66,11 +66,13 @@ async function removeUnclaimedHomes(stateAccess?: StateAccessOptions): Promise<v
   if (await hasInvalidStateBackup()) {
     return;
   }
-  const { candidates } = await discoverOrphanHomes(await readSessionSnapshot(stateAccess));
-  const recheckAccess: StateAccessOptions = {
+  // Every lock wait of the sweep, its snapshot read included, keeps the caller's signal but is
+  // capped, so a busy lock costs list or status at most a second per wait.
+  const sweepAccess: StateAccessOptions = {
     ...(stateAccess?.signal === undefined ? {} : { signal: stateAccess.signal }),
     timeoutMs: Math.min(stateAccess?.timeoutMs ?? SWEEP_LOCK_WAIT_MS, SWEEP_LOCK_WAIT_MS),
   };
+  const { candidates } = await discoverOrphanHomes(await readSessionSnapshot(sweepAccess));
   const now = Date.now();
   for (const candidate of candidates) {
     // start passes its startup deadline: once it is over, the remaining homes wait for a later run.
@@ -83,10 +85,12 @@ async function removeUnclaimedHomes(stateAccess?: StateAccessOptions): Promise<v
     const mtimeMs = await modifiedAt(candidate.path);
     if (mtimeMs !== undefined && now - mtimeMs >= UNCLAIMED_HOME_GRACE_MS) {
       // As in doctor, the claim is checked again under the state lock right before the removal,
-      // so neither a stale snapshot nor clock skew between hosts can remove a claimed home. A busy
-      // lock or an undeletable home ends the sweep, so it never waits once per remaining home.
-      const status = await cleanupOrphanHome(candidate.sessionId, candidate.path, recheckAccess);
-      if (status === "failed") {
+      // so neither a stale snapshot nor clock skew between hosts can remove a claimed home. A lock
+      // that stays busy ends the sweep, so it never waits once per remaining home; a home that
+      // cannot be deleted does not, since homes are tried in name order and it would strand the rest.
+      try {
+        await recheckAndRemoveOrphanHome(candidate.sessionId, candidate.path, sweepAccess);
+      } catch {
         return;
       }
     }

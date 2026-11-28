@@ -208,6 +208,11 @@ describe("resolveApiEndpoint", () => {
     ["user:pw@host.example", "<redacted>"],
     ["not-a-url", "<redacted>"],
     ["secret://h.example", "<redacted>://h.example"],
+    // An empty query or fragment carries nothing, so its bare mark shows why the value is rejected.
+    ["https://h.example/?", "https://h.example?"],
+    ["https://h.example#", "https://h.example#"],
+    ["https://h.example/?#", "https://h.example?#"],
+    ["https://h.example/x#a?b", "https://h.example/<redacted>#<redacted>"],
     ["", ""],
   ])("describes %j for errors as %j", (endpoint, described) => {
     expect(redactApiEndpoint(endpoint)).toBe(described);

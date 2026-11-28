@@ -2,25 +2,38 @@
 
 ## Unreleased
 
-This patch closes the gaps found by independent verification of the published 0.3.3 package.
+This patch closes the gaps found by independent verification of the published 0.3.3 package. One
+fix changes observable behavior; its bullet is marked **Behavior change**.
 
+- **A failed `cf target` read no longer repeats credentials.** Its error text, which `start`,
+  `stop` and `status` print when they read the current target, carried whatever `cf target`
+  printed, unmasked and unbounded. The values of `SAP_EMAIL`, `SAP_PASSWORD`, `CF_USERNAME` and
+  `CF_PASSWORD` are now masked in it, and it is capped at 4 KiB.
 - **`list` and `status` no longer wait ten seconds per leftover home while the state lock is
-  busy.** The unclaimed-home sweep waits at most a second for the lock on each recheck, and the
-  first recheck that cannot finish ends the sweep, leaving the rest for a later run. Before, a lock
-  held elsewhere during the sweep cost ten seconds for every remaining old home. `start` was
-  already bounded by its startup deadline.
-- **A key beside `--session-id` is checked without Cloud Foundry.** `stop --session-id` and
-  `status --session-id` check the key options given with it (`--app`, `--instance`, `--node-pid`,
-  `--process`, and the scope options) as they check any key, and no longer read the current
-  `cf target` to complete a key that selects nothing. Before, a non-integer `--instance` or
-  `--node-pid` without `--app` was silently ignored. `status --session-id <id> --app <app>`
-  failed with `CF_TARGET_FAILED` when no target was set, and `stop` did the same.
+  busy.** Every lock wait of the unclaimed-home sweep, its snapshot read included, now lasts at
+  most a second. A lock that stays busy ends the sweep and leaves the rest for a later run; a home
+  that cannot be deleted is skipped, so it never strands the homes after it. Before, a lock held
+  elsewhere during the sweep cost ten seconds for the snapshot and again for every remaining old
+  home. `start` was already bounded by its startup deadline.
+- **Behavior change: a key beside `--session-id` is checked without Cloud Foundry, and any key is
+  checked in full.**
+  - `stop --session-id` and `status --session-id` reject a bad value in the key options given with
+    them, in the order a key is checked anywhere else, and a scope without `--app`.
+  - They no longer read the current `cf target` to complete a key that selects nothing. Before,
+    `status --session-id <id> --app <app>` and the same `stop` failed with `CF_TARGET_FAILED` when
+    no target was set, or with the borrow refusal when the target was on another landscape.
+  - A non-integer `--instance` or `--node-pid`, or an empty `--process`, given without `--app` now
+    fails with `UNSAFE_INPUT` instead of being ignored. That applies beside `--session-id`, where
+    `stop --session-id <id> --instance abc` used to stop the session anyway, and to a plain `stop`,
+    which reported `SESSION_NOT_FOUND`.
 - **An empty query or fragment in `--api-endpoint` is rejected** (`https://host/?`,
-  `https://host#`), as a non-empty one already was.
+  `https://host#`), as a non-empty one already was. The rejected value is echoed with its bare
+  `?` or `#`, so the message shows what is wrong.
 - The README states which values CF and tunnel diagnostics mask (those of `SAP_EMAIL` and
-  `SAP_PASSWORD`), lists every endpoint spelling that compares equal, and gives the exit status of
-  `start` after another terminal's `stop` when cleanup is incomplete. The `stop` and `status`
-  help describes `--api-endpoint` as checked and compared in canonical form.
+  `SAP_PASSWORD`) and when SSH output is withheld instead. It lists the endpoint spellings that
+  compare equal, and gives the exit status of `start` after another terminal's `stop` when cleanup
+  is incomplete. The `stop` and `status` help describes `--api-endpoint` as checked and compared in
+  canonical form.
 
 ## 0.3.3 — 2026-11-28
 

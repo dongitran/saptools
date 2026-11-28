@@ -723,6 +723,42 @@ describe("cf child process environment", () => {
     }
   });
 
+  it("masks credentials in a failed current-target read and bounds its text", async () => {
+    // cf target may print whoever is logged in; its failure text reaches the CLI's error details.
+    const dir = await mkdtemp(join(tmpdir(), "cf-debugger-target-fail-"));
+    const script = join(dir, "fake-cf.mjs");
+    await writeFile(script, [
+      "#!/usr/bin/env node",
+      "process.stderr.write(\"FAILED target for target-sentinel@example.com / target-sentinel-pw\\n\");",
+      "process.stderr.write(\"x\".repeat(100000));",
+      "process.exit(1);",
+    ].join("\n"));
+    await chmod(script, 0o755);
+    const saved = { email: process.env["SAP_EMAIL"], password: process.env["SAP_PASSWORD"] };
+    process.env["SAP_EMAIL"] = "target-sentinel@example.com";
+    process.env["SAP_PASSWORD"] = "target-sentinel-pw";
+    try {
+      const failure: unknown = await readCurrentCfTarget({ command: script }).then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+      expect(failure).toMatchObject({ code: "CF_TARGET_FAILED" });
+      const message = failure instanceof Error ? failure.message : "";
+      expect(message).toContain("FAILED target for <redacted> / <redacted>");
+      expect(message).not.toContain("target-sentinel");
+      expect(message.length).toBeLessThan(5_000);
+    } finally {
+      for (const [name, value] of [["SAP_EMAIL", saved.email], ["SAP_PASSWORD", saved.password]] as const) {
+        if (value === undefined) {
+          Reflect.deleteProperty(process.env, name);
+        } else {
+          process.env[name] = value;
+        }
+      }
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   it("still hands cf auth its credentials explicitly through the environment", async () => {
     const dir = await mkdtemp(join(tmpdir(), "cf-debugger-auth-env-"));
     const logPath = join(dir, "env.log");

@@ -8,12 +8,15 @@ import { CfDebuggerError } from "../types.js";
 
 import {
   type CfExecContext,
+  credentialEnvValues,
   executeFileBounded,
+  redactSensitiveText,
   runCf,
   withoutCredentialEnv,
 } from "./execute.js";
 
 const CURRENT_TARGET_TIMEOUT_MS = 30_000;
+const TARGET_FAILURE_DETAIL_LIMIT = 4_096;
 
 function rethrowControlFlowError(error: unknown): void {
   if (
@@ -234,9 +237,18 @@ export async function readCurrentCfTarget(
     ) {
       throw new CfDebuggerError("ABORTED", "Current CF target discovery was aborted.");
     }
-    const message = error instanceof Error ? error.message : String(error);
-    throw new CfDebuggerError("CF_TARGET_FAILED", `cf target failed: ${message}`);
+    throw new CfDebuggerError("CF_TARGET_FAILED", `cf target failed: ${targetFailureDetail(error)}`);
   }
+}
+
+// `cf target` may print whoever is logged in, and its failure text reaches CLI error details, so
+// the credential values this process knows are masked and the text is bounded like other CF output.
+function targetFailureDetail(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error);
+  const masked = redactSensitiveText(message, credentialEnvValues(process.env));
+  return masked.length <= TARGET_FAILURE_DETAIL_LIMIT
+    ? masked
+    : `${masked.slice(0, TARGET_FAILURE_DETAIL_LIMIT)}…`;
 }
 
 export function parseCurrentCfTarget(stdout: string): CurrentCfTarget | undefined {

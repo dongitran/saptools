@@ -83,6 +83,14 @@ const CREDENTIAL_ENV_NAMES: ReadonlySet<string> = new Set([
   "CF_PASSWORD",
 ]);
 
+/** The values of the credential variables in env, which no diagnostic may repeat. */
+export function credentialEnvValues(env: NodeJS.ProcessEnv): readonly string[] {
+  return Object.entries(env).flatMap(([name, value]) =>
+    CREDENTIAL_ENV_NAMES.has(name.toUpperCase()) && value !== undefined && value.length > 0
+      ? [value]
+      : []);
+}
+
 export function withoutCredentialEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   return Object.fromEntries(
     // Environment names are case-insensitive on Windows.

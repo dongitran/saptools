@@ -252,28 +252,36 @@ async function findOrphanHomes(
   return { findings, warnings: discovery.warnings };
 }
 
-export async function cleanupOrphanHome(
+/**
+ * Removes an orphan home once the state, read again under its lock, still does not claim it. A
+ * home that cannot be deleted is "failed"; a lock that cannot be taken throws.
+ */
+export async function recheckAndRemoveOrphanHome(
   sessionId: string,
   path: string,
   stateAccess?: StateAccessOptions,
 ): Promise<DoctorCleanupStatus> {
+  return await withFileLock(
+    stateLockPath(),
+    async (): Promise<DoctorCleanupStatus> => {
+      const current = await readDoctorState();
+      if (
+        !current.homeCleanupSafe ||
+        current.state.sessions.some((session) => session.sessionId === sessionId)
+      ) {
+        return "skipped";
+      }
+      return await tryRemoveOwnedSessionCfHome(sessionId, path)
+        ? "removed"
+        : "failed";
+    },
+    stateAccess,
+  );
+}
+
+async function cleanupOrphanHome(sessionId: string, path: string): Promise<DoctorCleanupStatus> {
   try {
-    return await withFileLock(
-      stateLockPath(),
-      async (): Promise<DoctorCleanupStatus> => {
-        const current = await readDoctorState();
-        if (
-          !current.homeCleanupSafe ||
-          current.state.sessions.some((session) => session.sessionId === sessionId)
-        ) {
-          return "skipped";
-        }
-        return await tryRemoveOwnedSessionCfHome(sessionId, path)
-          ? "removed"
-          : "failed";
-      },
-      stateAccess,
-    );
+    return await recheckAndRemoveOrphanHome(sessionId, path);
   } catch {
     return "failed";
   }
