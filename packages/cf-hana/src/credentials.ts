@@ -280,6 +280,15 @@ function bindingLabels(bindings: readonly HanaBinding[]): string {
   return bindings.map((binding, index) => binding.name ?? `#${String(index)}`).join(", ");
 }
 
+/** `0 name (schema S), 1 unnamed (schema T)`: what tells same-app bindings apart. */
+function bindingsByIndex(bindings: readonly HanaBinding[]): string {
+  return bindings
+    .map((binding, index) =>
+      `${String(index)} ${binding.name ?? "unnamed"} (schema ${binding.credentials.schema})`,
+    )
+    .join(", ");
+}
+
 function validIndexRange(bindings: readonly HanaBinding[]): string {
   const last = bindings.length - 1;
   return last <= 0 ? "0" : `0-${String(last)}`;
@@ -321,7 +330,7 @@ export function selectBinding(
       "AMBIGUOUS_BINDING",
       `App has multiple HANA bindings (${bindingLabels(bindings)}); ` +
         "choose one with --binding <name> or --binding-index <n> " +
-        "(bindingName or bindingIndex in the API)",
+        `(bindingName or bindingIndex in the API); by index: ${bindingsByIndex(bindings)}`,
     );
   }
   return first;

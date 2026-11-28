@@ -41,6 +41,7 @@ export type {
   ConnectOptions,
   CredentialSource,
   DbUserRole,
+  HanaBindingSummary,
   HanaClientInfo,
   OutputFormat,
   PoolOptions,

@@ -12,7 +12,7 @@ import {
   rankCatalogSuggestions,
   rankNameSuggestions,
 } from "./suggestions.js";
-import type { QueryResultColumn } from "./types.js";
+import type { HanaBindingSummary, HanaClientInfo, QueryResultColumn } from "./types.js";
 
 /**
  * The note for a result whose same-named columns (`A.ID, B.ID`) were given
@@ -74,27 +74,72 @@ function isInsufficientPrivilegeError(error: unknown): boolean {
   return databaseCode(error) === 258 || /\binsufficient privilege\b/i.test(errorMessage(error));
 }
 
-function printInsufficientPrivilegeHint(client: HanaClient, schema: string): void {
-  const binding = client.info.bindingName ??
-    (client.info.bindingIndex === undefined ? "unknown" : `#${String(client.info.bindingIndex)}`);
-  const otherBindings = (client.info.availableBindingNames ?? []).filter(
-    (name) => name !== client.info.bindingName,
-  );
-  const retryBinding = otherBindings[0];
-  const lines = [
-    `${CLI_NAME}: insufficient privilege for schema ${schema} as database user ` +
-      `${client.databaseUser || "unknown"} (current binding: ${binding}).`,
-  ];
-  if (retryBinding !== undefined) {
+function bindingLabel(binding: HanaBindingSummary): string {
+  return binding.name ?? `#${String(binding.index)}`;
+}
+
+function bindingFlag(binding: HanaBindingSummary): string {
+  return binding.name === undefined
+    ? `--binding-index ${String(binding.index)}`
+    : `--binding ${binding.name}`;
+}
+
+/**
+ * The other bindings of the app. Clients built before binding schemas were
+ * recorded only know the names, so those fall back to name-only summaries.
+ */
+function otherBindings(info: HanaClientInfo): readonly HanaBindingSummary[] {
+  const isCurrent = (binding: HanaBindingSummary): boolean =>
+    binding.index === info.bindingIndex ||
+    (binding.name !== undefined && binding.name === info.bindingName);
+  if (info.availableBindings !== undefined) {
+    return info.availableBindings.filter((binding) => !isCurrent(binding));
+  }
+  return (info.availableBindingNames ?? [])
+    .filter((name) => name !== info.bindingName)
+    .map((name, index) => ({ index, name, schema: "" }));
+}
+
+function otherBindingLines(info: HanaClientInfo, schema: string): readonly string[] {
+  const others = otherBindings(info);
+  const owner = others.find((binding) => binding.schema === schema);
+  if (owner !== undefined) {
+    return [
+      `${CLI_NAME}: binding ${bindingLabel(owner)} on this app uses schema ${schema}; ` +
+        `retry with ${bindingFlag(owner)} (no automatic retry was attempted).`,
+    ];
+  }
+  const lines: string[] = [];
+  if (others.length > 0) {
+    const listed = others.map((binding) =>
+      binding.schema === "" ? bindingLabel(binding) : `${bindingLabel(binding)} (schema ${binding.schema})`,
+    );
     lines.push(
-      `${CLI_NAME}: other HANA bindings on this app: ${otherBindings.join(", ")}; ` +
-        `retry with --binding ${retryBinding}.`,
+      `${CLI_NAME}: other HANA bindings on this app: ${listed.join(", ")}; none uses schema ${schema}.`,
     );
   }
   lines.push(
     `${CLI_NAME}: try another app or full selector whose binding has the grant; ` +
       "no automatic retry was attempted.",
   );
+  return lines;
+}
+
+function printInsufficientPrivilegeHint(client: HanaClient, schema: string): void {
+  const { info } = client;
+  const binding = info.bindingName ??
+    (info.bindingIndex === undefined ? "unknown" : `#${String(info.bindingIndex)}`);
+  const lines = [
+    `${CLI_NAME}: insufficient privilege for schema ${schema} as database user ` +
+      `${client.databaseUser || "unknown"} (current binding: ${binding}).`,
+  ];
+  if (info.role === "hdi" && schema === info.schema) {
+    lines.push(
+      `${CLI_NAME}: --role hdi connects as the HDI design-time user, which usually cannot read the ` +
+        `objects in schema ${schema}; leave out --role hdi to read them as the runtime user.`,
+    );
+  }
+  lines.push(...otherBindingLines(info, schema));
   process.stderr.write(`${lines.join("\n")}\n`);
 }
 

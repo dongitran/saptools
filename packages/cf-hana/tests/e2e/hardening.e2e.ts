@@ -266,8 +266,9 @@ test("User gets binding-specific guidance for HANA error 258 without an automati
   expect(result.stderr).toContain("insufficient privilege for schema APP_SCHEMA");
   expect(result.stderr).toContain("database user DB_USER");
   expect(result.stderr).toContain("current binding: hana-primary");
-  expect(result.stderr).toContain("other HANA bindings on this app: hana-secondary");
-  expect(result.stderr).toContain("--binding hana-secondary");
+  expect(result.stderr).toContain(
+    "binding hana-secondary on this app uses schema APP_SCHEMA; retry with --binding hana-secondary",
+  );
   expect(result.stderr).toContain("insufficient privilege: not authorized");
   const trace = await readFakeTraceEntries(home);
   expect(trace).toEqual([{ sql: `${sql} LIMIT 101`, paramCount: 0 }]);
@@ -648,7 +649,9 @@ test("User sees which HANA binding info resolved and which others exist", async 
 
   expect(result.exitCode).toBe(0);
   expect(result.stdout).toContain("binding            hana-secondary\n");
-  expect(result.stdout).toContain("bindings           hana-primary, hana-secondary");
+  expect(result.stdout).toContain(
+    "bindings           0 hana-primary (schema APP_SCHEMA), 1 hana-secondary (schema APP_SCHEMA)",
+  );
 });
 
 test("User sees no binding list for an app with a single HANA binding", async () => {

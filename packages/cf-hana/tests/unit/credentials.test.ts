@@ -216,6 +216,22 @@ describe("selectBinding", () => {
     );
   });
 
+  it("lists each ambiguous binding's index and schema so the right one can be picked", () => {
+    expect(() =>
+      selectBinding(
+        [
+          sampleBinding({ name: "ai", credentials: sampleCredentials({ schema: "SCHEMA_AI" }) }),
+          { credentials: sampleCredentials({ schema: "SCHEMA_UNNAMED" }) },
+          sampleBinding({ name: "audit", credentials: sampleCredentials({ schema: "SCHEMA_AUDIT" }) }),
+        ],
+        {},
+      ),
+    ).toThrow(
+      "(bindingName or bindingIndex in the API); by index: 0 ai (schema SCHEMA_AI), " +
+        "1 unnamed (schema SCHEMA_UNNAMED), 2 audit (schema SCHEMA_AUDIT)",
+    );
+  });
+
   it("lists the available names when a named binding is missing", () => {
     expect(() =>
       selectBinding(

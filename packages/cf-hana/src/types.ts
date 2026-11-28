@@ -130,6 +130,15 @@ export interface HanaClientInfo {
   readonly bindingName?: string;
   readonly bindingIndex?: number;
   readonly availableBindingNames?: readonly string[];
+  /** Every HANA binding of the app, in `--binding-index` order. */
+  readonly availableBindings?: readonly HanaBindingSummary[];
+}
+
+/** One HANA binding of an app: where it sits, its name if it has one, and its schema. */
+export interface HanaBindingSummary {
+  readonly index: number;
+  readonly name?: string;
+  readonly schema: string;
 }
 
 /** HANA binding credentials (from VCAP). */

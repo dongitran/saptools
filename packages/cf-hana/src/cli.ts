@@ -304,9 +304,23 @@ function bindingLabel(info: HanaClientInfo): string | undefined {
   return info.bindingIndex === undefined ? undefined : `#${String(info.bindingIndex)}`;
 }
 
+/** Every binding of a multi-binding app as `0 name (schema S)`, or by name for older info. */
+function availableBindingsLine(info: HanaClientInfo): string | undefined {
+  const bindings = info.availableBindings;
+  if (bindings !== undefined) {
+    return bindings.length > 1
+      ? bindings
+          .map((item) => `${String(item.index)} ${item.name ?? "unnamed"} (schema ${item.schema})`)
+          .join(", ")
+      : undefined;
+  }
+  const names = info.availableBindingNames ?? [];
+  return names.length > 1 ? names.join(", ") : undefined;
+}
+
 function formatInfo(info: HanaClientInfo): string {
   const binding = bindingLabel(info);
-  const available = info.availableBindingNames ?? [];
+  const available = availableBindingsLine(info);
   return [
     `selector           ${info.selector}`,
     `app                ${info.appName}`,
@@ -316,7 +330,7 @@ function formatInfo(info: HanaClientInfo): string {
     `driver             ${info.driver}`,
     `credential source  ${info.credentialSource}`,
     ...(binding === undefined ? [] : [`binding            ${binding}`]),
-    ...(available.length > 1 ? [`bindings           ${available.join(", ")}`] : []),
+    ...(available === undefined ? [] : [`bindings           ${available}`]),
   ].join("\n");
 }
 

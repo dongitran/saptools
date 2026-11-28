@@ -109,6 +109,76 @@ describe("enrichAndRethrowQueryError: LOB sort, group, and distinct hints", () =
   });
 });
 
+describe("enrichAndRethrowQueryError: insufficient-privilege guidance", () => {
+  const MULTI_BINDING_INFO: HanaClientInfo = {
+    ...CLIENT_INFO,
+    schema: "SCHEMA_AI",
+    bindingName: "hana-ai",
+    bindingIndex: 0,
+    availableBindingNames: ["hana-ai", "hana-background", "hana-integration"],
+    availableBindings: [
+      { index: 0, name: "hana-ai", schema: "SCHEMA_AI" },
+      { index: 1, name: "hana-background", schema: "SCHEMA_BACKGROUND" },
+      { index: 2, name: "hana-integration", schema: "SCHEMA_INTEGRATION" },
+    ],
+  };
+  const privilegeError = (): QueryError =>
+    new QueryError("insufficient privilege: Detailed info for this error can be found with guid", {
+      databaseCode: 258,
+    });
+
+  function multiBindingClient(info: HanaClientInfo = MULTI_BINDING_INFO): HanaClient {
+    const pool = new ConnectionPool(new FakeHanaDriver(catalogResponder), sampleConnectionConfig());
+    return new HanaClient(pool, info, "DB_USER_RT");
+  }
+
+  it("names the binding whose schema the statement reads", async () => {
+    const stderr = captureStderr();
+    const client = multiBindingClient();
+    const error = privilegeError();
+
+    await expect(
+      enrichAndRethrowQueryError(error, client, "SELECT COUNT(*) FROM SCHEMA_INTEGRATION.ORDERS", false),
+    ).rejects.toBe(error);
+    expect(stderr.text()).toContain(
+      "cf-hana: binding hana-integration on this app uses schema SCHEMA_INTEGRATION; " +
+        "retry with --binding hana-integration (no automatic retry was attempted).",
+    );
+    expect(stderr.text()).not.toContain("--binding hana-background");
+    await client.close();
+  });
+
+  it("says so when no other binding uses the schema, listing each binding's schema", async () => {
+    const stderr = captureStderr();
+    const client = multiBindingClient();
+
+    await expect(
+      enrichAndRethrowQueryError(privilegeError(), client, "SELECT * FROM SCHEMA_ELSEWHERE.ORDERS", false),
+    ).rejects.toBeInstanceOf(QueryError);
+    expect(stderr.text()).toContain(
+      "cf-hana: other HANA bindings on this app: hana-background (schema SCHEMA_BACKGROUND), " +
+        "hana-integration (schema SCHEMA_INTEGRATION); none uses schema SCHEMA_ELSEWHERE.",
+    );
+    expect(stderr.text()).toContain("whose binding has the grant; no automatic retry was attempted.");
+    expect(stderr.text()).not.toContain("retry with --binding");
+    await client.close();
+  });
+
+  it("points at the role when the HDI design-time user cannot read its own schema", async () => {
+    const stderr = captureStderr();
+    const client = multiBindingClient({ ...MULTI_BINDING_INFO, role: "hdi" });
+
+    await expect(
+      enrichAndRethrowQueryError(privilegeError(), client, "SELECT * FROM ORDERS", false),
+    ).rejects.toBeInstanceOf(QueryError);
+    expect(stderr.text()).toContain(
+      "cf-hana: --role hdi connects as the HDI design-time user, which usually cannot read the " +
+        "objects in schema SCHEMA_AI; leave out --role hdi to read them as the runtime user.",
+    );
+    await client.close();
+  });
+});
+
 describe("enrichAndRethrowQueryError: missing table or view suggestions", () => {
   it("suggests the intended object for HANA Cloud's missing-object wording", async () => {
     const stderr = captureStderr();
