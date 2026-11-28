@@ -13,11 +13,11 @@ export interface RtrAnalyticsFilters {
  * aggregation on `request.keyword` ranks every distinct OData
  * `$filter`/`$select`/`$top` combination as its own route — verified live:
  * a very large number of distinct values, and one of the busiest endpoints
- * missing from the top 20 because no single variant of it was frequent
+ * missing from the default ranking because no single variant of it was frequent
  * enough. `request.keyword` carries no `ignore_above` in any backing-index
  * generation checked, so long OData targets still get a bucket. The script
  * costs more on the cluster than a plain field terms aggregation but stayed
- * well inside the request timeout over windows of several weeks.
+ * well inside the request timeout over long windows.
  * `containsKey` guards an index generation without a `request.keyword`
  * mapping, where `doc[...]` would throw.
  *

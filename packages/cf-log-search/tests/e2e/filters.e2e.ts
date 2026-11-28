@@ -63,7 +63,7 @@ test("count applies the same exclusions search does", async () => {
 });
 
 test("a --limit beyond one page goes through the Point-in-Time path and returns the same newest-first rows as a plain one-page search", async () => {
-  // The dataset fits one 500-row page either way; paging across several pages is unit-tested.
+  // The dataset fits one page either way; paging across pages is unit-tested.
   const onePage = await searchIds([]);
   const paged = await searchIds(["--limit", "600"]);
 

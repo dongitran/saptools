@@ -132,7 +132,7 @@ cf-log-search top-routes --since 24h --limit 10
 
 A route is the request path with its query string removed, so one OData endpoint called with many
 different `$filter`/`$select` values is counted once. Parameters inside the path itself, such as an
-OData function call `Fn(a=1,b=2)`, still make separate routes. Pass `--with-query-string` (on
+OData function call `Fn(a='x',b='y')`, still make separate routes. Pass `--with-query-string` (on
 `top-routes`, or on `latency --by route`) to rank each distinct full request separately instead.
 Grouping by path runs a small Painless script over every router row in the window: if a very long
 window times out, narrow `--since`/`--until`; if an instance rejects inline scripts, fall back to
@@ -147,8 +147,8 @@ cf-log-search trace <vcap-request-id> --with-span
 `--with-span` joins on the matched RTR row's own trace id, not on `vcap_request_id` — only an RTR
 row carries a usable trace id (see "The traceId Field" above). A `--with-span` result with no span
 rows and a stderr notice about ingestion lag is normal for a request from the last few minutes;
-retry shortly rather than assuming correlation failed. `trace` shows at most 50 log rows and 200
-spans; when more match, a stderr notice says how many there are — use `cf-otel` for a large trace.
+retry shortly rather than assuming correlation failed. `trace` caps how many log rows and
+spans it shows; when more match, a stderr notice says how many there are — use `cf-otel` for a large trace.
 
 Saved results:
 

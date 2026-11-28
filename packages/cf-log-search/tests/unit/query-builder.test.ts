@@ -78,7 +78,7 @@ describe("buildSearchQuery", () => {
 
   it("requires every word of --query to appear in msg, under must, not filter", () => {
     // A bare `match` ORs the words, and rows are sorted by time rather than score, so any row
-    // holding any single word ("to", "the") matched — verified live: a four-word error message
+    // holding any single word ("to", "the") matched — verified live: a multi-word error message
     // matched far more rows than the ones that actually contain it.
     const query = buildSearchQuery({ query: "connection refused" }, () => NOW) as { bool: { must: unknown[] } };
     expect(query.bool.must).toEqual([{ match: { msg: { query: "connection refused", operator: "and" } } }]);

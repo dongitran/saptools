@@ -84,10 +84,10 @@ function isoOffsetFromNow(msAgo: number): string {
 }
 
 /**
- * The documents added after the original six (obj-*, tel-1) are all older
+ * The documents added after the original ones (obj-*, tel-1) are all older
  * than every original one, so "newest RTR row" and "newest APP-log row" are
  * still rtr-1 and app-1, and no original per-app count changes: obj-* model
- * one OData endpoint hit with two different `$filter` values, tel-1 a
+ * one OData endpoint hit with different `$filter` values, tel-1 a
  * chatty `metrics-exporter` logger at level error.
  */
 function buildDataset(): readonly Doc[] {
@@ -421,7 +421,7 @@ function handlePlainSearch(body: Record<string, unknown>): unknown {
     return { hits: { total: { value: matches.length }, hits: [] }, aggregations: buildAggregations(matches, aggs) };
   }
   // Row-returning plain searches: `trace`'s `vcap_request_id` lookup and `search` when its whole
-  // result fits one page. Honors a leading `@timestamp` sort, `size` (OpenSearch's default is 10)
+  // result fits one page. Honors a leading `@timestamp` sort, `size` (with OpenSearch's default when absent)
   // and `_source.includes` the way the real cluster does, so the e2e row assertions see the same
   // order and the same fields a live search would.
   const size = typeof body["size"] === "number" ? body["size"] : 10;

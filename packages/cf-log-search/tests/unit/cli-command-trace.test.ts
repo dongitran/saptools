@@ -168,7 +168,7 @@ describe("trace command", () => {
     await program.parseAsync(["node", "cf-log-search", "trace", "11111111-1111-4111-8111-111111111111", "--format", "json"]);
 
     expect(errSpy.mock.calls.map((call) => String(call[0])).join("")).toMatch(/showing the first 1 of 120 log rows/);
-    // Without it OpenSearch stops counting at 10,000 and the notice would understate the total.
+    // Without it OpenSearch stops counting at its default limit and the notice would understate the total.
     expect(searchBodies[0]?.["track_total_hits"]).toBe(true);
     logSpy.mockRestore();
     errSpy.mockRestore();

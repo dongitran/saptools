@@ -35,7 +35,7 @@ interface LatencyRow {
   readonly DOC_COUNT: number;
 }
 
-/** Percentiles are t-digest estimates, so digits past 0.1 ms are noise; 0.1 ms is also what the RTR row summary in `search`'s message column shows. */
+/** Percentiles are t-digest estimates, so finer digits are noise; this is also the precision the RTR row summary in `search`'s message column shows. */
 function readPercentile(values: Record<string, unknown>, key: string): number | null {
   const value = values[key];
   return typeof value === "number" ? Math.round(value * 10) / 10 : null;
