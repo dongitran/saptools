@@ -9,7 +9,8 @@ import type {
   SnapshotCaptureResult,
 } from "../types.js";
 
-import { CAPTURE_OBJECT_GROUP, evalResultToCaptured, evaluateCapture } from "./evaluation.js";
+import { evalResultToCaptured, evaluateCapture, nextCaptureObjectGroup } from "./evaluation.js";
+import type { EvaluateCaptureOptions } from "./evaluation.js";
 import { captureException } from "./exception.js";
 import { describeProperty } from "./properties.js";
 import type { CapturedScopes } from "./scopes.js";
@@ -38,6 +39,7 @@ export async function captureSnapshot(
 ): Promise<SnapshotCaptureResult> {
   const maxValueLength = resolveMaxValueLength(options.maxValueLength);
   const top = pause.callFrames[0];
+  const objectGroup = nextCaptureObjectGroup();
   const evaluatesExpressions = top !== undefined &&
     ((options.captures?.length ?? 0) > 0 || (options.stackCaptures?.length ?? 0) > 0);
   try {
@@ -45,17 +47,23 @@ export async function captureSnapshot(
       const exception = await captureException(session, pause, maxValueLength);
       return buildResult({ pause, topFrame: undefined, captures: [], stack: [], exception });
     }
-    return buildResult({ pause, ...await capturePausedFrame(session, pause, top, options, maxValueLength) });
+    const parts = await capturePausedFrame(session, pause, top, options, { maxValueLength, objectGroup });
+    return buildResult({ pause, ...parts });
   } finally {
     if (evaluatesExpressions) {
       // Not awaited: the release is queued ahead of whatever the caller sends
       // next (usually Debugger.resume), so it costs no extra round trip.
-      releaseObjectGroupInBackground(session, CAPTURE_OBJECT_GROUP);
+      releaseObjectGroupInBackground(session, objectGroup);
     }
   }
 }
 
 type PausedFrameParts = Omit<BuildResultInput, "pause">;
+
+interface CaptureRun {
+  readonly maxValueLength: number;
+  readonly objectGroup: string;
+}
 
 /**
  * Captures scopes, expressions, the stack walk, and the exception. With the
@@ -69,21 +77,22 @@ async function capturePausedFrame(
   pause: PauseEvent,
   top: CallFrameInfo,
   options: CaptureSnapshotOptions,
-  maxValueLength: number,
+  run: CaptureRun,
 ): Promise<PausedFrameParts> {
+  const { maxValueLength, objectGroup } = run;
   const scopes = async (): Promise<CapturedScopes | undefined> =>
     options.includeScopes === true ? await captureScopes(session, top, maxValueLength) : undefined;
   const captures = async (): Promise<readonly CapturedExpression[]> => await captureExpressions(
     session,
     top.callFrameId,
     options.captures,
-    maxValueLength,
-    options.throwOnSideEffect,
+    { maxValueLength, throwOnSideEffect: options.throwOnSideEffect, objectGroup },
   );
   const stack = async (): Promise<readonly FrameSnapshot[]> => await walkStack(session, pause.callFrames, {
     stackDepth: options.stackDepth ?? DEFAULT_STACK_DEPTH,
     stackCaptures: options.stackCaptures ?? [],
     maxValueLength,
+    objectGroup,
     ...(options.throwOnSideEffect === undefined
       ? {}
       : { throwOnSideEffect: options.throwOnSideEffect }),
@@ -158,20 +167,14 @@ async function captureExpressions(
   session: InspectorSession,
   callFrameId: string,
   captures: readonly string[] | undefined,
-  maxValueLength: number,
-  throwOnSideEffect: boolean | undefined,
+  evaluation: EvaluateCaptureOptions,
 ): Promise<CapturedExpression[]> {
   if (captures === undefined || captures.length === 0) {
     return [];
   }
   return await Promise.all(
-    captures.map(async (expression): Promise<CapturedExpression> => await evaluateCapture(
-      session,
-      callFrameId,
-      expression,
-      maxValueLength,
-      throwOnSideEffect,
-    )),
+    captures.map(async (expression): Promise<CapturedExpression> =>
+      await evaluateCapture(session, callFrameId, expression, evaluation)),
   );
 }
 

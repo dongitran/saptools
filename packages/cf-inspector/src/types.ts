@@ -291,8 +291,9 @@ export interface InspectorConnectOptions {
    * Enable the Runtime and Debugger domains on the selected isolate (default:
    * true). Pass false for one-off `Runtime.evaluate` calls: the session then
    * skips the script list and console-message replay that enabling them
-   * streams, tracks no scripts or pauses, and never makes the target stop on a
-   * `debugger` statement.
+   * streams, tracks no scripts or pauses, and does not stop the target on a
+   * `debugger` statement (another client with the Debugger domain enabled
+   * still would).
    */
   readonly enableDomains?: boolean;
 }

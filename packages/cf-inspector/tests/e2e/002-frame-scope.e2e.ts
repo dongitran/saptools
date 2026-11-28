@@ -1,8 +1,10 @@
 import { readFileSync } from "node:fs";
+import { request } from "node:http";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { expect, test } from "@playwright/test";
+import { WebSocket } from "ws";
 
 import type { LogpointEvent } from "../../src/logpoint/events.js";
 import type { SnapshotResult } from "../../src/types.js";
@@ -44,15 +46,78 @@ function captureValue(result: SnapshotResult, expression: string): string | unde
   return result.captures.find((capture) => capture.expression === expression)?.value;
 }
 
-async function readInspecteeGlobalKeys(port: number, globalName: string): Promise<readonly string[]> {
+async function evalInInspectee(port: number, expression: string): Promise<string> {
   const result = await runCli([
     "eval",
     "--port", port.toString(),
-    "--expr", `JSON.stringify(Object.keys(globalThis.${globalName} ?? {}))`,
+    "--expr", expression,
     "--no-json",
   ], 30_000);
   expect(result.exitCode, `stderr: ${result.stderr}`).toBe(0);
-  return JSON.parse(result.stdout.trim()) as readonly string[];
+  return result.stdout.trim();
+}
+
+async function readInspecteeGlobalKeys(port: number, globalName: string): Promise<readonly string[]> {
+  const keys = await evalInInspectee(port, `JSON.stringify(Object.keys(globalThis.${globalName} ?? {}))`);
+  return JSON.parse(keys) as readonly string[];
+}
+
+async function firstTargetUrl(port: number): Promise<string> {
+  const body = await new Promise<string>((resolveBody, rejectBody) => {
+    request({ host: "127.0.0.1", port, path: "/json/list", method: "GET" }, (res) => {
+      let text = "";
+      res.setEncoding("utf8");
+      res.on("data", (chunk: string) => {
+        text += chunk;
+      });
+      res.on("end", () => {
+        resolveBody(text);
+      });
+    }).on("error", rejectBody).end();
+  });
+  const [target] = JSON.parse(body) as readonly { readonly webSocketDebuggerUrl: string }[];
+  if (target === undefined) {
+    throw new Error("The fixture exposed no inspector target");
+  }
+  return target.webSocketDebuggerUrl;
+}
+
+/**
+ * Runs the CLI while a passive second inspector session counts every pause of
+ * the target: V8 reports a pause to each session with the Debugger domain on,
+ * and this one never resumes or sets anything.
+ */
+async function countInspecteePauses(
+  port: number,
+  args: readonly string[],
+): Promise<{ readonly result: Awaited<ReturnType<typeof runCli>>; readonly pauses: number }> {
+  const socket = new WebSocket(await firstTargetUrl(port), { perMessageDeflate: false });
+  await new Promise<void>((resolveOpen, rejectOpen) => {
+    socket.once("open", () => {
+      resolveOpen();
+    });
+    socket.once("error", rejectOpen);
+  });
+  let pauses = 0;
+  const enabled = new Promise<void>((resolveEnabled) => {
+    socket.on("message", (data: Buffer) => {
+      const message = JSON.parse(data.toString("utf8")) as { readonly id?: number; readonly method?: string };
+      if (message.id === 1) {
+        resolveEnabled();
+      }
+      if (message.method === "Debugger.paused") {
+        pauses += 1;
+      }
+    });
+  });
+  socket.send(JSON.stringify({ id: 1, method: "Debugger.enable", params: {} }));
+  await enabled;
+  try {
+    const result = await runCli(args, 30_000);
+    return { result, pauses };
+  } finally {
+    socket.close();
+  }
 }
 
 /**
@@ -235,28 +300,109 @@ test("snapshot and watch remove their breakpoints before the final resume of a b
     env: { FRAME_SCOPE_BURST: "200" },
   });
   try {
-    const snapshot = await runCli([
+    const snapshot = await countInspecteePauses(fixture.port, [
       "snapshot",
       "--port", fixture.port.toString(),
       "--bp", FRAME_AT,
       "--capture", "m",
       "--timeout", "15",
-    ], 30_000);
-    expect(snapshot.exitCode, `stderr: ${snapshot.stderr}`).toBe(0);
-    expect(captureValue(JSON.parse(snapshot.stdout) as SnapshotResult, "m")).toBe("7");
-    expect(snapshot.stderr).toContain("Breakpoint cleanup: cleared 1 of 1; resumed 0 paused losing isolates.");
+    ]);
+    expect(snapshot.result.exitCode, `stderr: ${snapshot.result.stderr}`).toBe(0);
+    expect(captureValue(JSON.parse(snapshot.result.stdout) as SnapshotResult, "m")).toBe("7");
+    expect(snapshot.result.stderr).toContain("Breakpoint cleanup: cleared 1 of 1; resumed 0 paused losing isolates.");
+    expect(snapshot.pauses).toBe(1);
 
-    const watch = await runCli([
+    const watch = await countInspecteePauses(fixture.port, [
       "watch",
       "--port", fixture.port.toString(),
       "--bp", FRAME_AT,
       "--capture", "m",
       "--max-events", "2",
       "--timeout", "15",
+    ]);
+    expect(watch.result.exitCode, `stderr: ${watch.result.stderr}`).toBe(0);
+    expect(watch.result.stdout.trim().split("\n")).toHaveLength(2);
+    expect(watch.result.stderr).toContain("breakpoint cleanup: cleared 1 of 1; resumed 0 paused isolates.");
+    expect(watch.pauses).toBe(2);
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("exception switches pause-on-exceptions off before resuming a line that keeps throwing", async () => {
+  ensureCliBuilt();
+  const fixture = await spawnFixture({
+    fixturePath: FRAME_FIXTURE,
+    readyText: "frame-scope ready",
+    env: { FRAME_SCOPE_BURST: "200", FRAME_SCOPE_THROW: "1" },
+  });
+  try {
+    const { result, pauses } = await countInspecteePauses(fixture.port, [
+      "exception",
+      "--port", fixture.port.toString(),
+      "--type", "caught",
+      "--timeout", "15",
+    ]);
+    expect(result.exitCode, `stderr: ${result.stderr}`).toBe(0);
+    const snapshot = JSON.parse(result.stdout) as SnapshotResult;
+    expect(snapshot.exception?.description).toBe("frame-scope-caught");
+    expect(pauses).toBe(1);
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("log rejects a --expr that is not a single expression before arming", async () => {
+  ensureCliBuilt();
+  const fixture = await spawnFrameFixture();
+  try {
+    const result = await runCli([
+      "log",
+      "--port", fixture.port.toString(),
+      "--at", FRAME_AT,
+      "--expr", "m;",
+      "--duration", "20",
     ], 30_000);
-    expect(watch.exitCode, `stderr: ${watch.stderr}`).toBe(0);
-    expect(watch.stdout.trim().split("\n")).toHaveLength(2);
-    expect(watch.stderr).toContain("breakpoint cleanup: cleared 1 of 1; resumed 0 paused isolates.");
+    expect(result.exitCode).not.toBe(0);
+    expect(result.stderr).toContain("INVALID_EXPRESSION");
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("log accepts an object literal --expr", async () => {
+  ensureCliBuilt();
+  const fixture = await spawnFrameFixture();
+  try {
+    const result = await runCli([
+      "log",
+      "--port", fixture.port.toString(),
+      "--at", FRAME_AT,
+      "--expr", "{ m: m, s: s }",
+      "--max-events", "1",
+      "--duration", "20",
+    ], 30_000);
+    expect(result.exitCode, `stderr: ${result.stderr}`).toBe(0);
+    expect(logEvents(result.stdout)[0]?.value).toBe(JSON.stringify({ m: 7, s: "local-s" }));
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("snapshot --hit-count rejects a --condition that is not a single expression", async () => {
+  ensureCliBuilt();
+  const fixture = await spawnFrameFixture();
+  try {
+    const result = await runCli([
+      "snapshot",
+      "--port", fixture.port.toString(),
+      "--bp", FRAME_AT,
+      "--hit-count", "2",
+      "--condition", "m === 7;",
+      "--timeout", "15",
+    ], 30_000);
+    expect(result.exitCode).not.toBe(0);
+    expect(result.stderr).toContain("INVALID_EXPRESSION");
   } finally {
     await fixture.close();
   }

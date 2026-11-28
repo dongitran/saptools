@@ -242,10 +242,14 @@ export class BreakpointFanout {
       const counters = clearHitCounters(record.session, hitCountKeys(record.handles));
       return [...record.removals.values(), counters];
     });
+    // Queued right behind the removals rather than after their responses: V8
+    // handles them in order, so a paused isolate resumes a round trip sooner
+    // and cannot stop on a removed breakpoint again.
+    const resuming = this.resumePausedLosers(preservePaused, remaining(deadline));
     await settleWithin(Promise.all(work), remaining(deadline));
+    const resumed = await resuming;
     const attempted = records.reduce((total, record) => total + record.handles.length, 0);
     const cleared = records.reduce((total, record) => total + record.cleared.size, 0);
-    const resumed = await this.resumePausedLosers(preservePaused, remaining(deadline));
     return { attempted, cleared, resumed };
   }
 
@@ -279,7 +283,6 @@ export class BreakpointFanout {
         return;
       }
       await resume(session);
-      session.debuggerState.paused = false;
       resumed += 1;
     })), timeoutMs);
     return resumed;

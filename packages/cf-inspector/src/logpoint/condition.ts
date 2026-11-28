@@ -24,23 +24,26 @@ export interface LogpointConditionOptions {
  * Builds the reporting function. It receives the user expression as a thunk
  * created at the top level of the condition, so the expression keeps the
  * paused frame's `this`, `arguments`, and locals; the locals declared here are
- * never in scope for user code. The payload is JSON:
+ * never in scope for user code. Built-ins are reached through `globalThis`
+ * because the reporter's own names still resolve through the frame, which may
+ * declare a `JSON`, `Date`, or `String` of its own. The payload is JSON:
  * `{ s: sentinel, t: inspectee epoch ms, v?: value text, e?: error message }`.
  */
 function buildReporter(sentinel: string, bindingName: string): string {
   const sentinelLiteral = JSON.stringify(sentinel);
   return [
     "((read) => {",
+    "const { JSON: json, Date: date, String: text } = globalThis;",
     "let payload;",
     "try {",
     "const value = read();",
-    `payload = { s: ${sentinelLiteral}, t: Date.now(), v: typeof value === "string" ? value : JSON.stringify(value) };`,
+    `payload = { s: ${sentinelLiteral}, t: date.now(), v: typeof value === "string" ? value : json.stringify(value) };`,
     "} catch (error) {",
     "let message;",
-    "try { message = error && error.message ? String(error.message) : String(error); } catch { message = \"logpoint expression threw\"; }",
-    `payload = { s: ${sentinelLiteral}, t: Date.now(), e: message };`,
+    "try { message = error && error.message ? text(error.message) : text(error); } catch { message = \"logpoint expression threw\"; }",
+    `payload = { s: ${sentinelLiteral}, t: date.now(), e: message };`,
     "}",
-    `globalThis[${JSON.stringify(bindingName)}](JSON.stringify(payload));`,
+    `globalThis[${JSON.stringify(bindingName)}](json.stringify(payload));`,
     "return false;",
     "})",
   ].join("\n");
@@ -50,7 +53,12 @@ function buildReporter(sentinel: string, bindingName: string): string {
  * Builds a native breakpoint condition that reports `expression` through the
  * logpoint binding and always evaluates to `false`, so the inspectee never
  * pauses. The hit-count gate and the predicate run first; user code is
- * evaluated directly in the paused frame.
+ * evaluated directly in the frame at the breakpoint location.
+ *
+ * The caller must register the binding first, with
+ * `Runtime.addBinding({ name: LOGPOINT_BINDING_NAME })` or the `bindingName`
+ * option, and read `Runtime.bindingCalled` payloads; `streamLogpoint` does
+ * both. Without the binding every evaluation throws and nothing is reported.
  */
 export function buildLogpointCondition(
   sentinel: string,

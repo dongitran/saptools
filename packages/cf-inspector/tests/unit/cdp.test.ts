@@ -58,6 +58,48 @@ describe("CdpClient", () => {
     client.dispose();
   });
 
+  it("reports when the next response of any request arrives", async () => {
+    const { client, transport } = await connect();
+    const first = client.send("Debugger.removeBreakpoint");
+    const second = client.send("Debugger.resume");
+    const nextResponse = client.nextResponseAt();
+    const [firstSent, secondSent] = transport.sent.map((raw) => JSON.parse(raw) as { id: number });
+    const before = performance.now();
+    transport.receive({ id: firstSent?.id, result: {} });
+    const at = await nextResponse;
+    transport.receive({ id: secondSent?.id, result: {} });
+    await Promise.all([first, second]);
+    expect(at).toBeGreaterThanOrEqual(before);
+    expect(at).toBeLessThanOrEqual(performance.now());
+    client.dispose();
+  });
+
+  it("ignores events and answers to unknown ids when waiting for the next response", async () => {
+    const { client, transport } = await connect();
+    const pending = client.send("Debugger.resume");
+    let settled = false;
+    const nextResponse = client.nextResponseAt().then((at) => {
+      settled = true;
+      return at;
+    });
+    transport.receive({ method: "Debugger.resumed", params: {} });
+    transport.receive({ id: 999, result: {} });
+    await Promise.resolve();
+    expect(settled).toBe(false);
+    transport.receive({ id: (JSON.parse(transport.sent[0] ?? "{}") as { id: number }).id, result: {} });
+    await pending;
+    await expect(nextResponse).resolves.toEqual(expect.any(Number));
+    client.dispose();
+  });
+
+  it("resolves a pending next-response wait with undefined when the connection closes", async () => {
+    const { client } = await connect();
+    const nextResponse = client.nextResponseAt();
+    client.dispose();
+    await expect(nextResponse).resolves.toBeUndefined();
+    await expect(client.nextResponseAt()).resolves.toBeUndefined();
+  });
+
   it("rejects with CfInspectorError on protocol error reply", async () => {
     const { client, transport } = await connect();
     const sendPromise = client.send("Bogus.method");

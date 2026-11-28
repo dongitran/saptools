@@ -661,6 +661,23 @@ describe("captureSnapshot", () => {
     expect(calls.at(-1)?.method).toBe("Runtime.releaseObjectGroup");
   });
 
+  it("uses a separate object group for every capture so concurrent captures cannot release each other", async () => {
+    const session = makeSession();
+    const send = vi.spyOn(session.client, "send");
+    await Promise.all([
+      captureSnapshot(session, makePauseEvent(), { captures: ["user"], stackDepth: 1 }),
+      captureSnapshot(session, makePauseEvent(), { captures: ["user"], stackDepth: 1 }),
+    ]);
+    const evaluatedGroups = send.mock.calls
+      .filter(([method]) => method === "Debugger.evaluateOnCallFrame")
+      .map(([, params]) => params?.["objectGroup"]);
+    const releasedGroups = send.mock.calls
+      .filter(([method]) => method === "Runtime.releaseObjectGroup")
+      .map(([, params]) => params?.["objectGroup"]);
+    expect(new Set(evaluatedGroups).size).toBe(2);
+    expect(new Set(releasedGroups)).toEqual(new Set(evaluatedGroups));
+  });
+
   it("walks the stack while top-frame captures are still in flight", async () => {
     const order: string[] = [];
     let releaseTop: () => void = (): void => undefined;

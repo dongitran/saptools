@@ -1,6 +1,7 @@
 import { performance } from "node:perf_hooks";
 import process from "node:process";
 
+import { breakpointConditionSource } from "../../inspector/conditionCode.js";
 import { startInspectorKeepalive } from "../../inspector/discovery.js";
 import {
   BreakpointFanout,
@@ -105,7 +106,7 @@ async function runWatchGroup(
       await runSetupEvals(session, command.setupEvals);
     }
     if (command.condition !== undefined) {
-      await validateExpression(session, command.condition);
+      await validateExpression(session, breakpointConditionSource(command.condition, command.hitCount));
     }
     const handles = await Promise.all(command.breakpoints.map((bp) =>
       setBreakpoint(session, {
@@ -181,22 +182,21 @@ async function runWatchGroup(
       const event = await captureWatchEvent(hit.session, command, hit.pause, emitted + 1, opts);
       emitted += 1;
       writeWatchEvent({ ...event, isolate: hit.session.isolate ?? { kind: "main" } }, opts.json);
-      const reachedMaxEvents = command.maxEvents !== undefined && emitted >= command.maxEvents;
-      if (reachedMaxEvents) {
+      const stopAfterEvent = stopReasonAfterEvent(command, emitted, signal, deadline);
+      if (stopAfterEvent !== undefined) {
         // Last event: queue the removals ahead of the resume so the line cannot
         // pause the target again before cleanup runs.
         void fanout.disarm();
       }
       try {
         await resume(hit.session);
-        hit.session.debuggerState.paused = false;
       } catch {
         process.stderr.write("[cf-inspector] warning: Debugger.resume failed during watch.\n");
         stoppedReason = "transport-closed";
         break;
       }
-      if (reachedMaxEvents) {
-        stoppedReason = "max-events";
+      if (stopAfterEvent !== undefined) {
+        stoppedReason = stopAfterEvent;
         break;
       }
     }
@@ -273,7 +273,7 @@ async function runWatchLoop(
   }
 
   if (command.condition !== undefined) {
-    await validateExpression(session, command.condition);
+    await validateExpression(session, breakpointConditionSource(command.condition, command.hitCount));
   }
   const handles = await Promise.all(
     command.breakpoints.map((bp) =>
@@ -364,6 +364,22 @@ async function runWatchLoop(
     warnOnBoundBreakpointWithoutHit(handles);
   }
   return { emitted, stoppedReason: state.reason };
+}
+
+/** Why the loop stops right after the event just emitted, if it does. */
+function stopReasonAfterEvent(
+  command: PreparedWatchCommand,
+  emitted: number,
+  signal: AbortSignal,
+  deadline: number | undefined,
+): WatchStopReason | undefined {
+  if (command.maxEvents !== undefined && emitted >= command.maxEvents) {
+    return "max-events";
+  }
+  if (signal.aborted) {
+    return "signal";
+  }
+  return remainingForLoop(deadline, command.perHitTimeoutMs) <= 0 ? "duration" : undefined;
 }
 
 function computeDeadline(durationMs: number | undefined): number | undefined {
@@ -509,5 +525,6 @@ export const internalsForTesting = {
   parseSetupEvals,
   prepareWatchCommand,
   runWatchLoop,
+  stopReasonAfterEvent,
   writeJson,
 };

@@ -51,6 +51,15 @@ describe("buildLogpointCondition", () => {
     expect(String(event["e"])).toMatch(/circular/i);
   });
 
+  it("keeps reporting when the frame has locals named JSON, Date, or String", () => {
+    const value = evaluateInFrame(buildLogpointCondition(sentinel, "m"), [1], { shadowBuiltins: true });
+    expect(value.payloads.map((payload) => (JSON.parse(payload) as Record<string, unknown>)["v"])).toEqual(["7"]);
+    const failure = evaluateInFrame(buildLogpointCondition(sentinel, "r.missing.deep"), [1], { shadowBuiltins: true });
+    expect(failure.results).toEqual([false]);
+    expect(String((JSON.parse(failure.payloads[0] ?? "{}") as Record<string, unknown>)["e"]))
+      .toContain("Cannot read properties of undefined");
+  });
+
   it("embeds the sentinel as a JSON string literal", () => {
     const [event] = payloadsOf(buildLogpointCondition('a"b\\c', "m"));
     expect(event?.["s"]).toBe('a"b\\c');
@@ -297,6 +306,81 @@ describe("streamLogpoint", () => {
 
     const removeCall = sendCalls.find((c) => c.method === "Debugger.removeBreakpoint");
     expect(removeCall?.params["breakpointId"]).toBe("bp-1");
+  });
+
+  it("sends the breakpoint without waiting for the binding acknowledgement", async () => {
+    const order: string[] = [];
+    let acknowledgeBinding: () => void = (): void => undefined;
+    const send = vi.fn(async (method: string): Promise<unknown> => {
+      order.push(method);
+      if (method === "Runtime.addBinding") {
+        await Promise.race([
+          new Promise<void>((resolveBinding) => {
+            acknowledgeBinding = resolveBinding;
+          }),
+          new Promise<void>((resolveLate) => setTimeout(resolveLate, 300)),
+        ]);
+        order.push("binding acknowledged");
+        return {};
+      }
+      if (method === "Debugger.setBreakpointByUrl") {
+        acknowledgeBinding();
+        return { breakpointId: "bp-1", locations: [] };
+      }
+      return {};
+    });
+    const session = {
+      ...makeSession().session,
+      client: {
+        send,
+        on: (): (() => void) => (): void => undefined,
+        onClose: (): (() => void) => (): void => undefined,
+      } as never,
+    };
+    const result = await streamLogpoint(session, {
+      location,
+      expression: "user.id",
+      durationMs: 5,
+      onEvent: (): void => undefined,
+    });
+    expect(result.stoppedReason).toBe("duration");
+    expect(order.indexOf("Runtime.addBinding")).toBeLessThan(order.indexOf("Debugger.setBreakpointByUrl"));
+    expect(order.indexOf("Debugger.setBreakpointByUrl")).toBeLessThan(order.indexOf("binding acknowledged"));
+  });
+
+  it("removes the breakpoint and rethrows when the binding cannot be added", async () => {
+    const calls: { method: string; params: Record<string, unknown> }[] = [];
+    const listeners = new Map<string, number>();
+    const send = vi.fn(async (method: string, params: Record<string, unknown> = {}): Promise<unknown> => {
+      calls.push({ method, params });
+      if (method === "Runtime.addBinding") {
+        throw new Error("bindings unsupported");
+      }
+      if (method === "Debugger.setBreakpointByUrl") {
+        return { breakpointId: "bp-9", locations: [] };
+      }
+      return {};
+    });
+    const session = {
+      ...makeSession().session,
+      client: {
+        send,
+        on: (method: string): (() => void) => {
+          listeners.set(method, (listeners.get(method) ?? 0) + 1);
+          return (): void => {
+            listeners.set(method, (listeners.get(method) ?? 1) - 1);
+          };
+        },
+        onClose: (): (() => void) => (): void => undefined,
+      } as never,
+    };
+    await expect(streamLogpoint(session, {
+      location,
+      expression: "user.id",
+      onEvent: (): void => undefined,
+    })).rejects.toThrow("bindings unsupported");
+    expect(calls.find((call) => call.method === "Debugger.removeBreakpoint")?.params["breakpointId"]).toBe("bp-9");
+    expect(listeners.get("Runtime.bindingCalled")).toBe(0);
   });
 
   it("clears its hit counter from the inspectee when the stream stops", async () => {

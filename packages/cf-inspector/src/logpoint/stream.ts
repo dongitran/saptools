@@ -109,16 +109,7 @@ export async function streamLogpoint(
 
   let handle: BreakpointHandle;
   try {
-    // Adding a binding is idempotent per session. It stays registered after
-    // the stream stops: only logpoint conditions call it, and those are
-    // removed below, while removing it could cut off a concurrent stream.
-    await session.client.send("Runtime.addBinding", { name: LOGPOINT_BINDING_NAME });
-    handle = await setBreakpoint(session, {
-      file: options.location.file,
-      line: options.location.line,
-      ...(options.remoteRoot === undefined ? {} : { remoteRoot: options.remoteRoot }),
-      condition,
-    });
+    handle = await armLogpoint(session, options, condition);
   } catch (err: unknown) {
     offEvent();
     throw err;
@@ -144,6 +135,38 @@ export async function streamLogpoint(
         : clearHitCounters(session, [sentinel], LOGPOINT_HIT_COUNTERS),
     ]);
   }
+}
+
+/**
+ * Registers the binding and sets the breakpoint in one round trip: V8 handles
+ * the two requests in order, so the condition never runs before the binding
+ * exists. Adding a binding is idempotent per session, and it stays registered
+ * after the stream stops: only logpoint conditions call it, those are removed
+ * on stop, and removing the binding could cut off a concurrent stream.
+ */
+async function armLogpoint(
+  session: InspectorSession,
+  options: LogpointStreamOptions,
+  condition: string,
+): Promise<BreakpointHandle> {
+  const binding = session.client.send("Runtime.addBinding", { name: LOGPOINT_BINDING_NAME });
+  const breakpoint = setBreakpoint(session, {
+    file: options.location.file,
+    line: options.location.line,
+    ...(options.remoteRoot === undefined ? {} : { remoteRoot: options.remoteRoot }),
+    condition,
+  });
+  const [bindingResult, breakpointResult] = await Promise.allSettled([binding, breakpoint]);
+  if (bindingResult.status === "rejected") {
+    if (breakpointResult.status === "fulfilled") {
+      await removeBreakpointBestEffort(session, breakpointResult.value.breakpointId);
+    }
+    throw bindingResult.reason;
+  }
+  if (breakpointResult.status === "rejected") {
+    throw breakpointResult.reason;
+  }
+  return breakpointResult.value;
 }
 
 interface BindingCalledParams {

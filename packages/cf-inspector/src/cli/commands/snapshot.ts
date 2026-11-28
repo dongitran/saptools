@@ -1,6 +1,7 @@
 import { performance } from "node:perf_hooks";
 import process from "node:process";
 
+import { breakpointConditionSource } from "../../inspector/conditionCode.js";
 import {
   BreakpointFanout,
   resume,
@@ -24,6 +25,7 @@ import { parsePositiveInt, resolveTargetWithCurrentCfTarget, withSessions } from
 import type { ProgressReporter } from "../target.js";
 import {
   enforceNativeConditionMutationPolicy,
+  pauseEndedAt,
   roundDurationMs,
   warnOnCaptureMutationRisk,
   warnOnBoundBreakpointWithoutHit,
@@ -206,7 +208,7 @@ async function prepareSnapshotSession(
     await runSetupEvals(session, command.setupEvals);
   }
   if (command.condition !== undefined) {
-    await validateExpression(session, command.condition);
+    await validateExpression(session, breakpointConditionSource(command.condition, command.hitCount));
   }
 }
 
@@ -264,8 +266,9 @@ async function captureSnapshotResult(
   reportProgress?.("Snapshot captured; resuming the target...");
   // Queue the breakpoint removals ahead of Debugger.resume: V8 handles them in
   // order while still paused, so the location cannot pause the target again.
+  const firstAnswer = session.client.nextResponseAt();
   disarmBeforeResume();
-  return await resumeAfterSnapshot(session, snapshot, pausedStartedAt, reportProgress);
+  return await resumeAfterSnapshot(session, snapshot, pausedStartedAt, reportProgress, firstAnswer);
 }
 
 async function runSnapshotOnSession(
@@ -283,7 +286,7 @@ async function runSnapshotOnSession(
 
   if (command.condition !== undefined) {
     reportProgress?.("Validating the breakpoint condition...");
-    await validateExpression(session, command.condition);
+    await validateExpression(session, breakpointConditionSource(command.condition, command.hitCount));
     reportProgress?.("Breakpoint condition is valid.");
   }
   const breakpointCount = command.breakpoints.length;
@@ -389,11 +392,13 @@ async function resumeAfterSnapshot(
   snapshot: Awaited<ReturnType<typeof captureSnapshot>>,
   pausedStartedAt: number,
   reportProgress?: ProgressReporter,
+  firstAnswer?: Promise<number | undefined>,
 ): Promise<SnapshotResult> {
   try {
     await resume(session);
+    const pausedEndedAt = await pauseEndedAt(firstAnswer);
     reportProgress?.("Target resumed.");
-    return withPausedDuration(snapshot, roundDurationMs(performance.now() - pausedStartedAt));
+    return withPausedDuration(snapshot, roundDurationMs(pausedEndedAt - pausedStartedAt));
   } catch {
     process.stderr.write(
       "[cf-inspector] warning: Debugger.resume failed after snapshot; pausedDurationMs is unknown.\n",

@@ -30,21 +30,18 @@ async function captureFrameExpressions(
   session: InspectorSession,
   frame: CallFrameInfo,
   expressions: readonly string[],
-  maxValueLength: number,
-  throwOnSideEffect: boolean | undefined,
+  options: WalkStackOptions,
 ): Promise<readonly CapturedExpression[]> {
   if (expressions.length === 0) {
     return [];
   }
   return await Promise.all(
     expressions.map((expression) =>
-      evaluateCapture(
-        session,
-        frame.callFrameId,
-        expression,
-        maxValueLength,
-        throwOnSideEffect,
-      ),
+      evaluateCapture(session, frame.callFrameId, expression, {
+        maxValueLength: options.maxValueLength,
+        throwOnSideEffect: options.throwOnSideEffect,
+        ...(options.objectGroup === undefined ? {} : { objectGroup: options.objectGroup }),
+      }),
     ),
   );
 }
@@ -54,6 +51,8 @@ export interface WalkStackOptions {
   readonly stackCaptures: readonly string[];
   readonly maxValueLength: number;
   readonly throwOnSideEffect?: boolean;
+  /** Object group for the remote objects stack captures create; release it when done. */
+  readonly objectGroup?: string;
 }
 
 export async function walkStack(
@@ -72,13 +71,7 @@ export async function walkStack(
       if (options.stackCaptures.length === 0) {
         return base;
       }
-      const captures = await captureFrameExpressions(
-        session,
-        frame,
-        options.stackCaptures,
-        options.maxValueLength,
-        options.throwOnSideEffect,
-      );
+      const captures = await captureFrameExpressions(session, frame, options.stackCaptures, options);
       return { ...base, captures };
     }),
   );

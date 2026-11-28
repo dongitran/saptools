@@ -622,6 +622,33 @@ describe("resume", () => {
     await resume(session);
     expect(calls[0]?.method).toBe("Debugger.resume");
   });
+
+  it("marks the session running once the resume is acknowledged", async () => {
+    const { session } = makeSendSession(() => ({}));
+    const pause: PauseEvent = { reason: "other", hitBreakpoints: ["bp-1"], callFrames: [] };
+    session.debuggerState.paused = true;
+    session.debuggerState.currentPause = pause;
+    await resume(session);
+    expect(session.debuggerState.paused).toBe(false);
+    expect(session.debuggerState.currentPause).toBeUndefined();
+  });
+
+  it("keeps a newer pause that arrived before the resume acknowledgement was handled", async () => {
+    const resumedPause: PauseEvent = { reason: "other", hitBreakpoints: ["bp-1"], callFrames: [] };
+    const newerPause: PauseEvent = { reason: "other", hitBreakpoints: ["bp-1"], callFrames: [], receivedAtMs: 2 };
+    const { session } = makeSendSession(() => {
+      // Debugger.resumed and the next Debugger.paused can be read in the same
+      // chunk as the response, before the awaiting code continues.
+      session.debuggerState.paused = true;
+      session.debuggerState.currentPause = newerPause;
+      return {};
+    });
+    session.debuggerState.paused = true;
+    session.debuggerState.currentPause = resumedPause;
+    await resume(session);
+    expect(session.debuggerState.paused).toBe(true);
+    expect(session.debuggerState.currentPause).toBe(newerPause);
+  });
 });
 
 describe("evaluateOnFrame / evaluateGlobal / getProperties", () => {

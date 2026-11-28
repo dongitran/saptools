@@ -91,7 +91,8 @@ export { captureException } from "./snapshot/exception.js";
 export { walkStack } from "./snapshot/stack.js";
 export type { WalkStackOptions } from "./snapshot/stack.js";
 
-export { buildLogpointCondition } from "./logpoint/condition.js";
+export { buildLogpointCondition, LOGPOINT_BINDING_NAME } from "./logpoint/condition.js";
+export { BREAKPOINT_HIT_COUNTERS, LOGPOINT_HIT_COUNTERS } from "./inspector/conditionCode.js";
 export type { LogpointConditionOptions } from "./logpoint/condition.js";
 export { streamLogpoint } from "./logpoint/stream.js";
 export type {

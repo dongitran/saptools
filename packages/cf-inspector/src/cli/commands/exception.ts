@@ -18,7 +18,7 @@ import type { ExceptionCommandOptions, Target } from "../commandTypes.js";
 import { writeArmedEvent, writeHumanSnapshot, writeJson } from "../output.js";
 import { withTerminationSignal } from "../signals.js";
 import { parsePositiveInt, resolveTargetWithCurrentCfTarget, withSessions } from "../target.js";
-import { roundDurationMs, warnOnCaptureMutationRisk, withPausedDuration } from "../warnings.js";
+import { pauseEndedAt, roundDurationMs, warnOnCaptureMutationRisk, withPausedDuration } from "../warnings.js";
 
 const VALID_PAUSE_TYPES: readonly PauseOnExceptionsState[] = ["uncaught", "caught", "all"];
 
@@ -135,8 +135,9 @@ async function runExceptionCommand(
       }
       // Queued ahead of Debugger.resume, so the next thrown exception cannot
       // pause the target again before cleanup runs.
+      const firstAnswer = hit.session.client.nextResponseAt();
       void disarm();
-      const result = await resumeAfterException(hit.session, snapshot, pausedStartedAt);
+      const result = await resumeAfterException(hit.session, snapshot, pausedStartedAt, firstAnswer);
       return { ...result, isolate: hit.session.isolate ?? { kind: "main" } };
     } finally {
       await disarm();
@@ -149,10 +150,12 @@ async function resumeAfterException(
   session: InspectorSession,
   snapshot: Awaited<ReturnType<typeof captureSnapshot>>,
   pausedStartedAt: number,
+  firstAnswer: Promise<number | undefined>,
 ): Promise<SnapshotResult> {
   try {
     await resume(session);
-    return withPausedDuration(snapshot, roundDurationMs(performance.now() - pausedStartedAt));
+    const pausedEndedAt = await pauseEndedAt(firstAnswer);
+    return withPausedDuration(snapshot, roundDurationMs(pausedEndedAt - pausedStartedAt));
   } catch {
     process.stderr.write(
       "[cf-inspector] warning: Debugger.resume failed after exception capture; pausedDurationMs is unknown.\n",

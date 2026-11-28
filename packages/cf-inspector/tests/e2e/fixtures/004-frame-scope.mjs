@@ -4,6 +4,7 @@
 // earlier stdout write has been flushed without waiting on a timer.
 // FRAME_SCOPE_BURST runs the frame that many times per tick, so the line is hit
 // again immediately after a resume unless its breakpoint is already gone.
+// FRAME_SCOPE_THROW makes every call throw and catch an error.
 
 class Responder {
   constructor() {
@@ -15,13 +16,23 @@ class Responder {
     const s = 'local-s';
     const v = 'local-v';
     const m = 7;
+    if (throwEveryCall) {
+      try {
+        throw new Error('frame-scope-caught');
+      } catch {
+        // Caught on purpose: `exception --type caught` pauses here.
+      }
+    }
     return r.statusCode + s.length + v.length + m + k + payload.id; // cf-inspector-frame-scope
   }
 }
 
 const responder = new Responder();
 const burst = Math.max(1, Number.parseInt(process.env['FRAME_SCOPE_BURST'] ?? '1', 10) || 1);
+const throwEveryCall = process.env['FRAME_SCOPE_THROW'] === '1';
 let tick = 0;
+
+globalThis.__frameScopeTick = 0;
 
 setInterval(() => {
   tick += 1;

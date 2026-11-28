@@ -15,11 +15,25 @@ import {
 import type { LimitedValue } from "./values.js";
 
 /**
- * Object group for every remote object a capture creates. Releasing it after
- * the capture keeps a long `watch` from pinning each captured value in the
- * inspectee's heap until the session ends.
+ * Object group prefix for the remote objects a capture creates. Releasing the
+ * group after the capture keeps a long `watch` from pinning each captured
+ * value in the inspectee's heap until the session ends.
  */
 export const CAPTURE_OBJECT_GROUP = "cf-inspector-capture";
+
+let captureGroupCounter = 0;
+
+/** A group of its own per capture, so concurrent captures cannot release each other's objects. */
+export function nextCaptureObjectGroup(): string {
+  captureGroupCounter += 1;
+  return `${CAPTURE_OBJECT_GROUP}:${captureGroupCounter.toString()}`;
+}
+
+export interface EvaluateCaptureOptions {
+  readonly maxValueLength: number;
+  readonly throwOnSideEffect: boolean | undefined;
+  readonly objectGroup?: string;
+}
 
 /**
  * Evaluates one capture expression in a paused frame and renders it,
@@ -30,14 +44,14 @@ export async function evaluateCapture(
   session: InspectorSession,
   callFrameId: string,
   expression: string,
-  maxValueLength: number,
-  throwOnSideEffect: boolean | undefined,
+  options: EvaluateCaptureOptions,
 ): Promise<CapturedExpression> {
+  const { maxValueLength, throwOnSideEffect } = options;
   const mutationRisk = throwOnSideEffect === false && looksLikeMutation(expression);
   try {
     const result = await evaluateOnFrame(session, callFrameId, expression, {
       ...(throwOnSideEffect === undefined ? {} : { throwOnSideEffect }),
-      objectGroup: CAPTURE_OBJECT_GROUP,
+      objectGroup: options.objectGroup ?? CAPTURE_OBJECT_GROUP,
       generatePreview: false,
     });
     if (isSideEffectRefusal(result)) {

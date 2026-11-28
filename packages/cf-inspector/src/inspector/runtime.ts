@@ -22,9 +22,15 @@ export interface StepIntoOptions {
 }
 
 export async function resume(session: InspectorSession): Promise<void> {
+  const resumedPause = session.debuggerState.currentPause;
   await session.client.send("Debugger.resume");
-  session.debuggerState.paused = false;
-  delete session.debuggerState.currentPause;
+  // Debugger.resumed and a newer Debugger.paused can be handled before this
+  // continuation runs; only clear the state if it still describes the pause
+  // this call resumed.
+  if (session.debuggerState.currentPause === resumedPause) {
+    session.debuggerState.paused = false;
+    delete session.debuggerState.currentPause;
+  }
 }
 
 export async function setPauseOnExceptions(

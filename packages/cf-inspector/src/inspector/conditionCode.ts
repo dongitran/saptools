@@ -16,6 +16,16 @@ export function embedUserCode(code: string): string {
 }
 
 /**
+ * The user condition as V8 will compile it: verbatim without a hit count, or
+ * embedded in the hit-count expression, where it must be a single expression.
+ * Validating this text rejects up front what would otherwise make every
+ * evaluation fail silently (a trailing `;`, a statement).
+ */
+export function breakpointConditionSource(condition: string, hitCount: number | undefined): string {
+  return hitCount === undefined ? condition : embedUserCode(condition);
+}
+
+/**
  * Counter keys carry a random part: the counters live in the inspectee, which
  * outlives this process, so a key reused by a later run would start that run
  * with the earlier run's count.

@@ -1,4 +1,5 @@
 import { EventEmitter } from "node:events";
+import { performance } from "node:perf_hooks";
 
 import { CfInspectorError } from "../types.js";
 
@@ -80,6 +81,7 @@ export class CdpClient {
   private readonly transport: CdpTransport;
   private readonly requestTimeoutMs: number;
   private readonly pending = new Map<number, PendingRequest>();
+  private readonly responseWaiters = new Set<(receivedAtMs: number | undefined) => void>();
   private readonly emitter = new EventEmitter();
   private nextId = 1;
   private closed = false;
@@ -251,6 +253,29 @@ export class CdpClient {
     }
   }
 
+  /**
+   * Resolves with the time (`performance.now()`) at which the next response
+   * to any request on this connection arrives, or `undefined` once the
+   * connection closes. Requests written back to back are answered in order,
+   * so the first answer marks when the inspectee handled the whole batch,
+   * even if the inspector socket holds the later answers back for a while.
+   */
+  public async nextResponseAt(): Promise<number | undefined> {
+    if (this.closed) {
+      return undefined;
+    }
+    return await new Promise<number | undefined>((resolve) => {
+      this.responseWaiters.add(resolve);
+    });
+  }
+
+  private settleResponseWaiters(receivedAtMs?: number): void {
+    for (const waiter of this.responseWaiters) {
+      waiter(receivedAtMs);
+    }
+    this.responseWaiters.clear();
+  }
+
   public onClose(listener: (err: Error) => void): () => void {
     if (this.closed) {
       const reason = this.closeReason ?? new CfInspectorError("INSPECTOR_CONNECTION_FAILED", "Connection closed");
@@ -293,6 +318,7 @@ export class CdpClient {
     }
     this.pending.delete(parsed.id ?? -1);
     clearTimeout(pending.timer);
+    this.settleResponseWaiters(performance.now());
     if (parsed.error) {
       pending.reject(
         new CfInspectorError(
@@ -361,6 +387,7 @@ export class CdpClient {
       pending.reject(reason);
     }
     this.pending.clear();
+    this.settleResponseWaiters();
     this.emitter.emit("__close__", reason);
     this.emitter.removeAllListeners();
   }
