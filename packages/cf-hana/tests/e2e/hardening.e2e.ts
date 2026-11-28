@@ -646,7 +646,27 @@ test("User sees which HANA binding info resolved and which others exist", async 
 
   expect(result.exitCode).toBe(0);
   expect(result.stdout).toContain("binding            hana-secondary\n");
-  expect(result.stdout).toContain("bindings           hana-primary, hana-secondary\n");
+  expect(result.stdout).toContain("bindings           hana-primary, hana-secondary");
+});
+
+test("User sees no binding list for an app with a single HANA binding", async () => {
+  const result = await runCli(["info", "app-demo"], fakeEnv());
+
+  expect(result.exitCode).toBe(0);
+  expect(result.stdout).toContain("binding            hana-primary");
+  expect(result.stdout).not.toContain("bindings ");
+});
+
+test("User sees a backup refusal first for a write whose shape cannot be determined", async () => {
+  const result = await runCli(
+    ["query", SELECTOR, "WITH X AS (SELECT 1 A FROM DUMMY), SELECT * FROM X"],
+    fakeEnv(),
+  );
+
+  expect(result.exitCode).toBe(1);
+  expect(result.stderr).toContain("WITH write refused: cannot determine the statement's real trailing keyword");
+  expect(result.stderr).not.toContain("destructive statement blocked");
+  await expect(readFakeCfTraceEntries(home)).resolves.toEqual([]);
 });
 
 test("User gets headers and a case hint instead of a DML message for empty catalog listings", async () => {
@@ -657,23 +677,22 @@ test("User gets headers and a case hint instead of a DML message for empty catal
   expect(tables.exitCode).toBe(0);
   expect(tables.stdout).toContain("SCHEMA | TABLE | TYPE");
   expect(tables.stdout).not.toContain("row(s) affected");
-  expect(tables.stderr).toContain('no tables found in schema "app_schema"');
+  expect(tables.stderr).toContain('no tables visible in schema "app_schema"');
   expect(tables.stderr).toContain('did you mean "APP_SCHEMA"?');
   expect(tablesCsv.stdout).toBe("SCHEMA,TABLE,TYPE\n");
   expect(columns.exitCode).toBe(0);
   expect(columns.stdout).toContain("COLUMN | TYPE | LENGTH | NULLABLE | POSITION");
   expect(columns.stdout).not.toContain("row(s) affected");
-  expect(columns.stderr).toContain('no table or view "existing_table" found in schema "APP_SCHEMA"');
+  expect(columns.stderr).toContain('no table or view "existing_table" visible in schema "APP_SCHEMA"');
   expect(columns.stderr).toContain("Did you mean:\n  APP_SCHEMA.EXISTING_TABLE (TABLE)");
 });
 
-test("User sees the round-trip time separately from the first query that opens the connection", async () => {
+test("User keeps the ping line shape while the first statement's connect time moves to stderr", async () => {
   const result = await runCli(["ping", SELECTOR], fakeEnv());
 
   expect(result.exitCode).toBe(0);
-  expect(result.stdout).toMatch(
-    /^OK {2}hana\.example\.internal {2}schema=APP_SCHEMA {2}\d+ms {2}\(first query incl\. connect: \d+ms\)\n$/,
-  );
+  expect(result.stdout).toMatch(/^OK {2}hana\.example\.internal {2}schema=APP_SCHEMA {2}\d+ms\n$/);
+  expect(result.stderr).toMatch(/cf-hana: first statement, including opening the connection: \d+ms\n/);
   await expect(readFakeTraceEntries(home)).resolves.toEqual([
     { sql: "SELECT 1 FROM DUMMY", paramCount: 0 },
     { sql: "SELECT 1 FROM DUMMY", paramCount: 0 },

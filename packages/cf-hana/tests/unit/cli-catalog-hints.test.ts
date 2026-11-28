@@ -69,7 +69,7 @@ describe("printEmptyTablesHint", () => {
     await printEmptyTablesHint(client, "app_schema");
 
     expect(stderr.text()).toBe(
-      'cf-hana: no tables found in schema "app_schema"; schema names are case-sensitive - did you mean "APP_SCHEMA"?\n',
+      'cf-hana: no tables visible in schema "app_schema"; schema names are case-sensitive - did you mean "APP_SCHEMA"?\n',
     );
     await client.close();
   });
@@ -80,7 +80,7 @@ describe("printEmptyTablesHint", () => {
 
     await printEmptyTablesHint(client, "ARCHIVE");
 
-    expect(stderr.text()).toBe('cf-hana: no tables found in schema "ARCHIVE"\n');
+    expect(stderr.text()).toBe('cf-hana: no tables visible in schema "ARCHIVE"\n');
     await client.close();
   });
 
@@ -90,7 +90,7 @@ describe("printEmptyTablesHint", () => {
 
     await printEmptyTablesHint(client, "app_schema");
 
-    expect(stderr.text()).toBe('cf-hana: no tables found in schema "app_schema"\n');
+    expect(stderr.text()).toBe('cf-hana: no tables visible in schema "app_schema"\n');
     await client.close();
   });
 });
@@ -103,7 +103,7 @@ describe("printEmptyColumnsHint", () => {
     await printEmptyColumnsHint(client, "APP_SCHEMA", "orders");
 
     expect(stderr.text()).toBe(
-      'cf-hana: no table or view "orders" found in schema "APP_SCHEMA"\n' +
+      'cf-hana: no table or view "orders" visible in schema "APP_SCHEMA"\n' +
         "Did you mean:\n  APP_SCHEMA.ORDERS (TABLE)\n  APP_SCHEMA.ORDERS_VIEW (VIEW)\n",
     );
     await client.close();
@@ -116,9 +116,19 @@ describe("printEmptyColumnsHint", () => {
     await printEmptyColumnsHint(client, "app_schema", "ORDERS");
 
     expect(stderr.text()).toBe(
-      'cf-hana: no table or view "ORDERS" found in schema "app_schema"; ' +
+      'cf-hana: no table or view "ORDERS" visible in schema "app_schema"; ' +
         'schema names are case-sensitive - did you mean "APP_SCHEMA"?\n',
     );
+    await client.close();
+  });
+
+  it("prints only the note when the catalog listing itself fails", async () => {
+    const stderr = captureStderr();
+    const client = clientWith(() => ({ error: new QueryError("insufficient privilege", { databaseCode: 258 }) }));
+
+    await printEmptyColumnsHint(client, "APP_SCHEMA", "orders");
+
+    expect(stderr.text()).toBe('cf-hana: no table or view "orders" visible in schema "APP_SCHEMA"\n');
     await client.close();
   });
 });

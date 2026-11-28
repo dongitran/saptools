@@ -5,8 +5,9 @@ import { formatSuggestions, rankCatalogSuggestions } from "./suggestions.js";
 /**
  * Catalog names are compared exactly (HANA upper-cases only unquoted SQL
  * identifiers), so a lower-case schema or table argument silently lists
- * nothing. These notes go to stderr and never change stdout or the exit code;
- * any metadata failure just leaves the extra hint out.
+ * nothing; catalog views also hide objects the database user may not access,
+ * hence "visible". These notes go to stderr and never change stdout or the
+ * exit code; any metadata failure just leaves the extra hint out.
  */
 async function schemaCaseHint(client: HanaClient, schema: string): Promise<string> {
   try {
@@ -25,7 +26,7 @@ async function schemaCaseHint(client: HanaClient, schema: string): Promise<strin
 /** Best-effort stderr note for an empty `tables` listing. */
 export async function printEmptyTablesHint(client: HanaClient, schema: string): Promise<void> {
   const caseHint = await schemaCaseHint(client, schema);
-  process.stderr.write(`${CLI_NAME}: no tables found in schema "${schema}"${caseHint}\n`);
+  process.stderr.write(`${CLI_NAME}: no tables visible in schema "${schema}"${caseHint}\n`);
 }
 
 /** Best-effort stderr note for an empty `columns` listing, naming nearby tables and views. */
@@ -34,7 +35,7 @@ export async function printEmptyColumnsHint(
   schema: string,
   table: string,
 ): Promise<void> {
-  const note = `${CLI_NAME}: no table or view "${table}" found in schema "${schema}"`;
+  const note = `${CLI_NAME}: no table or view "${table}" visible in schema "${schema}"`;
   let objects: Awaited<ReturnType<HanaClient["listCatalogObjects"]>>;
   try {
     objects = await client.listCatalogObjects(schema);

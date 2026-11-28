@@ -2,6 +2,7 @@ import { attachSelfUpdate, registerSelfUpdateCommand } from "@saptools/core";
 import { Command } from "commander";
 
 import { connect } from "./api.js";
+import { buildWriteBackupPlan } from "./backup.js";
 import { printEmptyColumnsHint, printEmptyTablesHint } from "./cli-catalog-hints.js";
 import {
   enrichAndRethrowQueryError,
@@ -299,20 +300,22 @@ function formatInfo(info: HanaClientInfo): string {
     `driver             ${info.driver}`,
     `credential source  ${info.credentialSource}`,
     ...(binding === undefined ? [] : [`binding            ${binding}`]),
-    ...(available.length === 0 ? [] : [`bindings           ${available.join(", ")}`]),
+    ...(available.length > 1 ? [`bindings           ${available.join(", ")}`] : []),
   ].join("\n");
 }
 
 /**
- * Refuse a statement the safety guard or parameter count would reject before
- * any Cloud Foundry lookup or database session; the connection repeats both
- * checks, so this only moves the failure earlier.
+ * Refuse a statement the write-backup planner, the parameter count, or the
+ * safety guard would reject before any Cloud Foundry lookup or database
+ * session, in the order the connected flow checks them; the client repeats
+ * every check, so this only moves the failure earlier.
  */
 function assertStatementRunnable(
   sql: string,
   params: readonly string[],
   options: ConnectOptions,
 ): void {
+  buildWriteBackupPlan(sql, params);
   assertParamArity(sql, params);
   assertGuardAllows(sql, {
     readOnly: options.readOnly ?? false,
@@ -461,13 +464,14 @@ async function runPing(selector: string, command: Command): Promise<void> {
   const client = await connectForCli(selector, toConnectOptions(opts));
   try {
     // The first statement also opens the pooled connection (TLS and HANA
-    // authentication); the second one measures the plain round trip.
-    const [firstMs, roundTripMs] = await pingTwice(client).catch((error: unknown): never =>
+    // authentication); the second one measures a statement on an open
+    // connection. The stdout line keeps its shape; the connect time is a note.
+    const [firstMs, latencyMs] = await pingTwice(client).catch((error: unknown): never =>
       rethrowWithPrivilegeHint(error, client, client.info.schema),
     );
-    print(
-      `OK  ${client.info.host}  schema=${client.info.schema}  ${String(roundTripMs)}ms  ` +
-        `(first query incl. connect: ${String(firstMs)}ms)`,
+    print(`OK  ${client.info.host}  schema=${client.info.schema}  ${String(latencyMs)}ms`);
+    process.stderr.write(
+      `${CLI_NAME}: first statement, including opening the connection: ${String(firstMs)}ms\n`,
     );
   } finally {
     await client.close();
@@ -549,7 +553,7 @@ function registerConnectionCommands(program: Command): void {
     await runCount(selector, target, command);
   });
   withConnectionOptions(
-    program.command("ping <selector>").description("connect and measure round-trip latency"),
+    program.command("ping <selector>").description("connect and measure statement latency"),
   ).action(async (selector: string, _options: unknown, command: Command) => {
     await runPing(selector, command);
   });
