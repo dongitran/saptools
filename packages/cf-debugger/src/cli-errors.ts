@@ -45,6 +45,15 @@ function cleanupSteps(error: unknown): readonly unknown[] {
     : [error];
 }
 
+/** The text the CLI prints when stopping a ready session failed, with each step that did not finish. */
+export function describeStopFailure(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error);
+  const steps = cleanupSteps(error).filter((step) => step !== error)
+    .map((step) => `  ${describeOne(step)}\n`)
+    .join("");
+  return `Error during stop: ${message}\n${steps}`;
+}
+
 /** The text the CLI prints for a failure, including every incomplete cleanup step. */
 export function describeCliError(error: unknown): string {
   if (!(error instanceof CleanupFailureError)) {
@@ -74,14 +83,15 @@ function hasCleanupFailure(error: unknown): boolean {
 }
 
 export function cliErrorExitCode(error: unknown): number {
+  // An incomplete cleanup outranks the signal that started the stop: a credential home may remain.
+  if (hasCleanupFailure(error)) {
+    return CLEANUP_FAILURE_EXIT_CODE;
+  }
   const requested = requestedCliExitCode(error);
   if (requested !== undefined) {
     return requested;
   }
-  if (error instanceof CfDebuggerError && error.code === "ABORTED") {
-    return 130;
-  }
-  return hasCleanupFailure(error) ? CLEANUP_FAILURE_EXIT_CODE : 1;
+  return error instanceof CfDebuggerError && error.code === "ABORTED" ? 130 : 1;
 }
 
 export function stopAllExitCode(

@@ -5,26 +5,22 @@ import nodeProcess from "node:process";
 import { attachSelfUpdate, registerSelfUpdateCommand } from "@saptools/core";
 import { Command } from "commander";
 
-import { readCurrentCfTarget, requireCurrentCfRegion } from "./cf.js";
-import type { CurrentCfTargetReadOptions } from "./cf.js";
 import {
   CLEANUP_FAILURE_EXIT_CODE,
   CleanupFailureError,
   cliErrorExitCode,
   describeCliError,
+  describeStopFailure,
   hasTunnelTerminationFailure,
   stopAllExitCode,
 } from "./cli-errors.js";
 import {
   parseOptionalInteger,
   parseSeconds,
-  readOptionalScopeOption,
   readRequiredOption,
 } from "./cli-input.js";
-import {
-  DEFAULT_NODE_INSPECTOR_PORT,
-  resolveNodeTarget,
-} from "./cloud-foundry/node-process.js";
+import { mergeSelector, resolveOptionalSessionKey, resolveSessionKey } from "./cli-scope.js";
+import { DEFAULT_NODE_INSPECTOR_PORT } from "./cloud-foundry/node-process.js";
 import { MAX_STARTUP_TIMEOUT_MS } from "./debug-session/constants.js";
 import { runDoctor } from "./debug-session/doctor.js";
 import { getDebuggerHandleTunnelError } from "./debug-session/lifecycle.js";
@@ -104,31 +100,6 @@ function logStatus(verbose: boolean, status: SessionStatus, message?: string): v
   nodeProcess.stdout.write(`[cf-debugger] ${status}${suffix}\n`);
 }
 
-function mergeSelector<
-  T extends { region?: string; org?: string; space?: string; app?: string },
->(selector: string | undefined, options: T): T {
-  if (selector === undefined) {
-    return options;
-  }
-  const parts = selector.split("/");
-  if (parts.length === 1 && parts[0]?.length !== 0) {
-    return { ...options, app: options.app ?? parts[0] };
-  }
-  if (parts.length === 4 && parts.every((part) => part.length > 0)) {
-    return {
-      ...options,
-      region: options.region ?? parts[0],
-      org: options.org ?? parts[1],
-      space: options.space ?? parts[2],
-      app: options.app ?? parts[3],
-    };
-  }
-  throw new CfDebuggerError(
-    "UNSAFE_INPUT",
-    "Invalid app selector. Expected <app> or non-empty <region>/<org>/<space>/<app> segments.",
-  );
-}
-
 interface StartupAbort {
   readonly signal: AbortSignal;
   requestedExitCode(): number | undefined;
@@ -140,14 +111,9 @@ interface StartupAbort {
 // it. `nohup` does not change this: Node resets inherited signal dispositions at startup.
 const STOP_SIGNALS = [["SIGHUP", 129], ["SIGINT", 130], ["SIGTERM", 143]] as const;
 
-let closedOutputIgnored = false;
-
-// A hung-up terminal can no longer be written to; a failed progress write must not end cleanup.
+// A hung-up terminal or a reader that went away can no longer be written to; a failed progress
+// write must not end the session before its cleanup runs.
 function ignoreClosedOutput(): void {
-  if (closedOutputIgnored) {
-    return;
-  }
-  closedOutputIgnored = true;
   const ignore = (): void => undefined;
   nodeProcess.stdout.on("error", ignore);
   nodeProcess.stderr.on("error", ignore);
@@ -161,7 +127,6 @@ function startupAbort(app: string): StartupAbort {
       if (requestedExitCode !== undefined) {
         return;
       }
-      ignoreClosedOutput();
       requestedExitCode = exitCode;
       controller.abort();
       nodeProcess.stderr.write(`\nAborting startup for ${app}...\n`);
@@ -199,18 +164,14 @@ function writeReady(
 }
 
 function writeCleanupError(error: unknown): void {
-  const message = error instanceof Error ? error.message : String(error);
-  nodeProcess.stderr.write(`Error during stop: ${message}\n`);
-  if (error instanceof AggregateError) {
-    // A combined disposal failure lists each step that did not finish, such as a retained home.
-    const steps: readonly unknown[] = error.errors;
-    nodeProcess.stderr.write(steps.map((step) => `  ${describeCliError(step)}`).join(""));
-  }
+  nodeProcess.stderr.write(describeStopFailure(error));
 }
 
 async function waitForHandle(
   app: string,
+  key: ResolvedSessionKey,
   handle: DebuggerHandle,
+  startup: StartupAbort,
 ): Promise<void> {
   let pendingDispose: Promise<void> | undefined;
   let requestedExitCode: number | undefined;
@@ -222,7 +183,6 @@ async function waitForHandle(
     return pendingDispose;
   };
   const stop = (exitCode: number) => (): void => {
-    ignoreClosedOutput();
     // The first stop signal decides the exit status, as during startup.
     requestedExitCode ??= exitCode;
     void dispose()
@@ -233,6 +193,15 @@ async function waitForHandle(
   };
   for (const [signal, exitCode] of STOP_SIGNALS) {
     nodeProcess.on(signal, stop(exitCode));
+  }
+  startup.dispose();
+  // A stop signal that arrived while the ready state was being written did not abort startup;
+  // stop the session now instead of leaving it running after its terminal is gone.
+  const pendingStop = startup.requestedExitCode();
+  if (pendingStop === undefined) {
+    writeReady(app, key, handle);
+  } else {
+    stop(pendingStop)();
   }
   const code = await handle.waitForExit();
   const tunnelError = getDebuggerHandleTunnelError(handle);
@@ -361,121 +330,14 @@ async function handleStart(
     if (exitCode !== undefined && typeof normalized === "object" && normalized !== null) {
       Reflect.set(normalized, "cliExitCode", exitCode);
     }
+    abort.dispose();
     throw normalized;
   } finally {
     deadline.dispose();
-    abort.dispose();
   }
-  writeReady(app, key, handle);
-  await waitForHandle(app, handle);
-}
-
-function currentCfOptions(signal?: AbortSignal): CurrentCfTargetReadOptions | undefined {
-  const command = nodeProcess.env["CF_DEBUGGER_CF_BIN"];
-  if (command === undefined && signal === undefined) {
-    return undefined;
-  }
-  return {
-    ...(command === undefined ? {} : { command }),
-    ...(signal === undefined ? {} : { signal }),
-  };
-}
-
-interface ResolvedCfScope {
-  readonly region: string;
-  readonly org: string;
-  readonly space: string;
-}
-
-function currentTargetReadError(error: unknown): CfDebuggerError {
-  return new CfDebuggerError(
-    "CF_TARGET_FAILED",
-    "No current CF target. Run `cf target -o <org> -s <space>` or pass --region/--org/--space.",
-    error instanceof Error ? error.message : String(error),
-  );
-}
-
-function missingCurrentTargetError(): CfDebuggerError {
-  return new CfDebuggerError(
-    "CF_TARGET_FAILED",
-    "No current CF target. Run `cf target -o <org> -s <space>` or pass --region/--org/--space.",
-  );
-}
-
-async function resolveCfScope(
-  region: string | undefined,
-  org: string | undefined,
-  space: string | undefined,
-  signal?: AbortSignal,
-): Promise<ResolvedCfScope> {
-  if (region !== undefined && org !== undefined && space !== undefined) {
-    return { region, org, space };
-  }
-  const current = await readCurrentCfTarget(currentCfOptions(signal)).catch((error: unknown) => {
-    if (
-      error instanceof CfDebuggerError &&
-      (error.code === "ABORTED" || error.code === "STARTUP_TIMEOUT")
-    ) {
-      throw error;
-    }
-    throw currentTargetReadError(error);
-  });
-  if (current === undefined) {
-    throw missingCurrentTargetError();
-  }
-  if (region !== undefined && current.region !== region) {
-    // Org and space names belong to one landscape; pairing them with another region could target,
-    // and with restart permission restart, a same-named app somewhere else.
-    throw new CfDebuggerError(
-      "UNSAFE_INPUT",
-      `--region ${region} differs from the current cf target's ` +
-        `${current.region === undefined ? `API endpoint ${current.apiEndpoint}` : `region ${current.region}`}; ` +
-        "pass --org and --space too, or omit --region.",
-    );
-  }
-  return {
-    region: region ?? requireCurrentCfRegion(current),
-    org: org ?? current.org,
-    space: space ?? current.space,
-  };
-}
-
-async function resolveSessionKey(
-  options: StopCommandOptions,
-  signal?: AbortSignal,
-): Promise<ResolvedSessionKey> {
-  const app = readRequiredOption(options.app, "--app or selector");
-  const region = readOptionalScopeOption(options.region, "--region");
-  const org = readOptionalScopeOption(options.org, "--org");
-  const space = readOptionalScopeOption(options.space, "--space");
-  const nodePid = parseOptionalInteger(options.nodePid, "--node-pid", 1);
-  const instance = parseOptionalInteger(options.instance, "--instance", 0);
-  const target = resolveNodeTarget({
-    ...(options.process === undefined ? {} : { process: options.process }),
-    ...(instance === undefined ? {} : { instance }),
-    ...(nodePid === undefined ? {} : { nodePid }),
-  });
-  const scope = await resolveCfScope(region, org, space, signal);
-  return {
-    ...scope,
-    app,
-    process: target.process,
-    instance: target.instance,
-    ...(options.apiEndpoint === undefined ? {} : { apiEndpoint: options.apiEndpoint }),
-    ...(target.nodePid === undefined ? {} : { nodePid: target.nodePid }),
-  };
-}
-
-async function resolveOptionalSessionKey(
-  options: StopCommandOptions,
-): Promise<ResolvedSessionKey | undefined> {
-  if (options.app === undefined) {
-    if (options.region !== undefined || options.org !== undefined || options.space !== undefined) {
-      readRequiredOption(options.app, "--app or selector");
-    }
-    return undefined;
-  }
-  return await resolveSessionKey(options);
+  // The startup listeners stay until waitForHandle has its own, so no signal meets a process
+  // without one.
+  await waitForHandle(app, key, handle, abort);
 }
 
 function writeStopResult(result: Awaited<ReturnType<typeof stopDebugger>>): void {

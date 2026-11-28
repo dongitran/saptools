@@ -78,15 +78,36 @@ function synthesizeApiEndpoint(regionKey: string): string {
   return `https://api.cf.${regionKey}.${domain}`;
 }
 
-// The rejected value is echoed for context, but never with credentials embedded before an "@".
-function redactEndpointUserinfo(raw: string): string {
-  const at = raw.lastIndexOf("@");
-  if (at === -1) {
-    return raw;
+// The rejected value is echoed for context, but only the parts that cannot carry a credential: a
+// parseable URL keeps its scheme and host, with userinfo, path, query, and fragment replaced.
+function parseHierarchicalUrl(raw: string): URL | undefined {
+  try {
+    const parsed = new URL(raw.trim());
+    // "user:pw@host" parses with "user" as its scheme and no host; it is no help here.
+    return parsed.host === "" ? undefined : parsed;
+  } catch {
+    return undefined;
   }
-  const schemeEnd = raw.indexOf("//");
-  const start = schemeEnd === -1 || schemeEnd > at ? 0 : schemeEnd + 2;
-  return `${raw.slice(0, start)}<redacted>${raw.slice(at)}`;
+}
+
+function redactEndpointUserinfo(raw: string): string {
+  const parsed = parseHierarchicalUrl(raw);
+  if (parsed === undefined) {
+    // Not a URL with a host (for example a password containing "?" or "#" cuts the authority
+    // short): hide everything before the last "@", the usual place for embedded credentials.
+    const at = raw.lastIndexOf("@");
+    if (at === -1) {
+      return raw;
+    }
+    const schemeEnd = raw.indexOf("//");
+    const start = schemeEnd === -1 || schemeEnd > at ? 0 : schemeEnd + 2;
+    return `${raw.slice(0, start)}<redacted>${raw.slice(at)}`;
+  }
+  const userinfo = parsed.username === "" && parsed.password === "" ? "" : "<redacted>@";
+  const path = parsed.pathname.length > 1 ? "/<redacted>" : "";
+  const query = parsed.search === "" ? "" : "?<redacted>";
+  const fragment = parsed.hash === "" ? "" : "#<redacted>";
+  return `${parsed.protocol}//${userinfo}${parsed.host}${path}${query}${fragment}`;
 }
 
 function rejectApiEndpoint(raw: string, reason: string): CfDebuggerError {
@@ -124,10 +145,12 @@ export function validateApiEndpointOverride(raw: unknown): string {
     throw rejectApiEndpoint(raw, "it is not a parseable absolute URL");
   }
   if (parsed.protocol !== "https:") {
+    // A value without a host (such as "user:pw@host") parses its first word as the scheme, so the
+    // scheme is named only when the value really has one.
+    const scheme = parsed.host === "" ? "" : `, not ${parsed.protocol.replace(":", "")}`;
     throw rejectApiEndpoint(
       raw,
-      `the scheme must be https, not ${parsed.protocol.replace(":", "")} ` +
-        "(credentials are sent to this endpoint)",
+      `the scheme must be https${scheme} (credentials are sent to this endpoint)`,
     );
   }
   if (parsed.username !== "" || parsed.password !== "") {

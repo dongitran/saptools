@@ -35,9 +35,18 @@ function hasExited(state: string | undefined): boolean {
 }
 
 // An exited process holds no port, but kill(pid, 0) succeeds until its parent reaps it, which a
-// suspended controller never does; on Linux the recorded process state decides.
+// suspended controller never does; on Linux the recorded process state decides. A process whose
+// main thread exited also shows "Z" while its other threads still run, so it must have one thread.
 function isZombie(pid: number): boolean {
-  return hasExited(linuxProcessStat(pid)?.[0]);
+  if (!hasExited(linuxProcessStat(pid)?.[0])) {
+    return false;
+  }
+  try {
+    const threads = /^Threads:\s*(\d+)$/m.exec(readFileSync(`/proc/${pid.toString()}/status`, "utf8"));
+    return threads === null || Number(threads[1]) <= 1;
+  } catch {
+    return true;
+  }
 }
 
 function hasLiveGroupMember(pgid: number): boolean {

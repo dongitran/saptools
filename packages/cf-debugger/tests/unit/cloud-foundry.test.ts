@@ -14,6 +14,7 @@ import {
   cfSshEnabled,
   cfTarget,
   parseSshEnabledOutput,
+  readCurrentCfTarget,
 } from "../../src/cloud-foundry/commands.js";
 import type {
   CfCommand,
@@ -689,14 +690,37 @@ describe("cf child process environment", () => {
   });
 
   it("keeps SAP and CF credentials out of every cf child's inherited environment", () => {
+    // Windows treats environment names case-insensitively.
+    process.env["Sap_Password"] = "mixed-case-sentinel";
     const env = buildEnv("/tmp/cf-home-under-test");
+    Reflect.deleteProperty(process.env, "Sap_Password");
 
-    for (const name of credentialNames) {
+    for (const name of [...credentialNames, "Sap_Password"]) {
       expect(env[name], name).toBeUndefined();
     }
     expect(env["CF_HOME"]).toBe("/tmp/cf-home-under-test");
     expect(env["CF_COLOR"]).toBe("false");
     expect(env["PATH"]).toBe(process.env["PATH"]);
+  });
+
+  it("keeps credentials out of the current-target read", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "cf-debugger-target-env-"));
+    const logPath = join(dir, "env.log");
+    const script = join(dir, "fake-cf.mjs");
+    await writeFile(script, [
+      "#!/usr/bin/env node",
+      "import { appendFileSync } from \"node:fs\";",
+      `appendFileSync(${JSON.stringify(logPath)}, JSON.stringify(["SAP_EMAIL", "SAP_PASSWORD", ` +
+        "\"CF_USERNAME\", \"CF_PASSWORD\"].filter((name) => process.env[name] !== undefined)));",
+      "process.stdout.write(\"API endpoint: https://api.cf.eu10.hana.ondemand.com\\norg: org-a\\nspace: dev\\n\");",
+    ].join("\n"));
+    await chmod(script, 0o755);
+    try {
+      await readCurrentCfTarget({ command: script });
+      expect(JSON.parse(await readFile(logPath, "utf8"))).toEqual([]);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 
   it("still hands cf auth its credentials explicitly through the environment", async () => {

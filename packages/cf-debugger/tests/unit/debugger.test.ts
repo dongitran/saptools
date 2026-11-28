@@ -71,6 +71,7 @@ vi.mock("../../src/cf.js", () => ({
 }));
 
 vi.mock("../../src/paths.js", () => ({
+  CF_DEBUGGER_LOCK_FILENAME: "cf-debugger-state-v2.lock",
   CF_DEBUGGER_STATE_FILENAME: "cf-debugger-state-v2.json",
   isOwnedSessionCfHomeDir: (sessionId: string, candidate: string): boolean =>
     candidate === mocks.sessionCfHomeDir(sessionId),
@@ -1954,6 +1955,32 @@ describe("stopDebugger", () => {
         pending: false,
       });
       expect(mocks.removeSession).toHaveBeenCalledWith("session-a");
+      expect(killSpy).not.toHaveBeenCalled();
+    } finally {
+      killSpy.mockRestore();
+    }
+  });
+
+  it("treats a tunnel that a racing stop ended during termination as stopped", async () => {
+    let alive = true;
+    mocks.isPidAlive.mockImplementation(
+      (candidate: number) => Math.abs(candidate) === session.pid && alive,
+    );
+    mocks.inspectPortOwnership.mockImplementation(async () => alive
+      ? { status: "owned" as const, pids: [session.pid] }
+      : { status: "not-listening" as const, pids: [] });
+    // The racing stop already claimed, ended and removed the session, so this stop's claim fails
+    // just before it would signal and termination reports "ownership-lost".
+    mocks.requestSessionStop.mockImplementation(async () => {
+      alive = false;
+      return undefined;
+    });
+    const killSpy = vi.spyOn(process, "kill").mockImplementation(() => true);
+    try {
+      await expect(stopDebugger({ sessionId: "session-a" })).resolves.toMatchObject({
+        sessionId: "session-a",
+        pending: false,
+      });
       expect(killSpy).not.toHaveBeenCalled();
     } finally {
       killSpy.mockRestore();

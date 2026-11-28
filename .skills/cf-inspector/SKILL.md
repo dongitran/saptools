@@ -166,8 +166,8 @@ has no `--allow-ssh-enable-restart` flag.
 
 - `SSH_NOT_ENABLED` (`SSH is disabled for <app>`): the app's own SSH flag is off while the space
   still allows SSH. Enabling it needs a restart, which interrupts the app for everyone using it, so
-  ask the user before doing either. With their approval, run the command the message prints; it
-  already targets the app's API, org, and space:
+  ask the user before doing either. With their approval, run the command the message prints; with
+  `@saptools/cf-debugger` 0.3.1 or newer it already targets the app's API, org, and space:
 
   ```bash
   cf login -a <api> -o <org> -s <space> && cf enable-ssh <app> && cf restart <app>

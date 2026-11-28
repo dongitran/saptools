@@ -208,6 +208,33 @@ describe("openReadyTunnel", () => {
     });
   });
 
+  it("names the signal that ended a tunnel before binding", async () => {
+    const session = createSession();
+    const child = createChild(42_002);
+    mocks.spawnSshTunnel.mockReturnValue(child);
+    mocks.updateSessionPid.mockResolvedValue({ ...session, pid: 42_002, tunnelPid: 42_002 });
+    mocks.probeTunnelReady.mockImplementation(
+      async (_port: number, _timeoutMs: number, signal?: AbortSignal) =>
+        await new Promise<boolean>((resolve) => {
+          signal?.addEventListener("abort", () => { resolve(false); }, { once: true });
+          Object.assign(child, { exitCode: null, signalCode: "SIGKILL" });
+          child.emit("close", null, "SIGKILL");
+        }),
+    );
+
+    await expect(openReadyTunnel({
+      options,
+      target: { process: "web", instance: 0 },
+      session,
+      context: { cfHome: session.cfHomeDir },
+      tunnelReadyTimeoutMs: 180_000,
+      onChild: vi.fn(),
+    })).rejects.toMatchObject({
+      code: "TUNNEL_NOT_READY",
+      message: "SSH tunnel was terminated by SIGKILL before binding local port 20123.",
+    });
+  });
+
   it.each([
     [1_000, "250ms"],
     [10_000, "2500ms"],

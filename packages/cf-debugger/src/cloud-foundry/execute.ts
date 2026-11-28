@@ -85,7 +85,8 @@ const CREDENTIAL_ENV_NAMES: ReadonlySet<string> = new Set([
 
 export function withoutCredentialEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   return Object.fromEntries(
-    Object.entries(env).filter(([name]) => !CREDENTIAL_ENV_NAMES.has(name)),
+    // Environment names are case-insensitive on Windows.
+    Object.entries(env).filter(([name]) => !CREDENTIAL_ENV_NAMES.has(name.toUpperCase())),
   );
 }
 

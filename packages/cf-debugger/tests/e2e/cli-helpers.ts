@@ -41,17 +41,41 @@ export interface CliCommandResult {
   readonly stderr: string;
 }
 
+// A command that should fail fast but keeps running (for example a start that unexpectedly reaches
+// ready) fails its test within this bound instead of hanging until the suite timeout.
+const RUN_CLI_COMMAND_TIMEOUT_MS = 60_000;
+
 export async function runCliCommand(
   env: NodeJS.ProcessEnv,
   args: readonly string[],
 ): Promise<CliCommandResult> {
   const running = spawnCli(env, args);
-  const result = await waitForCliExit(running.child);
-  return {
-    code: result.code,
-    stdout: running.stdout(),
-    stderr: running.stderr(),
-  };
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    const result = await Promise.race([
+      waitForCliExit(running.child),
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+          running.child.kill("SIGKILL");
+          reject(new Error(
+            `cf-debugger ${args.join(" ")} did not exit within ${RUN_CLI_COMMAND_TIMEOUT_MS.toString()}ms.\n` +
+              `stdout: ${running.stdout()}\nstderr: ${running.stderr()}`,
+          ));
+        }, RUN_CLI_COMMAND_TIMEOUT_MS);
+      }),
+    ]);
+    return {
+      code: result.code,
+      stdout: running.stdout(),
+      stderr: running.stderr(),
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function hasExited(child: ChildProcess): boolean {
+  return child.exitCode !== null || child.signalCode !== null;
 }
 
 export async function startCli(
@@ -100,7 +124,7 @@ export async function startCli(
 }
 
 export async function stopCli(child: ChildProcess): Promise<void> {
-  if (child.exitCode !== null) {
+  if (hasExited(child)) {
     return;
   }
   child.kill("SIGTERM");
@@ -116,7 +140,8 @@ export async function stopCli(child: ChildProcess): Promise<void> {
 }
 
 export async function waitForCliExit(child: ChildProcess): Promise<{ readonly code: number | null }> {
-  if (child.exitCode !== null) {
+  // A child killed by a signal has a null exitCode but has exited all the same.
+  if (hasExited(child)) {
     return { code: child.exitCode };
   }
   return await new Promise((resolvePromise, rejectPromise) => {

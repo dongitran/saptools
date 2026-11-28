@@ -96,8 +96,9 @@ When region, org, or space is omitted, the current `cf target` supplies it. A
 flag passed with an empty value, such as `--org "$ORG"` with `ORG` unset, or with
 surrounding whitespace, fails with `UNSAFE_INPUT` instead, so an unset variable
 cannot quietly mix the shell's own org or space into the target. For the same
-reason an explicit `--region` that differs from the current target's region
-needs `--org` and `--space` too.
+reason the current target's org and space are borrowed only for a session on
+its own API endpoint; a `--region` or `--api-endpoint` for another landscape
+needs `--org` and `--space` too. Both rules apply to `stop` and `status` as well.
 
 `start` stays in the foreground until it is stopped. `Ctrl+C`, `SIGTERM`, and
 closing the terminal (`SIGHUP`) stop the session in order and remove its tunnel
@@ -230,7 +231,9 @@ cf-debugger status eu10/my-org/dev/my-app --api-endpoint https://api.example
 OS process-start token to detect PID reuse; older records without the additive
 token retain the compatible PID-only check. A ready record is healthy only when
 the complete listener-owner set contains its recorded tunnel PID. Ownership
-that cannot be inspected remains explicit rather than being guessed.
+that cannot be inspected remains explicit rather than being guessed. Like
+`start`, `list` and `status` remove the owned, credential-bearing `CF_HOME` of
+each record they prune, and state and lock temp files older than a day.
 
 `status` prints `null` only when no exact session matches. Ambiguity is a coded
 `SESSION_AMBIGUOUS` failure; refine with session ID, API endpoint, or Node PID.
@@ -377,7 +380,7 @@ Credentials are passed to `cf auth` as `CF_USERNAME` and `CF_PASSWORD` in the
 child environment, never argv. Every other `cf` child, including the
 long-lived tunnel, starts without `SAP_EMAIL`, `SAP_PASSWORD`, `CF_USERNAME`,
 and `CF_PASSWORD` in its environment. An `--api-endpoint` rejected for embedding
-credentials is echoed with them redacted. CF command and tunnel diagnostics are bounded
+credentials or a query string is echoed with them redacted. CF command and tunnel diagnostics are bounded
 and redact sensitive values before they reach errors or verbose output.
 `CF_COLOR=false` is forced so ANSI escapes cannot corrupt output parsing.
 
@@ -424,7 +427,7 @@ domain code; it is never converted into success.
 | --- | --- |
 | `0` | Clean completion |
 | `1` | Coded operational/startup error, including `STARTUP_TIMEOUT` |
-| `70` | Tunnel or lifecycle cleanup failed; ownership state or a credential-bearing home may remain. The startup error is printed first, then each cleanup step that did not finish |
+| `70` | Tunnel or lifecycle cleanup failed; ownership state or a credential-bearing home may remain, even when a signal started the stop. The startup error is printed first, then each cleanup step that did not finish |
 | SSH child's nonzero code | An unexpected numeric SSH exit is preserved, for example `255` |
 | `128 + signal` | Tunnel child died from a signal, for example `137` for `SIGKILL` |
 | `129`, `130`, `143` | Stopped by `SIGHUP` (terminal closed), `SIGINT`, or `SIGTERM` after an orderly stop |

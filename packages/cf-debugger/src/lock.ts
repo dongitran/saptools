@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { Stats } from "node:fs";
-import { chmod, link, mkdir, open, readFile, stat, unlink, writeFile } from "node:fs/promises";
+import { chmod, link, mkdir, open, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { hostname } from "node:os";
 import { dirname } from "node:path";
 import process from "node:process";
@@ -215,10 +215,33 @@ async function reclaimAbandonedRecoveryLock(
   if (observation.status !== "present" || !observation.stale) {
     return;
   }
-  // Locks are published with their owner already written, so an owner-less recovery lock was left
-  // by a writer killed mid-way (or by an older release). Its fingerprint (inode, size, mtime) cannot
-  // match a newly published lock, so it is compare-and-deleted like an owner-less main lock.
-  await removeObservedLock(recoveryPath, observation);
+  if (observation.owner !== undefined) {
+    await removeOwnedLock(recoveryPath, observation.owner.token);
+    return;
+  }
+  await reclaimOwnerlessRecoveryLock(recoveryPath, observation.fingerprint);
+}
+
+// Locks are published with their owner already written, so an owner-less recovery lock was left by
+// a writer killed mid-way (or by an older release). Nothing serialises its reclaimers, so instead of
+// a stat-then-unlink that could delete a lock published in between, the file is first moved aside
+// atomically: only one reclaimer can take it, and one that took a newer lock puts it back.
+async function reclaimOwnerlessRecoveryLock(recoveryPath: string, fingerprint: string): Promise<void> {
+  const quarantinePath = `${recoveryPath}.${randomUUID()}.reclaim.tmp`;
+  try {
+    await rename(recoveryPath, quarantinePath);
+  } catch (error: unknown) {
+    if (errorCode(error) === "ENOENT") {
+      return;
+    }
+    throw error;
+  }
+  if (lockFingerprint(await stat(quarantinePath)) !== fingerprint) {
+    // A fourth process publishing between the rename and this link-back would still displace the
+    // newer lock; that window is far narrower than the stat-then-unlink it replaces.
+    await link(quarantinePath, recoveryPath).catch(() => false);
+  }
+  await unlink(quarantinePath).catch(() => false);
 }
 
 async function reclaimStaleLock(lockPath: string, staleMs: number): Promise<boolean> {
@@ -257,9 +280,6 @@ async function removeOwnedLock(lockPath: string, token: string): Promise<boolean
   });
 }
 
-// Filesystems without hard links report one of these from link().
-const NO_HARD_LINK_CODES: ReadonlySet<string> = new Set(["ENOSYS", "ENOTSUP", "EOPNOTSUPP", "EPERM"]);
-
 async function writeExclusively(lockPath: string, content: string): Promise<void> {
   const handle = await open(lockPath, "wx", 0o600);
   try {
@@ -277,12 +297,14 @@ async function writeExclusively(lockPath: string, content: string): Promise<void
 // later reclaim would have to wait out.
 async function publishLock(lockPath: string, content: string, token: string): Promise<void> {
   const pendingPath = `${lockPath}.${token}.tmp`;
-  await writeFile(pendingPath, content, { encoding: "utf8", flag: "wx", mode: 0o600 });
   try {
+    await writeFile(pendingPath, content, { encoding: "utf8", flag: "wx", mode: 0o600 });
     await link(pendingPath, lockPath);
     return;
   } catch (error: unknown) {
-    if (!NO_HARD_LINK_CODES.has(errorCode(error) ?? "")) {
+    // Only EEXIST means the lock is held. Any other failure, such as a filesystem without hard links
+    // (EPERM, ENOTSUP, or EISDIR/UNKNOWN for FAT on Windows), falls back to an exclusive create.
+    if (errorCode(error) === "EEXIST") {
       throw error;
     }
   } finally {

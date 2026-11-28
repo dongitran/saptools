@@ -20,6 +20,7 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock("../../src/paths.js", () => ({
+  CF_DEBUGGER_LOCK_FILENAME: "cf-debugger-state-v2.lock",
   CF_DEBUGGER_STATE_FILENAME: "cf-debugger-state-v2.json",
   isOwnedSessionCfHomeDir: mocks.isOwnedSessionCfHomeDir,
   saptoolsDir: mocks.saptoolsDir,
@@ -111,20 +112,25 @@ describe("orphan CF home cleanup", () => {
 
   it("opportunistically removes only stale state temp files", async (): Promise<void> => {
     const stale = join(tempDir, "cf-debugger-state-v2.json.dead.tmp");
+    // A lock publish killed between writing its pending file and linking it leaves one of these.
+    const staleLockTemp = join(tempDir, "cf-debugger-state-v2.lock.dead-token.tmp");
     const recent = join(tempDir, "cf-debugger-state-v2.json.active.tmp");
     const unrelated = join(tempDir, "unrelated.tmp");
     await Promise.all([
       writeFile(stale, "stale", "utf8"),
+      writeFile(staleLockTemp, "stale lock owner", "utf8"),
       writeFile(recent, "recent", "utf8"),
       writeFile(unrelated, "unrelated", "utf8"),
     ]);
     const oldTime = new Date(Date.now() - 25 * 60 * 60 * 1_000);
     await utimes(stale, oldTime, oldTime);
+    await utimes(staleLockTemp, oldTime, oldTime);
     mocks.readAndPruneActiveSessions.mockResolvedValue({ sessions: [], removed: [] });
 
     await pruneAndCleanupOrphans();
 
     await expect(access(stale)).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(access(staleLockTemp)).rejects.toMatchObject({ code: "ENOENT" });
     await expect(access(recent)).resolves.toBeUndefined();
     await expect(access(unrelated)).resolves.toBeUndefined();
   });

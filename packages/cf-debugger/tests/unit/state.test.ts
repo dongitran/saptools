@@ -1732,4 +1732,30 @@ describe("process liveness", () => {
       }
     },
   );
+
+  it.runIf(process.platform === "linux")(
+    "keeps a process group alive while a member outlives its zombie leader",
+    async () => {
+      // The setsid'd shell leads a new group, starts `sleep` in it, and exits unreaped.
+      const parent = spawn("sh", ["-c", "setsid sh -c 'sleep 5 & exit 0' & echo $!; exec sleep 5"], {
+        stdio: ["ignore", "pipe", "ignore"],
+      });
+      let leader = 0;
+      try {
+        const [chunk] = (await once(parent.stdout, "data")) as [Buffer];
+        leader = Number.parseInt(chunk.toString("utf8").trim(), 10);
+        await waitForZombie(leader);
+
+        expect(isPidAlive(leader)).toBe(false);
+        expect(isPidOrGroupAlive(leader)).toBe(true);
+      } finally {
+        try {
+          process.kill(-leader, "SIGKILL");
+        } catch {
+          // The group already exited.
+        }
+        parent.kill("SIGKILL");
+      }
+    },
+  );
 });

@@ -11,27 +11,32 @@ fixes change observable behavior; their bullets are marked **Behavior change**.
   it, the session record still reported it as healthy, and its credential-bearing `CF_HOME` stayed
   on disk. `nohup` never prevented this, because Node resets inherited signal handling at startup.
   Output that can no longer be written, to a closed terminal or to a reader that went away as in
-  `start … | head -1`, no longer crashes the controller before cleanup. When several stop signals
-  arrive, the first decides the exit status.
-- **A killed process can no longer lock the state for a day.** A lock file was created first and
-  its owner written second, so a process killed in between (`kill -9`, a CI timeout) left an empty
-  lock. An empty recovery lock was never reclaimed, so every command failed with
-  `STATE_LOCK_TIMEOUT` until the file was deleted by hand. Locks are now published with their owner
-  already written, and owner-less locks left by older releases are reclaimed once stale.
+  `start … | head -1`, no longer crashes the controller before cleanup. A stop signal that arrives
+  while the session is becoming ready still stops it, and when several stop signals arrive, the
+  first decides the exit status.
+- **A killed process can no longer lock the state.** A lock file was created first and its owner
+  written second, so a process killed in between (`kill -9`, a CI timeout) left an empty lock. An
+  empty recovery lock was never reclaimed, so every command failed with `STATE_LOCK_TIMEOUT` until
+  the file was deleted by hand (or `doctor --cleanup` treated it as stale a day later). Locks are
+  now published with their owner already written, falling back to an exclusive create on
+  filesystems without hard links. Owner-less locks left by older releases are reclaimed once stale,
+  and stray lock temp files are cleaned like state temp files.
 - **Behavior change: explicit empty `--region`, `--org` or `--space` values are rejected.** An
   empty or whitespace-only value, such as `--org "$ORG"` with `ORG` unset, was treated as omitted
   and filled from the shell's current `cf target` one field at a time. That could debug, and with
   restart permission restart, an app in a mixed target. Such values now fail with `UNSAFE_INPUT`
   before any cf command runs, as do values with surrounding whitespace, which were trimmed
-  silently. Omitted flags still fall back to the current target, except that an explicit
-  `--region` no longer borrows the org and space of a current target in another region.
+  silently. Omitted flags still fall back to the current target, but only for a session on that
+  target's own API endpoint: a `--region` or `--api-endpoint` that points at another landscape
+  now needs `--org` and `--space` too, instead of borrowing names that belong elsewhere.
 - **Stops no longer get lost or fail in races.**
   - A `stop` that arrived just as a session became ready reported "Stop requested" but never took
     effect; it now stops the session.
   - When two stops race for one session, the second no longer exits `70` with
     `TUNNEL_TERMINATION_FAILED` after the first already removed everything.
   - A tunnel that exited while its controller was suspended (`Ctrl+Z`) is an unreaped zombie. It
-    counted as alive, so `stop` and `stop --force` failed; on Linux it now counts as exited.
+    counted as alive, so `stop` failed and `stop --force` could only abandon the record; on Linux
+    it now counts as exited.
 - **`list` and `status` remove the CF homes of records they prune.** Pruning a stale record left
   its credential-bearing home on disk until a later `start` or `doctor --cleanup`.
 - **SAP and CF credentials stay out of every cf child except `cf auth`.** The tunnel, the remote
@@ -52,14 +57,16 @@ fixes change observable behavior; their bullets are marked **Behavior change**.
 - **Incomplete cleanup is reported in full.** A startup failure whose cleanup could not finish
   printed only "Debugger startup failed and resource cleanup was incomplete". It now prints the
   startup error and then each cleanup step that failed, such as a `CF_HOME_CLEANUP_FAILED` home
-  path, and a failed stop lists its incomplete steps the same way. After the startup deadline, the
-  same failure now exits `70` like other incomplete cleanups instead of `1`.
+  path, and a failed stop lists its incomplete steps the same way. The failure now always exits
+  `70`, which says a credential-bearing home may remain, including after the startup deadline
+  (it was `1`) and when a signal started the stop (it was the signal's code).
 - **Clearer tunnel and input errors.**
   - A tunnel that exits before binding says so, with its exit code, instead of reporting a bind
     timeout, and bind budgets under ten seconds are shown in milliseconds.
   - Numeric option errors name the flag and use seconds where the flag does, for example
     `--startup-timeout must be a whole number of seconds from 1 to 1800`.
-  - An `--api-endpoint` rejected for embedding credentials is echoed with them redacted.
+  - An `--api-endpoint` rejected for embedding credentials or a query string is echoed with them
+    redacted.
   - A busy `--port` falls back to a free port with a warning instead of silently.
   - The `stop` and `status` selector flags have help text.
 - **Exported types.** `SessionHealthStatus` and `SessionHealthVerdict`, used by

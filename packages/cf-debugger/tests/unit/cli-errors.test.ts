@@ -5,6 +5,7 @@ import {
   CleanupFailureError,
   cliErrorExitCode,
   describeCliError,
+  describeStopFailure,
   hasTunnelTerminationFailure,
   stopAllExitCode,
 } from "../../src/cli-errors.js";
@@ -53,6 +54,30 @@ describe("CLI error exit codes", () => {
     Reflect.set(failure, "cliExitCode", code);
 
     expect(cliErrorExitCode(failure)).toBe(code);
+  });
+
+  it("describes a failed stop with each step that did not finish", () => {
+    const failure = new AggregateError(
+      [new CfDebuggerError("CF_HOME_CLEANUP_FAILED", "home kept"), new Error("lock busy")],
+      "Debugger disposal failed",
+    );
+
+    expect(describeStopFailure(failure)).toBe(
+      "Error during stop: Debugger disposal failed\n" +
+        "  Error [CF_HOME_CLEANUP_FAILED]: home kept\n" +
+        "  Error: lock busy\n",
+    );
+    expect(describeStopFailure(new Error("plain"))).toBe("Error during stop: plain\n");
+  });
+
+  it("reports an incomplete cleanup ahead of the signal that started the stop", () => {
+    const failure = new CleanupFailureError(
+      [new CfDebuggerError("ABORTED", "cancelled"), new CfDebuggerError("CF_HOME_CLEANUP_FAILED", "kept")],
+      undefined,
+    );
+    Reflect.set(failure, "cliExitCode", 129);
+
+    expect(cliErrorExitCode(failure)).toBe(CLEANUP_FAILURE_EXIT_CODE);
   });
 
   it("describes a cleanup failure with the original error and every incomplete cleanup step", () => {

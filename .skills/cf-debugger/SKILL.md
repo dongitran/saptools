@@ -20,7 +20,7 @@ If `cf-debugger` is missing, install it: `npm install -g @saptools/cf-debugger`.
 1. Identify the app the user wants to debug. The app must be running Node.js.
 2. An app selector (either `<app>` or `<region>/<org>/<space>/<app>`) can be used as a positional argument. If the bare app name is used, the CLI will try to infer the region, org, and space from the current `cf target`. If that fails, ask the user for the full target or pass them explicitly.
 3. `cf-debugger start` stays in the foreground and keeps the tunnel open until it is stopped with `Ctrl+C`, `cf-debugger stop`, or by closing its terminal; each removes the tunnel and its credential-bearing `CF_HOME`. Run it in the background or in its own terminal, and stop it when the debugging is done.
-4. Pass `--region`, `--org`, and `--space` with real values or leave them out. An empty value (for example from an unset shell variable) fails with `UNSAFE_INPUT` instead of falling back to the current `cf target`.
+4. Pass `--region`, `--org`, and `--space` with real values or leave them out. An empty value (for example from an unset shell variable) fails with `UNSAFE_INPUT` instead of falling back to the current `cf target`. The current target's org and space are borrowed only for a session on its own API endpoint; with a `--region` or `--api-endpoint` for another landscape, pass `--org` and `--space` too.
 5. Ensure the credentials (`SAP_EMAIL` and `SAP_PASSWORD`) are available in the environment to perform `cf auth` if needed.
 
 ## Command Choice
