@@ -65,8 +65,8 @@ fixes change observable behavior; their bullets are marked **Behavior change**.
     timeout, and bind budgets under ten seconds are shown in milliseconds.
   - Numeric option errors name the flag and use seconds where the flag does, for example
     `--startup-timeout must be a whole number of seconds from 1 to 1800`.
-  - An `--api-endpoint` rejected for embedding credentials or a query string is echoed with them
-    redacted.
+  - A rejected `--api-endpoint` is echoed with only its scheme and host, so embedded credentials
+    or tokens in its path, query, or fragment never reach the error.
   - A busy `--port` falls back to a free port with a warning instead of silently.
   - The `stop` and `status` selector flags have help text.
 - **Exported types.** `SessionHealthStatus` and `SessionHealthVerdict`, used by

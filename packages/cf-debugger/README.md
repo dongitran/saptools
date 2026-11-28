@@ -379,8 +379,8 @@ editing the v2 JSON by hand.
 Credentials are passed to `cf auth` as `CF_USERNAME` and `CF_PASSWORD` in the
 child environment, never argv. Every other `cf` child, including the
 long-lived tunnel, starts without `SAP_EMAIL`, `SAP_PASSWORD`, `CF_USERNAME`,
-and `CF_PASSWORD` in its environment. An `--api-endpoint` rejected for embedding
-credentials or a query string is echoed with them redacted. CF command and tunnel diagnostics are bounded
+and `CF_PASSWORD` in its environment. A rejected `--api-endpoint` is echoed with
+only its scheme and host, so embedded credentials or tokens never reach the error. CF command and tunnel diagnostics are bounded
 and redact sensitive values before they reach errors or verbose output.
 `CF_COLOR=false` is forced so ANSI escapes cannot corrupt output parsing.
 
