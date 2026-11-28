@@ -121,6 +121,14 @@ describe("buildLogpointCondition", () => {
     expect(Number(event?.["n"])).toBeLessThan(1_000);
   });
 
+  it("cuts a long string inside a value before it is serialized", () => {
+    const [event] = payloadsOf(buildLogpointCondition(sentinel, "({ body: \"x\".repeat(1_000_000), id: 7 })", {
+      maxValueLength: 100,
+    }));
+    expect(String(event?.["v"])).toBe(`{"body":"${"x".repeat(91)}`);
+    expect(Number(event?.["n"])).toBeLessThan(1_000);
+  });
+
   it("calls a getter of the value once", () => {
     const counted = "(() => { globalThis.__getterCalls = 0; return { get id() { globalThis.__getterCalls += 1; return 7n; } }; })()";
     const evaluation = evaluateInFrame(`${buildLogpointCondition(sentinel, counted)} || globalThis.__getterCalls`);

@@ -61,12 +61,19 @@ function buildReporter(sentinel: string, bindingName: string, maxValueLength: nu
     "if (kind === \"bigint\") { return text(value) + \"n\"; }",
     "if (kind === \"number\") { return value === 0 && 1 / value < 0 ? \"-0\" : text(value); }",
     "const ancestors = [];",
-    // Each rendered value adds at least one character, so values past this
-    // budget would land beyond the cut anyway. Leaving them out bounds a large
-    // value, and a graph whose shared references would expand without end.
+    // `room` counts characters the rendering has at least produced: one per
+    // value, and a string's length. Whatever comes after the budget would land
+    // beyond the cut anyway, so it is left out, and a long string is cut to
+    // what can still show. That bounds a large value, a long nested string,
+    // and a graph whose shared references would expand without end.
     `let room = ${renderBudget(maxValueLength)};`,
     "return json.stringify(value, function (key, item) {",
     "if (room <= 0) { return undefined; }",
+    "if (typeof item === \"string\") {",
+    "const shown = item.length > room ? item.slice(0, room) : item;",
+    "room -= shown.length + 1;",
+    "return shown;",
+    "}",
     "room -= 1;",
     "if (typeof item === \"bigint\") { return text(item) + \"n\"; }",
     "if (typeof item !== \"object\" || item === null) { return item; }",
@@ -95,9 +102,9 @@ function buildReporter(sentinel: string, bindingName: string, maxValueLength: nu
 }
 
 /**
- * How many values are rendered, as source text. The k-th rendered value
- * starts at character k - 1 or later, so with one more value than the limit,
- * the text kept after the cut is complete. Without a limit there is no budget
+ * The rendering budget, as source text: a value starts no earlier than the
+ * characters counted before it, so with one more character than the limit the
+ * text kept after the cut is complete. Without a limit there is no budget
  * (`1 / 0`, which no local name can shadow, unlike `Infinity`).
  */
 function renderBudget(maxValueLength: number | undefined): string {

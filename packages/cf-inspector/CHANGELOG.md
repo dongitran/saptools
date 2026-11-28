@@ -31,7 +31,7 @@
 - Logpoint values:
   - `NaN`, `Infinity`, `-Infinity`, and `-0` arrive as such instead of `null` and `0`;
   - a BigInt inside an object is written as `"<digits>n"`, and a reference back to an enclosing object as `"[Circular]"`, instead of an error;
-  - objects and arrays are rendered only one value past `--max-value-length`. A large value, or a graph of shared references, used to be serialized in full on every hit before it was cut. For a value longer than the limit, `originalLength` now counts what was rendered;
+  - objects and arrays are rendered only a little past `--max-value-length`, and a long string inside them is cut before it is serialized. A large value, a long nested string, or a graph of shared references used to be serialized in full on every hit before it was cut. For a value longer than the limit, `originalLength` now counts what was rendered;
   - getters on the value run once;
   - error messages are cut to `--max-value-length` inside the inspectee, as values are.
 - `--remote-root` paths of two segments, such as `/opt/ms`, `/srv/gm`, or `/data/v`, are paths. A `/pattern/flags` value is a regex only when the pattern uses regex syntax.
