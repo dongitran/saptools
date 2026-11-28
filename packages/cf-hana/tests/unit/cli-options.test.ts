@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { integerOption } from "../../src/cli-options.js";
+import { integerOption, shellArgument } from "../../src/cli-options.js";
 
 describe("integerOption", () => {
   const parseRow = integerOption("--row");
@@ -21,5 +21,19 @@ describe("integerOption", () => {
     expect(() => parseRow("99999999999999999999")).toThrow(
       '--row must be a safe integer; received "99999999999999999999"',
     );
+  });
+});
+
+describe("shellArgument", () => {
+  it("leaves a plain value as it is", () => {
+    expect(shellArgument("CONTENT")).toBe("CONTENT");
+    expect(shellArgument("hana-primary")).toBe("hana-primary");
+  });
+
+  it("single-quotes a value a shell would split or expand", () => {
+    expect(shellArgument("MY COL")).toBe("'MY COL'");
+    expect(shellArgument("it's")).toBe("'it'\\''s'");
+    expect(shellArgument("$HOME")).toBe("'$HOME'");
+    expect(shellArgument("")).toBe("''");
   });
 });

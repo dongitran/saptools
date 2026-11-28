@@ -12,6 +12,7 @@ import {
   allocateLocalPort,
   isRecordedTunnelProcess,
   killTunnelProcess,
+  processCommandLine,
   probeLocalPort,
   spawnTunnel,
   withScopedCfSession,
@@ -87,6 +88,39 @@ describe("isRecordedTunnelProcess", () => {
   });
 });
 
+describe("processCommandLine", () => {
+  it("asks Windows for the command line through Win32_Process, where there is no /proc or ps", () => {
+    const calls: { readonly file: string; readonly args: readonly string[] }[] = [];
+    const run = (file: string, args: readonly string[]): string => {
+      calls.push({ file, args });
+      return '"C:\\Program Files\\CF\\cf.exe" ssh target-app -L 45678:hana.example.internal:443 -c "sleep 1200"\r\n';
+    };
+
+    expect(processCommandLine(4242, "win32", run)).toBe(
+      '"C:\\Program Files\\CF\\cf.exe" ssh target-app -L 45678:hana.example.internal:443 -c "sleep 1200"',
+    );
+    expect(calls[0]?.file).toBe("powershell.exe");
+    expect(calls[0]?.args.at(-1)).toBe("(Get-CimInstance Win32_Process -Filter 'ProcessId=4242').CommandLine");
+  });
+
+  it("reports no command line when Windows has no such process", () => {
+    expect(processCommandLine(4242, "win32", () => "\r\n")).toBeUndefined();
+    expect(
+      processCommandLine(4242, "win32", () => {
+        throw new Error("powershell missing");
+      }),
+    ).toBeUndefined();
+  });
+
+  it("never reads anything for a pid that is not a positive integer", () => {
+    const run = vi.fn(() => "cf ssh app -L 1:h:443");
+
+    expect(processCommandLine(0, "win32", run)).toBeUndefined();
+    expect(processCommandLine(-1, "linux", run)).toBeUndefined();
+    expect(run).not.toHaveBeenCalled();
+  });
+});
+
 describe("probeLocalPort", () => {
   it("resolves true once a listener is bound and false once it is closed", async () => {
     const port = await allocateLocalPort();
@@ -141,6 +175,50 @@ describe("spawnTunnel", () => {
     } finally {
       vi.unstubAllEnvs();
     }
+  });
+
+  it("keeps a ready forward tracked for interrupts until the caller releases it", async () => {
+    const child = new FakeChild(4242);
+    const kill = vi.fn();
+    Object.assign(child, { kill });
+    const { spawnProcess } = fakeSpawnProcess(child);
+    const stops: (() => void)[] = [];
+    let releases = 0;
+    const trackProcess = (stop: () => void): (() => void) => {
+      stops.push(stop);
+      return () => {
+        releases += 1;
+      };
+    };
+
+    const result = await spawnTunnel(
+      { ...BASE_PARAMS, deadline: Date.now() + 10_000 },
+      { spawnProcess, probePort: () => Promise.resolve(true), trackProcess },
+    );
+
+    expect(stops).toHaveLength(1);
+    expect(releases).toBe(0);
+    stops[0]?.();
+    expect(kill).toHaveBeenCalledWith("SIGTERM");
+    result?.release();
+    expect(releases).toBe(1);
+  });
+
+  it("stops tracking a forward that never became ready", async () => {
+    const child = new FakeChild(4242);
+    const { spawnProcess } = fakeSpawnProcess(child);
+    let releases = 0;
+    const trackProcess = (): (() => void) => () => {
+      releases += 1;
+    };
+
+    const result = await spawnTunnel(
+      { ...BASE_PARAMS, candidateTimeoutMs: 50, deadline: Date.now() + 50 },
+      { spawnProcess, probePort: () => Promise.resolve(false), killProcess: vi.fn(), trackProcess },
+    );
+
+    expect(result).toBeUndefined();
+    expect(releases).toBe(1);
   });
 
   it("unrefs the child once the tunnel is confirmed ready", async () => {

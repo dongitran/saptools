@@ -93,10 +93,33 @@ function cellValue(value: SqlParam | undefined, textLob: boolean): SqlParam {
  * hdb would collapse into the last one; a renamed column records the name HANA
  * reported in `sourceName`. Text LOB bytes are re-encoded as UTF-8.
  */
-export function shapeArrayRows(
+/**
+ * The reported columns, plus a `COLUMN_<n>` entry for every cell a row has
+ * beyond them, so a result whose metadata is short loses no values.
+ */
+function coveringColumns(
   columns: readonly QueryResultColumn[],
   rows: readonly (readonly SqlParam[])[],
+): readonly QueryResultColumn[] {
+  let width = columns.length;
+  for (const row of rows) {
+    width = Math.max(width, row.length);
+  }
+  if (width === columns.length) {
+    return columns;
+  }
+  const extra = Array.from({ length: width - columns.length }, (_, offset): QueryResultColumn => ({
+    name: `COLUMN_${String(columns.length + offset + 1)}`,
+    typeName: "UNKNOWN",
+  }));
+  return [...columns, ...extra];
+}
+
+export function shapeArrayRows(
+  reportedColumns: readonly QueryResultColumn[],
+  rows: readonly (readonly SqlParam[])[],
 ): ShapedRows {
+  const columns = coveringColumns(reportedColumns, rows);
   const names = uniqueColumnNames(columns.map((column) => column.name));
   const shapedColumns = columns.map((column, index): QueryResultColumn => {
     const name = names[index] ?? column.name;

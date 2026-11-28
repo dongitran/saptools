@@ -1,4 +1,4 @@
-// cspell:words ALPHANUM LONGDATE SECONDDATE DAYDATE SECONDTIME
+// cspell:words ALPHANUM LONGDATE SECONDDATE DAYDATE SECONDTIME EHDBCLOSE
 import { createClient } from "hdb";
 import type { HdbClient, HdbColumnMetadata, HdbStatement } from "hdb";
 
@@ -82,6 +82,31 @@ function toQueryError(error: Error): QueryError {
     ...(sqlState === undefined ? {} : { sqlState }),
     ...(code === undefined ? {} : { databaseCode: code }),
   });
+}
+
+/** Socket-level failures hdb reports through a request's callback when the connection ends. */
+const CONNECTION_ERROR_CODES: ReadonlySet<string> = new Set([
+  "EHDBCLOSE",
+  "ECONNRESET",
+  "ECONNABORTED",
+  "EPIPE",
+  "ETIMEDOUT",
+  "ENOTCONN",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "ENETDOWN",
+]);
+
+/** A failed request: a lost connection is a CONNECTION error, anything else a QueryError. */
+function toRequestError(error: Error): CfHanaError {
+  if ("code" in error && typeof error.code === "string" && CONNECTION_ERROR_CODES.has(error.code)) {
+    return new CfHanaError(
+      "CONNECTION",
+      `HANA connection failed before the statement finished: ${error.message}`,
+      { cause: error },
+    );
+  }
+  return toQueryError(error);
 }
 
 function toColumns(
@@ -191,6 +216,9 @@ class HdbConnection implements DriverConnection {
 
   destroy(): void {
     this.closed = true;
+    this.loseConnection(
+      new CfHanaError("CONNECTION", "HANA connection was dropped before the statement finished"),
+    );
     this.client.destroy();
   }
 
@@ -209,10 +237,11 @@ class HdbConnection implements DriverConnection {
     }
   }
 
+  /**
+   * Also runs after this side closed or destroyed the connection: hdb drops
+   * the callback of a request still in flight whichever side ends it.
+   */
   private loseConnection(error: CfHanaError): void {
-    if (this.closed) {
-      return;
-    }
     this.lostError ??= error;
     for (const fail of this.running) {
       fail(error);
@@ -232,14 +261,21 @@ class HdbConnection implements DriverConnection {
         reject(error);
       };
       this.running.add(fail);
-      start((error, value) => {
+      const settle = (error: Error | null, value: T): void => {
         this.running.delete(fail);
         if (error) {
-          reject(toQueryError(error));
+          reject(toRequestError(error));
         } else {
           resolve(value);
         }
-      });
+      };
+      try {
+        start(settle);
+      } catch (error) {
+        // hdb can throw while it encodes a request, before anything is sent.
+        this.running.delete(fail);
+        reject(toRequestError(error instanceof Error ? error : new Error(String(error))));
+      }
     });
   }
 
@@ -275,7 +311,9 @@ function openClient(client: HdbClient, timeoutMs: number): Promise<void> {
         return;
       }
       settled = true;
-      client.close();
+      // close() does nothing while the TCP connect is still pending, which
+      // left the socket keeping the process alive until the OS gave up.
+      client.destroy();
       reject(
         new CfHanaError(
           "TIMEOUT",

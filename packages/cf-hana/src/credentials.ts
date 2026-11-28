@@ -280,11 +280,15 @@ function bindingLabels(bindings: readonly HanaBinding[]): string {
   return bindings.map((binding, index) => binding.name ?? `#${String(index)}`).join(", ");
 }
 
+function schemaLabel(schema: string): string {
+  return schema === "" ? "no schema" : `schema ${schema}`;
+}
+
 /** `0 name (schema S), 1 unnamed (schema T)`: what tells same-app bindings apart. */
 function bindingsByIndex(bindings: readonly HanaBinding[]): string {
   return bindings
     .map((binding, index) =>
-      `${String(index)} ${binding.name ?? "unnamed"} (schema ${binding.credentials.schema})`,
+      `${String(index)} ${binding.name ?? "unnamed"} (${schemaLabel(binding.credentials.schema)})`,
     )
     .join(", ");
 }

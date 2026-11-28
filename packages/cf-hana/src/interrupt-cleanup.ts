@@ -5,34 +5,42 @@ type CleanupSignal = "SIGINT" | "SIGTERM" | "SIGHUP";
 const CLEANUP_SIGNALS: readonly CleanupSignal[] = ["SIGINT", "SIGTERM", "SIGHUP"];
 
 export interface InterruptHooks {
-  readonly once: (signal: CleanupSignal, listener: () => void) => void;
+  readonly on: (signal: CleanupSignal, listener: () => void) => void;
+  readonly off: (signal: CleanupSignal, listener: () => void) => void;
   readonly listenerCount: (signal: CleanupSignal) => number;
+  readonly onExit: (listener: () => void) => void;
   readonly removeDir: (path: string) => void;
-  readonly kill: (pid: number) => void;
   readonly raise: (signal: CleanupSignal) => void;
 }
 
 export interface InterruptCleanup {
   /** Remember a temporary directory until the returned function is called. */
   readonly trackDir: (path: string) => () => void;
-  /** Remember a process to stop until the returned function is called. */
-  readonly trackProcess: (pid: number) => () => void;
+  /**
+   * Remember how to stop a process until the returned function is called.
+   * A stop callback, not a pid: it can signal through the child's own handle,
+   * which never reaches an unrelated process that reused the pid.
+   */
+  readonly trackProcess: (stop: () => void) => () => void;
 }
 
 /**
- * A run interrupted with Ctrl-C or killed by a tool timeout skips every
- * `finally`, which left a temporary CF_HOME holding the CF access and
- * refresh tokens, a tunnel log directory, and a half-started `cf ssh`
- * forward behind. Tracked items are removed or stopped when such a signal
- * arrives; the signal is then raised again so the process still ends the
- * way it would have, unless the host program handles that signal itself.
+ * A run stopped by Ctrl-C or a tool timeout, or ended by `process.exit`,
+ * skips every `finally`, which left a temporary CF_HOME holding the CF access
+ * and refresh tokens, a tunnel log directory, and a half-started `cf ssh`
+ * forward behind. Tracked items are removed or stopped when the process
+ * exits, and when one of these signals arrives that the host program does not
+ * handle itself; the signal is then raised again so the process still ends
+ * the way it would have. `@saptools/core`'s `trackTempDir` does not fit here:
+ * it cannot stop processes, and it always exits with code 1, also in a host
+ * program that handles the signal and keeps running.
  */
 export function createInterruptCleanup(hooks: InterruptHooks): InterruptCleanup {
   const dirs = new Set<string>();
-  const pids = new Set<number>();
+  const stops = new Set<() => void>();
   let installed = false;
 
-  function cleanUp(signal: CleanupSignal): void {
+  function cleanUp(): void {
     for (const dir of dirs) {
       try {
         hooks.removeDir(dir);
@@ -40,18 +48,15 @@ export function createInterruptCleanup(hooks: InterruptHooks): InterruptCleanup 
         // Best-effort: keep removing the rest.
       }
     }
-    for (const pid of pids) {
+    for (const stop of stops) {
       try {
-        hooks.kill(pid);
+        stop();
       } catch {
         // Already gone.
       }
     }
     dirs.clear();
-    pids.clear();
-    if (hooks.listenerCount(signal) === 0) {
-      hooks.raise(signal);
-    }
+    stops.clear();
   }
 
   function install(): void {
@@ -60,10 +65,19 @@ export function createInterruptCleanup(hooks: InterruptHooks): InterruptCleanup 
     }
     installed = true;
     for (const signal of CLEANUP_SIGNALS) {
-      hooks.once(signal, () => {
-        cleanUp(signal);
-      });
+      const listener = (): void => {
+        // A host program with its own listener decides whether this signal
+        // ends the process; until it exits, the tracked items are still in use.
+        if (hooks.listenerCount(signal) > 1) {
+          return;
+        }
+        cleanUp();
+        hooks.off(signal, listener);
+        hooks.raise(signal);
+      };
+      hooks.on(signal, listener);
     }
+    hooks.onExit(cleanUp);
   }
 
   return {
@@ -74,26 +88,29 @@ export function createInterruptCleanup(hooks: InterruptHooks): InterruptCleanup 
         dirs.delete(path);
       };
     },
-    trackProcess: (pid) => {
+    trackProcess: (stop) => {
       install();
-      pids.add(pid);
+      stops.add(stop);
       return () => {
-        pids.delete(pid);
+        stops.delete(stop);
       };
     },
   };
 }
 
 const processHooks: InterruptHooks = {
-  once: (signal, listener) => {
-    process.once(signal, listener);
+  on: (signal, listener) => {
+    process.on(signal, listener);
+  },
+  off: (signal, listener) => {
+    process.removeListener(signal, listener);
   },
   listenerCount: (signal) => process.listenerCount(signal),
+  onExit: (listener) => {
+    process.on("exit", listener);
+  },
   removeDir: (path) => {
     rmSync(path, { recursive: true, force: true });
-  },
-  kill: (pid) => {
-    process.kill(pid, "SIGTERM");
   },
   raise: (signal) => {
     process.kill(process.pid, signal);

@@ -825,6 +825,35 @@ test("User interrupting a run with an explicit selector leaves no temporary CF l
   await expect(loginDirs()).resolves.toEqual([]);
 });
 
+test("User whose output reader stops early still gets the requested write and its real exit code", async () => {
+  const child = spawn("node", [CLI_PATH, "query", SELECTOR, "UPDATE ORDERS SET STATUS = 'DONE' WHERE ID = 7"], {
+    env: { ...process.env, SAPTOOLS_AUTO_UPDATE: "off", ...fakeEnv() },
+  });
+  // Close stderr before the first notice, as `2>&1 | head -1` would after one line.
+  child.stderr.destroy();
+  const exitCode = await new Promise<number | null>((resolve) => {
+    child.on("close", resolve);
+  });
+
+  expect(exitCode).toBe(0);
+  await expect(readFakeTraceEntries(home)).resolves.toEqual([
+    { sql: "SELECT * FROM ORDERS WHERE ID = 7", paramCount: 0 },
+    { sql: "UPDATE ORDERS SET STATUS = 'DONE' WHERE ID = 7", paramCount: 0 },
+  ]);
+});
+
+test("User whose output reader stops early sees a failing statement exit non-zero", async () => {
+  const child = spawn("node", [CLI_PATH, "query", SELECTOR, "UPDATE ORDERS SET STATUS = 'DONE' WHERE ID = 7"], {
+    env: { ...process.env, SAPTOOLS_AUTO_UPDATE: "off", ...fakeEnv({ failStatement: "dml" }) },
+  });
+  child.stderr.destroy();
+  const exitCode = await new Promise<number | null>((resolve) => {
+    child.on("close", resolve);
+  });
+
+  expect(exitCode).toBe(1);
+});
+
 test("User piping query output into a reader that stops early gets a quiet exit, not a crash", async () => {
   const child = spawn("node", [CLI_PATH, "query", SELECTOR, "SELECT * FROM ITEMS", "--read-only", "--format", "csv"], {
     env: { ...process.env, SAPTOOLS_AUTO_UPDATE: "off", ...fakeEnv() },

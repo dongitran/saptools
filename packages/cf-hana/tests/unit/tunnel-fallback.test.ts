@@ -629,6 +629,32 @@ describe("connectWithTunnelFallback: shortened direct timeout", () => {
   });
 });
 
+describe("connectWithTunnelFallback: cached tunnel and a shortened timeout", () => {
+  it("keeps a cached tunnel when only the caller's shortened timeout ran out through it", async () => {
+    const driver = new FakeHanaDriver();
+    const root = await tempRoot();
+    const config = ambientConfig();
+    driver.connectErrors.push(connectivityError()); // priming call's direct attempt fails
+    await connectWithTunnelFallback(driver, config, successOverrides(root, 4242, 39100));
+
+    const timeout = new CfHanaError("TIMEOUT", "HANA connection timed out after 300ms");
+    driver.connectErrors.push(timeout); // reuse through 39100 runs out of the shortened timeout
+    const killProcess = vi.fn();
+    await expect(
+      connectWithTunnelFallback(driver, { ...config, connectTimeoutMs: 300 }, {
+        cache: cacheOverrides(root, { killProcess, isTunnelProcess: () => true }),
+        process: successOverrides(root, 5555, 39200).process ?? {},
+      }),
+    ).rejects.toBe(timeout);
+
+    expect(killProcess).not.toHaveBeenCalled();
+    await expect(readTunnelCacheEntry(config.host, cacheOverrides(root))).resolves.toMatchObject({
+      localPort: 39100,
+      pid: 4242,
+    });
+  });
+});
+
 describe("connectWithTunnelFallback: raised tunnel ceiling", () => {
   afterEach(() => {
     vi.unstubAllEnvs();

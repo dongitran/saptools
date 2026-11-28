@@ -10,9 +10,8 @@ import { isRecordedTunnelProcess, killTunnelProcess, probeLocalPort } from "./pr
 const DEFAULT_ESTABLISHING_STALE_MS = 2 * DEFAULT_TUNNEL_FALLBACK_BUDGET_MS;
 /**
  * An establishing marker is created and written in one call, so it can be
- * read empty only for an instant. One still unreadable after this long was
- * left by an interrupted write, a full disk, or a record format this version
- * does not know, and is treated as abandoned.
+ * read empty only for an instant. One still not valid JSON after this long
+ * was left by an interrupted write or a full disk, and is treated as abandoned.
  */
 const UNREADABLE_RECORD_GRACE_MS = 2_000;
 const DEFAULT_POLL_INTERVAL_MS = 300;
@@ -141,12 +140,25 @@ async function parseTunnelCacheFile(path: string): Promise<TunnelCacheRecord | u
   }
 }
 
-/** Whether the file at `path` exists, cannot be read as a record, and is past the grace period. */
-async function isAbandonedUnreadableRecord(path: string, options: TunnelCacheOptions): Promise<boolean> {
-  if ((await parseTunnelCacheFile(path)) !== undefined) {
+function isJson(text: string): boolean {
+  try {
+    JSON.parse(text);
+    return true;
+  } catch {
     return false;
   }
+}
+
+/**
+ * Whether the file at `path` is not JSON at all (empty or cut off) and older
+ * than the grace period. A well-formed record this version cannot use, such
+ * as one in a newer format, belongs to the version that wrote it and is kept.
+ */
+async function isAbandonedUnreadableRecord(path: string, options: TunnelCacheOptions): Promise<boolean> {
   try {
+    if (isJson(await readFile(path, "utf8"))) {
+      return false;
+    }
     const { mtimeMs } = await stat(path);
     const now = options.now?.() ?? new Date();
     return now.getTime() - mtimeMs >= UNREADABLE_RECORD_GRACE_MS;

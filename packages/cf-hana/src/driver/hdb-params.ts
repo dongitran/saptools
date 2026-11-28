@@ -33,6 +33,8 @@ const DATE_TYPE_NAMES: ReadonlyMap<number, string> = new Map([
   [TIME_TYPE_CODE, "TIME"],
   [16, "TIMESTAMP"],
 ]);
+/** Character and text-LOB placeholders, which take a `Date` as its ISO text. */
+const TEXT_TYPE_CODES: ReadonlySet<number> = new Set([8, 9, 10, 11, 25, 26, 29, 30, 51, 52, 55]);
 const INTEGER_TEXT = /^[+-]?\d+$/;
 const NUMBER_TEXT = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/;
 const MAX_SHOWN_VALUE_LENGTH = 40;
@@ -119,14 +121,20 @@ function bindFloatText(value: string, typeName: string, position: number): strin
  * hdb writes date and time placeholders from text only, so a `Date` (a
  * declared `SqlParam`) failed with "Wrong input for TIMESTAMP type". Bind
  * it as the UTC text hdb parses: the date part for DATE, the time part for
- * TIME, and the full ISO timestamp otherwise.
+ * TIME, and the full ISO timestamp for TIMESTAMP and text placeholders. A
+ * numeric placeholder still gets the Date itself, as before.
  */
 function bindDate(value: Date, dataType: number, position: number): string {
+  const typeName = DATE_TYPE_NAMES.get(dataType) ?? "text";
   if (Number.isNaN(value.getTime())) {
-    const typeName = DATE_TYPE_NAMES.get(dataType) ?? "date";
     throw refuse(position, `must be a valid date for a ${typeName} placeholder`, "Invalid Date");
   }
   const iso = value.toISOString();
+  const year = value.getUTCFullYear();
+  // hdb's date parsing is unanchored, so year 10000 would bind as 0000.
+  if (year < 1 || year > 9999) {
+    throw refuse(position, `must be a date in the years 0001 to 9999 for a ${typeName} placeholder`, iso);
+  }
   if (dataType === DATE_TYPE_CODE) {
     return iso.slice(0, 10);
   }
@@ -142,7 +150,10 @@ function bindParameter(value: SqlParam, dataType: number, position: number): Sql
   if (floatTypeName !== undefined && typeof value === "string") {
     return bindFloatText(value, floatTypeName, position);
   }
-  return value instanceof Date ? bindDate(value, dataType, position) : value;
+  if (value instanceof Date && (DATE_TYPE_NAMES.has(dataType) || TEXT_TYPE_CODES.has(dataType))) {
+    return bindDate(value, dataType, position);
+  }
+  return value;
 }
 
 /**

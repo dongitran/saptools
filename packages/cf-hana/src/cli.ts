@@ -3,7 +3,7 @@ import { Command } from "commander";
 
 import { connect } from "./api.js";
 import { buildWriteBackupPlan } from "./backup.js";
-import { exitQuietlyOnBrokenPipe } from "./cli-broken-pipe.js";
+import { ignoreBrokenPipe } from "./cli-broken-pipe.js";
 import { printEmptyColumnsHint, printEmptyTablesHint } from "./cli-catalog-hints.js";
 import { exitOnUncaughtError } from "./cli-last-resort.js";
 import { integerOption } from "./cli-options.js";
@@ -315,7 +315,9 @@ function availableBindingsLine(info: HanaClientInfo): string | undefined {
   if (bindings !== undefined) {
     return bindings.length > 1
       ? bindings
-          .map((item) => `${String(item.index)} ${item.name ?? "unnamed"} (schema ${item.schema})`)
+          .map((item) =>
+            `${String(item.index)} ${item.name ?? "unnamed"} (${item.schema === "" ? "no schema" : `schema ${item.schema}`})`,
+          )
           .join(", ")
       : undefined;
   }
@@ -561,10 +563,10 @@ async function runInfo(selector: string, command: Command): Promise<void> {
 const QUERY_OUTPUT_HELP = `
 Output shapes:
   default SELECT: compact CSV (cells may be shortened to --cell-limit)
-  --format json: [{COLUMN: value, ...}] (lossless)
+  --format json: [{COLUMN: value, ...}] (lossless; NULL, '' and 'NULL' stay apart)
   --format json-compact: [value, ...] for one column; multiple columns use objects
-  --format csv: lossless RFC 4180 CSV
-  --format table: lossless aligned table
+  --format csv: RFC 4180 CSV with full values (NULL is an empty field)
+  --format table: aligned table with full values (NULL prints as NULL)
 `;
 const TABLES_OUTPUT_HELP = `
 JSON shapes:
@@ -584,7 +586,7 @@ function registerQueryCommand(program: Command): void {
     .option("--param <value>", "bind a SQL parameter (repeatable)", collectParam, [])
     .option("--save", "save exact returned rows for follow-up inspection", false)
     .option("--no-auto-save", "do not auto-save exact rows when compact output truncates cells")
-    .option("--format <format>", "lossless format: table, json, json-compact, or csv")
+    .option("--format <format>", "full-value format: table, json, json-compact, or csv")
     .option("--cell-limit <n>", "maximum visible characters per data cell", integerOption("--cell-limit"))
     .option("--result-ttl-minutes <n>", "minutes before a saved result expires", integerOption("--result-ttl-minutes"))
     .addHelpText("after", QUERY_OUTPUT_HELP);
@@ -651,7 +653,7 @@ function buildProgram(): Command {
   return program;
 }
 
-exitQuietlyOnBrokenPipe();
+ignoreBrokenPipe();
 exitOnUncaughtError();
 try {
   await buildProgram().parseAsync(process.argv);

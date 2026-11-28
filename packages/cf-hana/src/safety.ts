@@ -2,6 +2,7 @@
 import { DestructiveStatementError, ReadOnlyViolationError } from "./errors.js";
 import {
   isIdentifierChar,
+  keywordAt,
   skipLineComment,
   skipWhitespace,
   skipWhitespaceAndComments,
@@ -16,6 +17,7 @@ import {
   resolveWithStatement,
   skipBlockComment,
   skipQuotedText,
+  splitTopLevelStatements,
 } from "./statements.js";
 import type { StatementKind } from "./types.js";
 
@@ -27,9 +29,32 @@ const UNSCOPED_WRITE_KEYWORDS = new Set(["UPDATE", "DELETE"]);
  */
 const OPAQUE_WRITE_KEYWORDS = new Set(["CALL", "DO"]);
 
-/** An ODBC escape such as `{call P()}`, which the HANA server expands itself. */
-function startsWithOdbcEscape(sql: string): boolean {
-  return sql.charAt(skipWhitespaceAndComments(sql, 0)) === "{";
+/** `(SELECT ...)` or `((WITH ...))`: a read wrapped in parentheses, whose leading keyword is inside them. */
+function isParenthesizedRead(sql: string): boolean {
+  let index = skipWhitespaceAndComments(sql, 0);
+  if (sql.charAt(index) !== "(") {
+    return false;
+  }
+  while (sql.charAt(index) === "(") {
+    index = skipWhitespaceAndComments(sql, index + 1);
+  }
+  const { keyword } = keywordAt(sql, index);
+  return keyword === "SELECT" || keyword === "WITH";
+}
+
+/**
+ * A statement whose real shape the guard cannot see: no leading keyword at
+ * all (a leading `;`, an ODBC escape such as `{call P()}` that the server
+ * expands itself, a character the scanner does not read as whitespace),
+ * except a parenthesized read. Fail closed, as for an unresolved WITH.
+ */
+function hasNoReadableKeyword(sql: string, keyword: string): boolean {
+  return keyword === "" && !isParenthesizedRead(sql);
+}
+
+/** A routine-definition chain that also runs an anonymous block, which writes what it likes. */
+function chainRunsDoBlock(sql: string): boolean {
+  return splitTopLevelStatements(sql).some((segment) => firstKeyword(segment) === "DO");
 }
 
 export type GuardViolation = "read-only" | "destructive" | "multi-statement";
@@ -155,7 +180,11 @@ export function inspectStatement(sql: string): StatementInspection {
   const tail = withResolved === undefined ? sql : sql.slice(withResolved.index);
 
   if (kind === "ddl") {
-    return { kind, destructive: DESTRUCTIVE_DDL_KEYWORDS.has(keyword), multiStatement: false };
+    return {
+      kind,
+      destructive: DESTRUCTIVE_DDL_KEYWORDS.has(keyword) || chainRunsDoBlock(sql),
+      multiStatement: false,
+    };
   }
   if (kind === "dml") {
     const destructive =
@@ -181,7 +210,8 @@ export function inspectStatement(sql: string): StatementInspection {
     const unresolvedWith = leading === "WITH" && withResolved === undefined;
     return {
       kind,
-      destructive: OPAQUE_WRITE_KEYWORDS.has(keyword) || unresolvedWith || startsWithOdbcEscape(sql),
+      destructive:
+        OPAQUE_WRITE_KEYWORDS.has(keyword) || unresolvedWith || hasNoReadableKeyword(sql, keyword),
       multiStatement: false,
     };
   }
@@ -256,8 +286,8 @@ export function evaluateGuard(sql: string, config: GuardConfig): GuardDecision {
       violation: "destructive",
       reason:
         "destructive statement blocked (DROP/TRUNCATE/ALTER, unscoped UPDATE/DELETE, " +
-        "or unconditional matched MERGE DELETE); " +
-        "allow it explicitly to proceed",
+        "unconditional matched MERGE DELETE, or CALL, DO and other statements whose writes " +
+        "cannot be checked); allow destructive statements explicitly to run it",
     };
   }
 

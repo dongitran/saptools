@@ -110,6 +110,14 @@ describe("shapeArrayRows", () => {
     expect(shaped.rows[0]?.["B"]).toEqual(CESU8_GRINNING_FACE);
   });
 
+  it("names cells the column metadata does not cover instead of dropping them", () => {
+    const shaped = shapeArrayRows([{ name: "A", typeName: "INTEGER" }], [[1, "x", "y"]]);
+
+    expect(shaped.columns.map((column) => column.name)).toEqual(["A", "COLUMN_2", "COLUMN_3"]);
+    expect(shaped.rows).toEqual([{ A: 1, COLUMN_2: "x", COLUMN_3: "y" }]);
+    expect(shapeArrayRows([], [[7]]).rows).toEqual([{ COLUMN_1: 7 }]);
+  });
+
   it("keeps NULL text LOB cells as null", () => {
     const shaped = shapeArrayRows([{ name: "NC", typeName: "NCLOB" }], [[null]]);
 

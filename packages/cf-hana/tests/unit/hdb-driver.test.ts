@@ -1,4 +1,4 @@
-// cspell:words SECONDDATE CESU
+// cspell:words SECONDDATE CESU EHDBCLOSE
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { DriverConnectParams, DriverConnection } from "../../src/driver/types.js";
@@ -68,6 +68,10 @@ interface HdbMockState {
   connectDelayed?: boolean;
   pendingConnect?: (error: Error | null) => void;
   destroyCount?: number;
+  /** Fail every statement through hdb's callback with this error. */
+  execError?: Error;
+  /** Throw this from `statement.exec` itself, as hdb can before it sends anything. */
+  execThrows?: Error;
 }
 
 const connectParams: DriverConnectParams = {
@@ -102,7 +106,14 @@ function createMockClient(state: HdbMockState): MockClient {
     parameterMetadata: state.parameterMetadata ?? [],
     exec: (values, options, callback): void => {
       state.execCalls.push({ values, options });
+      if (state.execThrows !== undefined) {
+        throw state.execThrows;
+      }
       if (state.execHangs === true) {
+        return;
+      }
+      if (state.execError !== undefined) {
+        callback(state.execError, undefined);
         return;
       }
       callback(null, mockResultRows(state, resultSetMetadata, options));
@@ -418,17 +429,65 @@ describe("hdb driver", () => {
     expect(connection.isClosed()).toBe(true);
   });
 
-  it("drops the socket at once on destroy, without waiting for the running statement", async () => {
+  it("drops the socket at once on destroy and fails the running statement", async () => {
     const state = mockState({ execHangs: true });
     const connection = await openMockConnection(state);
     const running = connection.exec("SELECT ID FROM T", []);
+    await Promise.resolve();
 
     connection.destroy?.();
 
+    await expect(running).rejects.toMatchObject({
+      code: "CONNECTION",
+      message: "HANA connection was dropped before the statement finished",
+    });
     expect(state.destroyCount).toBe(1);
     expect(state.disconnectCount).toBe(0);
     expect(connection.isClosed()).toBe(true);
-    void running.catch(() => undefined);
+  });
+
+  it("fails a statement still running when its own close ends the connection", async () => {
+    const state = mockState({ execHangs: true });
+    const connection = await openMockConnection(state);
+    const running = connection.exec("SELECT ID FROM T", []);
+    await Promise.resolve();
+
+    await connection.close();
+
+    await expect(running).rejects.toMatchObject({ code: "CONNECTION" });
+  });
+
+  it("reports a socket failure that hdb passes to the statement as a connection error", async () => {
+    const closedByServer = Object.assign(new Error("Connection closed by server"), { code: "EHDBCLOSE" });
+    const state = mockState({ execError: closedByServer });
+    const connection = await openMockConnection(state);
+
+    await expect(connection.exec("SELECT ID FROM T", [])).rejects.toMatchObject({
+      code: "CONNECTION",
+      message: "HANA connection failed before the statement finished: Connection closed by server",
+    });
+  });
+
+  it("wraps an error hdb throws while sending a statement", async () => {
+    const state = mockState({ execThrows: new TypeError("Argument must be a string") });
+    const connection = await openMockConnection(state);
+
+    await expect(connection.exec("SELECT ID FROM T WHERE NAME = ?", [1])).rejects.toMatchObject({
+      code: "QUERY",
+      message: "Argument must be a string",
+    });
+  });
+
+  it("drops a connect that is still pending when the connect timeout fires", async () => {
+    const state = mockState({ connectDelayed: true });
+    mockHdbLibrary(state);
+    const { createHdbDriver } = await import("../../src/driver/hdb.js");
+
+    await expect(createHdbDriver().connect({ ...connectParams, connectTimeoutMs: 5 })).rejects.toMatchObject({
+      code: "TIMEOUT",
+    });
+
+    expect(state.destroyCount).toBe(1);
   });
 
   it("closes a login that completes after the connect timeout gave up on it", async () => {

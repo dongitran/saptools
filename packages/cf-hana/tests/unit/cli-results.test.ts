@@ -417,6 +417,16 @@ describe("result search", () => {
     expect(errors.text()).toBe("cf-hana: showing the first 1 match(es); raise --limit to see more\n");
   });
 
+  it("accepts the largest --limit without its one-match look-ahead overflowing", async () => {
+    vi.mocked(resultStore.readResultSession).mockResolvedValue(session());
+    captureStdout();
+    const errors = captureStderr();
+
+    await run("result", "search", "q0000000a", "alpha", "--limit", String(Number.MAX_SAFE_INTEGER));
+
+    expect(errors.text()).toBe("");
+  });
+
   it("prints no limit note when every match fits", async () => {
     vi.mocked(resultStore.readResultSession).mockResolvedValue(session());
     captureStdout();

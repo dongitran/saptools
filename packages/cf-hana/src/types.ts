@@ -138,6 +138,7 @@ export interface HanaClientInfo {
 export interface HanaBindingSummary {
   readonly index: number;
   readonly name?: string;
+  /** Empty when the binding's credentials name no schema. */
   readonly schema: string;
 }
 

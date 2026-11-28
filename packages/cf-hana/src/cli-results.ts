@@ -2,7 +2,7 @@ import { writeFile } from "node:fs/promises";
 
 import type { Command } from "commander";
 
-import { integerOption } from "./cli-options.js";
+import { integerOption, shellArgument } from "./cli-options.js";
 import {
   CLI_NAME,
   DEFAULT_CELL_LIMIT,
@@ -182,7 +182,7 @@ async function runShow(ref: string, options: ShowOptions): Promise<void> {
       `showing ${String(shown)} of ${String(window.originalLength)} ${unit} from offset ` +
         `${String(window.offset)}; page with --offset and --length, or write the exact value with ` +
         `'${CLI_NAME} result export ${session.ref} --row ${String(selected.row)} ` +
-        `--column ${selected.column} --output <file>'`,
+        `--column ${shellArgument(selected.column)} --output <file>'`,
     );
   }
 }
@@ -211,7 +211,7 @@ async function runSearch(ref: string, text: string, options: SearchOptions): Pro
   const limit = positive("--limit", options.limit, DEFAULT_RESULT_SEARCH_LIMIT);
   // One match past the limit tells whether the limit hid anything.
   const found = searchResultSession(session, text, {
-    limit: limit + 1,
+    limit: Math.min(limit + 1, Number.MAX_SAFE_INTEGER),
     previewLength: length,
     ...(options.row === undefined ? {} : { row: options.row }),
     ...(options.column === undefined ? {} : { column: options.column }),

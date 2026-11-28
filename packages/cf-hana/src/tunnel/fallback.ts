@@ -148,6 +148,11 @@ async function tryReadyRecord(
     config.onTunnelStatus?.(`connected via SSH tunnel through ${record.app}`);
     return connection;
   } catch (error) {
+    if (isConnectTimeoutFailure(error) && config.connectTimeoutMs < fullFallbackTimeoutMs()) {
+      // Only the caller's shortened timeout ran out; that says nothing
+      // against a tunnel another invocation may be using right now.
+      throw error;
+    }
     if (shouldDiscardTunnel(error)) {
       await discardQuietly(retireTunnelRecord(record, cacheOptions));
       return undefined;
@@ -229,6 +234,10 @@ async function finalizeCandidateConnection(
     // failed for an unrelated reason - keep the tunnel, surface the error.
     await discardQuietly(finalizeEstablishingReady(config.host, readyRecord, cacheOptions));
     throw error;
+  } finally {
+    // Recorded or stopped by now; an interrupt during the login above still
+    // stopped this forward, which no record knew of yet.
+    spawned.release();
   }
 }
 

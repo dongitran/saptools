@@ -1,3 +1,4 @@
+import { shellArgument } from "./cli-options.js";
 import type { HanaClient } from "./client.js";
 import { CLI_NAME } from "./config.js";
 import { QueryError, databaseCode, errorMessage } from "./errors.js";
@@ -81,7 +82,7 @@ function bindingLabel(binding: HanaBindingSummary): string {
 function bindingFlag(binding: HanaBindingSummary): string {
   return binding.name === undefined
     ? `--binding-index ${String(binding.index)}`
-    : `--binding ${binding.name}`;
+    : `--binding ${shellArgument(binding.name)}`;
 }
 
 /**

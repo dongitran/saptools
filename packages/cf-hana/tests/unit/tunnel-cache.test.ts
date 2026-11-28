@@ -204,6 +204,19 @@ describe("claimEstablishing with an unreadable record", () => {
     });
   });
 
+  it("leaves a well-formed record in a format this version does not know to the version that wrote it", async () => {
+    const root = await tempRoot();
+    const path = await writeUnreadableRecord(root, 60_000);
+    await writeFile(path, `${JSON.stringify({ version: 2, status: "ready", host: HOST, pid: 1 })}\n`);
+    const old = new Date(Date.now() - 60_000);
+    await utimes(path, old, old);
+
+    await expect(claimEstablishing(HOST, 222, ORG_A, { saptoolsRoot: root })).resolves.toEqual({ outcome: "wait" });
+    await reapStaleAndCrossOrgTunnels(ORG_A, { saptoolsRoot: root, killProcess: vi.fn() });
+
+    await expect(readFile(path, "utf8")).resolves.toContain('"version":2');
+  });
+
   it("waits on an unreadable record that another process may still be writing", async () => {
     const root = await tempRoot();
     await writeUnreadableRecord(root, 0);

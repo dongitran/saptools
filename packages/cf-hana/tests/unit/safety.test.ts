@@ -605,6 +605,44 @@ describe("evaluateGuard: statements whose writes the guard cannot see", () => {
   );
 });
 
+describe("evaluateGuard: statements without a leading keyword", () => {
+  const DEFAULT_GUARD = { readOnly: false, allowDestructive: false };
+
+  it.each([
+    "; DELETE FROM T",
+    ";;UPDATE T SET A = 1",
+    ";{call P()}",
+    "; DO BEGIN DELETE FROM T; END",
+    "\u0085DELETE FROM T",
+  ])("refuses %j in default mode instead of treating it as harmless", (sql) => {
+    expect(evaluateGuard(sql, DEFAULT_GUARD).allowed).toBe(false);
+  });
+
+  it.each([
+    "(SELECT 1 AS A FROM DUMMY)",
+    "(SELECT 1 FROM DUMMY) UNION ALL (SELECT 2 FROM DUMMY)",
+    " /* note */ ( ( WITH X AS (SELECT 1 AS A FROM DUMMY) SELECT A FROM X ) )",
+  ])("still runs the parenthesized read %j in default mode", (sql) => {
+    expect(evaluateGuard(sql, DEFAULT_GUARD).allowed).toBe(true);
+  });
+
+  it("requires --allow-destructive for a routine chain that also runs a DO block", () => {
+    const sql =
+      "CREATE PROCEDURE P AS BEGIN SELECT 1 FROM DUMMY; END; DO BEGIN DELETE FROM T; END";
+
+    expect(evaluateGuard(sql, DEFAULT_GUARD)).toMatchObject({ allowed: false, violation: "destructive" });
+    expect(evaluateGuard(sql, { readOnly: false, allowDestructive: true }).allowed).toBe(true);
+  });
+
+  it("names CALL and DO among the statements it blocks", () => {
+    expect(evaluateGuard("CALL APP.REFRESH()", DEFAULT_GUARD).reason).toBe(
+      "destructive statement blocked (DROP/TRUNCATE/ALTER, unscoped UPDATE/DELETE, " +
+        "unconditional matched MERGE DELETE, or CALL, DO and other statements whose writes " +
+        "cannot be checked); allow destructive statements explicitly to run it",
+    );
+  });
+});
+
 describe("evaluateGuard: reads with side effects in read-only mode", () => {
   it.each(["SELECT * INTO T2 FROM T1", "WITH X AS (SELECT 1 AS A FROM DUMMY) SELECT A INTO T2 FROM X"])(
     "refuses %j, which writes its result",

@@ -120,6 +120,22 @@ describe("bindParameters", () => {
     ]);
   });
 
+  it("leaves a Date for a numeric placeholder to hdb, as before", () => {
+    const at = new Date("2026-09-18T17:14:28.021Z");
+
+    expect(bindParameters([at, at], inputs(DOUBLE, BIGINT))).toEqual([at, at]);
+  });
+
+  it("refuses a Date outside the years HANA can store", () => {
+    expect(
+      bindError(() => bindParameters([new Date("+010000-01-01T00:00:00.000Z")], inputs(TIMESTAMP))).message,
+    ).toBe(
+      "Parameter 1 must be a date in the years 0001 to 9999 for a TIMESTAMP placeholder; " +
+        "received +010000-01-01T00:00:00.000Z",
+    );
+    expect(() => bindParameters([new Date("-000001-06-15T00:00:00.000Z")], inputs(DATE))).toThrow(QueryError);
+  });
+
   it("refuses an invalid Date", () => {
     expect(bindError(() => bindParameters([new Date(Number.NaN)], inputs(TIMESTAMP))).message).toBe(
       "Parameter 1 must be a valid date for a TIMESTAMP placeholder; received Invalid Date",
