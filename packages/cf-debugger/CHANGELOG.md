@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.2 — 2026-11-28
 
 This patch closes gaps found by live and black-box testing of the published 0.3.1 package. Three
 fixes change observable behavior; their bullets are marked **Behavior change**.
