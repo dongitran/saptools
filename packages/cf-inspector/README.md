@@ -368,18 +368,21 @@ Each event's `value` is what the expression returned:
 - a string, exactly as returned, also repeated in `raw`;
 - a number as JavaScript prints it, so `NaN`, `Infinity`, and `-0` survive;
 - the JSON text of any other value. Inside it, a BigInt is written as
-  `"<digits>n"`, and a reference back to an enclosing object as `"[Circular]"`;
+  `"<digits>n"`, `NaN`, the infinities, and `-0` as text such as `"NaN"`, and a
+  reference back to an enclosing object as `"[Circular]"`;
 - the `String()` text of a value with no JSON form, such as `"undefined"` or
   `"Symbol(tag)"`, and a BigInt as `"<digits>n"`.
 
 `type` is the value's `typeof`. A value or error message longer than
 `--max-value-length` is cut inside the inspectee, before it crosses the tunnel,
 and reported with `truncated: true` and its full `originalLength`. An object
-or array is rendered only a little past the limit, and a long string inside it
-is cut before it is serialized, so for one longer than the limit
-`originalLength` counts what was rendered rather than the whole value: a large
-value, a long nested string, or a graph of shared references would otherwise
-be serialized in full on every hit. `at` is the
+or array is rendered only a little past the limit: a long string inside it is
+cut before it is serialized, and an array or object with more entries than can
+show is read only as far as it shows, so the getters of the rest do not run.
+For a value longer than the limit, `originalLength` therefore counts what was
+rendered rather than the whole value; a large value, a long nested string, or
+a graph of shared references would otherwise be serialized in full on every
+hit. `at` is the
 `--at` location as given; when V8 moves the breakpoint to another line, the
 command warns about it once it is armed.
 

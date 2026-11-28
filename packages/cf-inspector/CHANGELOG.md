@@ -29,9 +29,9 @@
   - reports `movedTo` for a line without code: the line that V8 moves a breakpoint to, and where `log` and `snapshot` bind it;
   - fails with `INSPECTOR_CONNECTION_FAILED` when the connection is lost, rather than with a check error.
 - Logpoint values:
-  - `NaN`, `Infinity`, `-Infinity`, and `-0` arrive as such instead of `null` and `0`;
+  - `NaN`, `Infinity`, `-Infinity`, and `-0` arrive as such instead of `null` and `0`, also inside an object or array, where JSON has no form for them and they are written as text;
   - a BigInt inside an object is written as `"<digits>n"`, and a reference back to an enclosing object as `"[Circular]"`, instead of an error;
-  - objects and arrays are rendered only a little past `--max-value-length`, and a long string inside them is cut before it is serialized. A large value, a long nested string, or a graph of shared references used to be serialized in full on every hit before it was cut. For a value longer than the limit, `originalLength` now counts what was rendered;
+  - objects and arrays are rendered only a little past `--max-value-length`. A long string inside them is cut before it is serialized, and an array, typed array, or object with more entries than can show is read only as far as it shows, so the getters of the rest do not run. A large value, a long nested string, or a graph of shared references used to be serialized in full on every hit before it was cut. For a value longer than the limit, `originalLength` now counts what was rendered;
   - getters on the value run once;
   - error messages are cut to `--max-value-length` inside the inspectee, as values are.
 - `--remote-root` paths of two segments, such as `/opt/ms`, `/srv/gm`, or `/data/v`, are paths. A `/pattern/flags` value is a regex only when the pattern uses regex syntax.

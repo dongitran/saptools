@@ -62,45 +62,32 @@ export async function handleWatch(opts: WatchCommandOptions): Promise<void> {
   for (const expression of prepared.setupEvals) {
     warnOnMutationRisk(expression, "watch --setup-eval");
   }
-  let stoppedReason: WatchStopReason = "signal";
-  let emitted = 0;
-  const run: { finished: boolean; cleanupError?: Error } = { finished: false };
+  const outcome = await streamWatch(prepared, opts);
+  writeWatchSummary(outcome.stoppedReason, outcome.emitted, opts.json);
+  if (outcome.cleanupError !== undefined) {
+    throw outcome.cleanupError;
+  }
+}
+
+interface WatchOutcome {
+  stoppedReason: WatchStopReason;
+  emitted: number;
+  finished: boolean;
+  cleanupError?: Error;
+}
+
+async function streamWatch(prepared: PreparedWatchCommand, opts: WatchCommandOptions): Promise<WatchOutcome> {
+  const outcome: WatchOutcome = { stoppedReason: "signal", emitted: 0, finished: false };
   await withTerminationSignal(async (signal) => {
     await withSessions(prepared.target, async (group, port) => {
-      const host = prepared.target.kind === "port" ? prepared.target.host : "127.0.0.1";
-      const keepalive = startInspectorKeepalive(host, port);
-      const commandAbort = new AbortController();
-      const onSignal = (): void => {
-        commandAbort.abort();
-      };
-      signal.addEventListener("abort", onSignal, { once: true });
-      if (signal.aborted) {
-        // The signal arrived while the lock, tunnel, or connection was set up.
-        commandAbort.abort();
-      }
-      let keepaliveError: unknown;
-      void keepalive.failure.catch((error: unknown) => {
-        keepaliveError = error;
-        commandAbort.abort();
-      });
-      try {
-        const result = await runWatchGroup(group, prepared, opts, commandAbort.signal);
-        stoppedReason = result.stoppedReason;
-        emitted = result.emitted;
-        if (keepaliveError !== undefined) {
-          throw keepaliveError instanceof Error
-            ? keepaliveError
-            : new Error("Unknown inspector keepalive failure");
-        }
-        run.finished = true;
-      } finally {
-        keepalive.cancel();
-        signal.removeEventListener("abort", onSignal);
-      }
+      const result = await watchWithKeepalive(group, port, prepared, opts, signal);
+      outcome.stoppedReason = result.stoppedReason;
+      outcome.emitted = result.emitted;
+      outcome.finished = true;
     }, undefined, signal).catch((error: unknown) => {
-      if (run.finished) {
+      if (outcome.finished) {
         // The stream ended; only closing it failed. Its trailer comes first.
-        run.cleanupError = error instanceof Error ? error : new Error(String(error));
+        outcome.cleanupError = error instanceof Error ? error : new Error(String(error));
         return;
       }
       // A signal while the tunnel or the connection was still being set up:
@@ -109,13 +96,49 @@ export async function handleWatch(opts: WatchCommandOptions): Promise<void> {
         throw error;
       }
     });
-    if (stoppedReason === "signal" && stoppedByClosedOutput(signal)) {
-      stoppedReason = "output-closed";
+    if (outcome.stoppedReason === "signal" && stoppedByClosedOutput(signal)) {
+      outcome.stoppedReason = "output-closed";
     }
   });
-  writeWatchSummary(stoppedReason, emitted, opts.json);
-  if (run.cleanupError !== undefined) {
-    throw run.cleanupError;
+  return outcome;
+}
+
+/**
+ * Runs the watch loop while it probes the inspector. A failed probe stops the
+ * loop, and is reported once the loop has ended.
+ */
+async function watchWithKeepalive(
+  group: InspectorSessionGroup,
+  port: number,
+  prepared: PreparedWatchCommand,
+  opts: WatchCommandOptions,
+  signal: AbortSignal,
+): Promise<WatchLoopResult> {
+  const host = prepared.target.kind === "port" ? prepared.target.host : "127.0.0.1";
+  const keepalive = startInspectorKeepalive(host, port);
+  const commandAbort = new AbortController();
+  const onSignal = (): void => {
+    commandAbort.abort();
+  };
+  signal.addEventListener("abort", onSignal, { once: true });
+  if (signal.aborted) {
+    // The signal arrived while the lock, tunnel, or connection was set up.
+    commandAbort.abort();
+  }
+  let keepaliveError: unknown;
+  void keepalive.failure.catch((error: unknown) => {
+    keepaliveError = error;
+    commandAbort.abort();
+  });
+  try {
+    const result = await runWatchGroup(group, prepared, opts, commandAbort.signal);
+    if (keepaliveError !== undefined) {
+      throw keepaliveError instanceof Error ? keepaliveError : new Error("Unknown inspector keepalive failure");
+    }
+    return result;
+  } finally {
+    keepalive.cancel();
+    signal.removeEventListener("abort", onSignal);
   }
 }
 

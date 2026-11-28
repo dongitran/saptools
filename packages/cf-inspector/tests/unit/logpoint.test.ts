@@ -140,6 +140,38 @@ describe("buildLogpointCondition", () => {
     expect(Number(bytes?.["n"])).toBeLessThan(1_000);
   });
 
+  it("reads only the properties of a large object that can still show", () => {
+    const wide = [
+      "(() => {",
+      "const wide = {};",
+      "for (let i = 0; i < 20000; i += 1) {",
+      "Object.defineProperty(wide, \"k\" + i, { enumerable: true, get() { globalThis.__reads += 1; return i; } });",
+      "}",
+      "globalThis.__reads = 0;",
+      "return { wide };",
+      "})()",
+    ].join(" ");
+    const evaluation = evaluateInFrame(`${buildLogpointCondition(sentinel, wide, { maxValueLength: 100 })} || globalThis.__reads`);
+    expect(evaluation.results[0]).toBeLessThan(200);
+    const event = JSON.parse(evaluation.payloads[0] ?? "{}") as Record<string, unknown>;
+    expect(String(event["v"]).startsWith("{\"wide\":{\"k0\":0,\"k1\":1,")).toBe(true);
+  });
+
+  it("keeps NaN, infinities, and -0 inside a value as text", () => {
+    const special = "({ a: 0 / 0, b: 1 / 0, c: -1 / 0, d: -0, e: [0 / 0], f: 1.5, g: 0 })";
+    expect(payloadsOf(buildLogpointCondition(sentinel, special, { maxValueLength: 1_000 }))[0]).toMatchObject({
+      v: "{\"a\":\"NaN\",\"b\":\"Infinity\",\"c\":\"-Infinity\",\"d\":\"-0\",\"e\":[\"NaN\"],\"f\":1.5,\"g\":0}",
+      k: "object",
+    });
+  });
+
+  it("keeps an own property named __proto__ of a large object", () => {
+    const tricky = "(() => { const o = JSON.parse('{\"__proto__\":1,\"b\":2,\"c\":3}'); return o; })()";
+    expect(payloadsOf(buildLogpointCondition(sentinel, tricky, { maxValueLength: 1 }))[0]).toMatchObject({ v: "{" });
+    expect(payloadsOf(buildLogpointCondition(sentinel, tricky, { maxValueLength: 12 }))[0])
+      .toMatchObject({ v: "{\"__proto__\"" });
+  });
+
   it("still marks a reference back to an array that was cut to its head", () => {
     const loop = "(() => { const list = [1, 2, 3, 4, 5, 6, 7, 8, 9]; list[0] = list; return list; })()";
     const [event] = payloadsOf(buildLogpointCondition(sentinel, loop, { maxValueLength: 12 }));

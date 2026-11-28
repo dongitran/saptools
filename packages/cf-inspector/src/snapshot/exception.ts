@@ -140,6 +140,18 @@ export async function captureException(
     }
     return { error: "exception data has no objectId or value" };
   }
+  return await captureThrownObject(session, candidate, objectId, maxValueLength);
+}
+
+/** A thrown object, rendered from its properties; an Error keeps its message as the description. */
+async function captureThrownObject(
+  session: InspectorSession,
+  candidate: CdpExceptionData,
+  objectId: string,
+  maxValueLength: number,
+): Promise<ExceptionSnapshot> {
+  const type = asString(candidate.type);
+  const description = asString(candidate.description);
   // A thrown array is read like a captured one: only the elements shown.
   const arrayLength = arrayLengthOf(candidate);
   const properties = arrayLength === undefined ? await readExceptionProperties(session, objectId) : undefined;
@@ -148,16 +160,10 @@ export async function captureException(
     ? (properties === undefined ? undefined : { kind: "read", properties })
     : { kind: "array", objectId, arrayLength };
   const rendered = thrown === undefined ? undefined : await materializeObject(session, thrown, description);
-  if (rendered !== undefined) {
-    return buildResult(
-      type,
-      message ?? description,
-      rendered.value,
-      maxValueLength,
-      rendered.omittedCount,
-    );
+  if (rendered === undefined) {
+    return buildResult(type, description, description ?? "[exception]", maxValueLength);
   }
-  return buildResult(type, description, description ?? "[exception]", maxValueLength);
+  return buildResult(type, message ?? description, rendered.value, maxValueLength, rendered.omittedCount);
 }
 
 function buildResult(

@@ -9,7 +9,7 @@ import { parseBreakpointSpec } from "../../pathMapper.js";
 import { DEFAULT_STREAM_MAX_VALUE_LENGTH } from "../../snapshot/values.js";
 import { CfInspectorError } from "../../types.js";
 import type { RemoteRootSetting } from "../../types.js";
-import type { LogCommandOptions } from "../commandTypes.js";
+import type { LogCommandOptions, Target } from "../commandTypes.js";
 import { writeArmedEvent, writeLogEvent } from "../output.js";
 import { isAbortedBy, stoppedByClosedOutput, withTerminationSignal } from "../signals.js";
 import { parsePositiveInt, resolveTargetWithCurrentCfTarget, withSessions } from "../target.js";
@@ -22,6 +22,18 @@ import {
 
 export async function handleLog(opts: LogCommandOptions): Promise<void> {
   const target = await resolveTargetWithCurrentCfTarget(opts);
+  const outcome = await streamLog(target, prepareLog(opts));
+  // Written once the target lock is released and the tunnel is closed, so a
+  // command started on the trailer finds the target free.
+  writeLogSummary(outcome.stoppedReason, outcome.emitted, opts.json);
+  if (outcome.cleanupError !== undefined) {
+    throw outcome.cleanupError;
+  }
+}
+
+type PreparedLog = Omit<LogGroupOptions, "signal">;
+
+function prepareLog(opts: LogCommandOptions): PreparedLog {
   const location = parseBreakpointSpec(opts.at);
   const remoteRoot = parseRemoteRootOption(opts.remoteRoot);
   const durationSec = parsePositiveInt(opts.duration, "--duration");
@@ -40,32 +52,32 @@ export async function handleLog(opts: LogCommandOptions): Promise<void> {
   if (condition !== undefined) {
     warnOnMutationRisk(condition, "log --condition");
   }
-
-  const outcome: {
-    stoppedReason: LogStopReason;
-    emitted: number;
-    finished: boolean;
-    cleanupError?: Error;
-  } = {
-    stoppedReason: "signal",
-    emitted: 0,
-    finished: false,
+  return {
+    location,
+    expression,
+    remoteRoot,
+    ...(durationSec === undefined ? {} : { durationMs: durationSec * 1000 }),
+    ...(maxEvents === undefined ? {} : { maxEvents }),
+    ...(hitCount === undefined ? {} : { hitCount }),
+    ...(condition === undefined ? {} : { condition }),
+    maxValueLength,
+    json: opts.json,
+    emitReadyEvent: opts.readyEvent === true,
   };
+}
+
+interface LogOutcome {
+  stoppedReason: LogStopReason;
+  emitted: number;
+  finished: boolean;
+  cleanupError?: Error;
+}
+
+async function streamLog(target: Target, prepared: PreparedLog): Promise<LogOutcome> {
+  const outcome: LogOutcome = { stoppedReason: "signal", emitted: 0, finished: false };
   await withTerminationSignal(async (signal) => {
     await withSessions(target, async (group) => {
-      const result = await runLogGroup(group, {
-        location,
-        expression,
-        remoteRoot,
-        ...(durationSec === undefined ? {} : { durationMs: durationSec * 1000 }),
-        ...(maxEvents === undefined ? {} : { maxEvents }),
-        ...(hitCount === undefined ? {} : { hitCount }),
-        ...(condition === undefined ? {} : { condition }),
-        maxValueLength,
-        json: opts.json,
-        emitReadyEvent: opts.readyEvent === true,
-        signal,
-      });
+      const result = await runLogGroup(group, { ...prepared, signal });
       outcome.finished = true;
       outcome.stoppedReason = result.stoppedReason;
       outcome.emitted = result.emitted;
@@ -89,12 +101,7 @@ export async function handleLog(opts: LogCommandOptions): Promise<void> {
       outcome.stoppedReason = "output-closed";
     }
   });
-  // Written once the target lock is released and the tunnel is closed, so a
-  // command started on the trailer finds the target free.
-  writeLogSummary(outcome.stoppedReason, outcome.emitted, opts.json);
-  if (outcome.cleanupError !== undefined) {
-    throw outcome.cleanupError;
-  }
+  return outcome;
 }
 
 type LogStopReason = LogGroupResult["stoppedReason"] | "output-closed";

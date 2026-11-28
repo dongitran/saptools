@@ -45,54 +45,19 @@ export interface LogpointConditionOptions {
  * `-0` survive), or the JSON text of any other value. Inside that JSON a
  * BigInt is written as its digits and `n`, and a reference back to an
  * enclosing object as "[Circular]"; a value with no JSON form at all is
- * `String(value)`. With a length limit, rendering stops one value past it,
- * so for an object or array longer than the limit `n` counts what was
- * rendered rather than the whole value.
+ * `String(value)`. Inside that JSON, `NaN`, the infinities, and `-0` are
+ * written as text too, since JSON has no form for them. With a length limit,
+ * rendering stops a little past it, so for a value longer than the limit `n`
+ * counts what was rendered rather than the whole value.
  */
 function buildReporter(sentinel: string, bindingName: string, maxValueLength: number | undefined): string {
   const sentinelLiteral = JSON.stringify(sentinel);
   return [
     "((read) => {",
     `const globalObject = ${GLOBAL_OBJECT};`,
-    "const { JSON: json, Date: date, String: text, Array: list, ArrayBuffer: buffers, Map: lookup } = globalObject;",
-    "const render = (value) => {",
-    "const kind = typeof value;",
-    "if (kind === \"string\") { return value; }",
-    "if (kind === \"bigint\") { return text(value) + \"n\"; }",
-    "if (kind === \"number\") { return value === 0 && 1 / value < 0 ? \"-0\" : text(value); }",
-    "const ancestors = [];",
-    // The head that stands in for a long array, mapped to that array.
-    "const heads = new lookup();",
-    // `room` counts characters the rendering has at least produced: one per
-    // value, and a string's length. Whatever comes after the budget would land
-    // beyond the cut anyway, so it is left out, and a long string is cut to
-    // what can still show. That bounds a large value, a long nested string,
-    // and a graph whose shared references would expand without end.
-    `let room = ${renderBudget(maxValueLength)};`,
-    "return json.stringify(value, function (key, item) {",
-    "if (room <= 0) { return undefined; }",
-    "if (typeof item === \"string\") {",
-    "const shown = item.length > room ? item.slice(0, room) : item;",
-    "room -= shown.length + 1;",
-    "return shown;",
-    "}",
-    "room -= 1;",
-    "if (typeof item === \"bigint\") { return text(item) + \"n\"; }",
-    "if (typeof item !== \"object\" || item === null) { return item; }",
-    "const holder = heads.get(this) ?? this;",
-    "while (ancestors.length > 0 && ancestors[ancestors.length - 1] !== holder) { ancestors.pop(); }",
-    "if (ancestors.includes(item)) { return \"[Circular]\"; }",
-    "ancestors.push(item);",
-    // JSON.stringify visits every slot of an array, writing null for each one
-    // left out, so an array longer than the budget is replaced by its head.
-    "const indexed = list.isArray(item) || (buffers.isView(item) && typeof item.length === \"number\");",
-    "if (!indexed || !(item.length > room)) { return item; }",
-    "const head = list.isArray(item) ? [] : {};",
-    "for (let i = 0; i < room; i += 1) { head[i] = item[i]; }",
-    "heads.set(head, item);",
-    "return head;",
-    "}) ?? text(value);",
-    "};",
+    "const { JSON: json, Date: date, String: text, Number: numbers, Object: objects } = globalObject;",
+    "const { Array: list, ArrayBuffer: buffers, Map: lookup } = globalObject;",
+    ...buildRenderer(maxValueLength),
     "let payload;",
     "try {",
     "const value = read();",
@@ -109,6 +74,80 @@ function buildReporter(sentinel: string, bindingName: string, maxValueLength: nu
     "return false;",
     "})",
   ].join("\n");
+}
+
+/**
+ * Source of `render`, which turns any value into the text sent as `v`. Objects
+ * go through JSON.stringify with a replacer that writes BigInt values and the
+ * numbers JSON cannot hold as text, marks a reference back to an enclosing
+ * object as "[Circular]", and keeps to the rendering budget.
+ */
+function buildRenderer(maxValueLength: number | undefined): readonly string[] {
+  return [
+    "const numberText = (number) => number === 0 && 1 / number < 0 ? \"-0\" : text(number);",
+    "const render = (value) => {",
+    "const kind = typeof value;",
+    "if (kind === \"string\") { return value; }",
+    "if (kind === \"bigint\") { return text(value) + \"n\"; }",
+    "if (kind === \"number\") { return numberText(value); }",
+    "const ancestors = [];",
+    // The head that stands in for a long array or object, mapped to it.
+    "const heads = new lookup();",
+    // `room` counts characters the rendering has at least produced: one per
+    // value, and a string's length. Whatever comes after the budget would land
+    // beyond the cut anyway, so it is left out, and a long string is cut to
+    // what can still show. That bounds a large value, a long nested string,
+    // and a graph whose shared references would expand without end.
+    `let room = ${renderBudget(maxValueLength)};`,
+    ...buildHeadCopy(),
+    "return json.stringify(value, function (key, item) {",
+    ...buildReplacerBody(),
+    "}) ?? text(value);",
+    "};",
+  ];
+}
+
+/**
+ * Source of `headOf`. JSON.stringify reads every element of an array, and
+ * every property of an object, before the replacer can leave it out, and it
+ * writes null for each array slot left out. So an array, typed array, or
+ * object with more entries than the budget can show is replaced by a copy of
+ * its first entries: the rest is never read, and no getter of it runs.
+ */
+function buildHeadCopy(): readonly string[] {
+  return [
+    "const headOf = (item) => {",
+    "const indexed = list.isArray(item) || (buffers.isView(item) && typeof item.length === \"number\");",
+    "const names = indexed ? undefined : objects.keys(item);",
+    "if (!((indexed ? item.length : names.length) > room)) { return item; }",
+    // A null prototype keeps an own property named __proto__ a property.
+    "const head = list.isArray(item) ? [] : (indexed ? {} : objects.create(null));",
+    "for (let i = 0; i < room; i += 1) { const name = indexed ? i : names[i]; head[name] = item[name]; }",
+    "heads.set(head, item);",
+    "return head;",
+    "};",
+  ];
+}
+
+/** Source of the replacer that `render` passes to JSON.stringify. */
+function buildReplacerBody(): readonly string[] {
+  return [
+    "if (room <= 0) { return undefined; }",
+    "if (typeof item === \"string\") {",
+    "const shown = item.length > room ? item.slice(0, room) : item;",
+    "room -= shown.length + 1;",
+    "return shown;",
+    "}",
+    "room -= 1;",
+    "if (typeof item === \"number\") { return numbers.isFinite(item) && !(item === 0 && 1 / item < 0) ? item : numberText(item); }",
+    "if (typeof item === \"bigint\") { return text(item) + \"n\"; }",
+    "if (typeof item !== \"object\" || item === null) { return item; }",
+    "const holder = heads.get(this) ?? this;",
+    "while (ancestors.length > 0 && ancestors[ancestors.length - 1] !== holder) { ancestors.pop(); }",
+    "if (ancestors.includes(item)) { return \"[Circular]\"; }",
+    "ancestors.push(item);",
+    "return headOf(item);",
+  ];
 }
 
 /**

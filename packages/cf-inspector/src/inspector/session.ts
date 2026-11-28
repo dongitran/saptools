@@ -212,20 +212,35 @@ async function abortableConnectStep<T>(
   }
 }
 
-export async function connectInspector(options: InspectorConnectOptions): Promise<InspectorSession> {
+interface SelectedTarget {
+  readonly target: InspectorTarget;
+  readonly targetIndex: number;
+  readonly targetCount: number;
+}
+
+/** Reads `/json/list` and picks the target at `options.targetIndex` (default 0). */
+async function selectTarget(
+  options: Pick<InspectorConnectOptions, "host" | "port" | "targetIndex" | "signal">,
+  connectTimeoutMs: number,
+): Promise<SelectedTarget> {
   const host = options.host ?? DEFAULT_HOST;
-  const connectTimeoutMs = options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
   throwIfConnectAborted(options.signal);
   const targets = await discoverInspectorTargets(host, options.port, connectTimeoutMs, options.signal);
   const targetIndex = options.targetIndex ?? 0;
   const target = targets[targetIndex];
-  if (!target) {
+  if (target === undefined) {
     throw new CfInspectorError(
       "INSPECTOR_DISCOVERY_FAILED",
       `No inspector target at index ${targetIndex.toString()} on ${host}:${options.port.toString()} (available: ${targets.length.toString()})`,
     );
   }
   throwIfConnectAborted(options.signal);
+  return { target, targetIndex, targetCount: targets.length };
+}
+
+export async function connectInspector(options: InspectorConnectOptions): Promise<InspectorSession> {
+  const connectTimeoutMs = options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
+  const { target, targetIndex, targetCount } = await selectTarget(options, connectTimeoutMs);
   const client = await CdpClient.connect({
     url: target.webSocketDebuggerUrl,
     connectTimeoutMs,
@@ -241,7 +256,7 @@ export async function connectInspector(options: InspectorConnectOptions): Promis
           workerDiscovery.enable(),
           initSession(client, target, { kind: "main" }, { enableDomains, skipAllPauses }),
         ]);
-        return withWorkerMetadata(session, workerDiscovery, targetIndex, targets.length);
+        return withWorkerMetadata(session, workerDiscovery, targetIndex, targetCount);
       }
       await workerDiscovery.enable();
       const workerSession = await initWorkerSession(
@@ -249,7 +264,7 @@ export async function connectInspector(options: InspectorConnectOptions): Promis
         workerDiscovery,
         { workerIndex: options.workerIndex, workerId: options.workerId },
         targetIndex,
-        targets.length,
+        targetCount,
         { enableDomains, skipAllPauses },
       );
       await releaseWorkerOnTargetExit(client, workerSession);
@@ -311,52 +326,51 @@ async function initWorkerSession(
   return withWorkerMetadata(session, discovery, targetIndex, targetCount, workerIndex, parent);
 }
 
+interface ExitRelay {
+  readonly onTargetExit: () => void;
+  readonly attach: (group: DynamicInspectorSessionGroup) => void;
+}
+
+/**
+ * Passes the main isolate's exit to the group once it exists, which releases
+ * its workers before it closes the connection. While the group is still being
+ * set up there are no workers to release, and the connection simply closes.
+ */
+function createExitRelay(parent: CdpClient): ExitRelay {
+  let release = (): void => {
+    parent.dispose(targetExitError());
+  };
+  return {
+    onTargetExit: (): void => {
+      release();
+    },
+    attach: (group): void => {
+      release = (): void => {
+        void group.releaseForTargetExit();
+      };
+    },
+  };
+}
+
 export async function connectInspectorGroup(
   options: Omit<InspectorConnectOptions, "workerIndex" | "workerId" | "enableDomains">,
 ): Promise<InspectorSessionGroup> {
-  const host = options.host ?? DEFAULT_HOST;
   const connectTimeoutMs = options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
-  throwIfConnectAborted(options.signal);
-  const targets = await discoverInspectorTargets(host, options.port, connectTimeoutMs, options.signal);
-  const targetIndex = options.targetIndex ?? 0;
-  const target = targets[targetIndex];
-  if (target === undefined) {
-    throw new CfInspectorError(
-      "INSPECTOR_DISCOVERY_FAILED",
-      `No inspector target at index ${targetIndex.toString()} on ${host}:${options.port.toString()} (available: ${targets.length.toString()})`,
-    );
-  }
-  throwIfConnectAborted(options.signal);
+  const { target, targetIndex, targetCount } = await selectTarget(options, connectTimeoutMs);
   const parent = await CdpClient.connect({ url: target.webSocketDebuggerUrl, connectTimeoutMs });
   const discovery = new NodeWorkerDiscovery(parent);
   const skipAllPauses = options.skipAllPauses === true;
-  // Once the group exists it releases its workers before it closes the
-  // connection; until then there are none to release.
-  let releaseForTargetExit = (): void => {
-    parent.dispose(targetExitError());
-  };
+  const exitRelay = createExitRelay(parent);
   try {
     return await abortableConnectStep(parent, options.signal, async () => {
       // Independent CDP domains: sent together to save a round trip. Workers
       // reported meanwhile are kept by the discovery and attached below.
       const [, main] = await Promise.all([
         discovery.enable(),
-        initSession(parent, target, { kind: "main" }, {
-          skipAllPauses,
-          onTargetExit: (): void => {
-            releaseForTargetExit();
-          },
-        }),
+        initSession(parent, target, { kind: "main" }, { skipAllPauses, onTargetExit: exitRelay.onTargetExit }),
       ]);
-      const group = new DynamicInspectorSessionGroup(
-        parent,
-        discovery,
-        main,
-        { targetIndex, targetCount: targets.length, skipAllPauses },
-      );
-      releaseForTargetExit = (): void => {
-        void group.releaseForTargetExit();
-      };
+      const group = new DynamicInspectorSessionGroup(parent, discovery, main, { targetIndex, targetCount, skipAllPauses });
+      exitRelay.attach(group);
       await group.initialize();
       return group;
     });

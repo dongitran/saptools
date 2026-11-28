@@ -50,17 +50,7 @@ export async function wsTransportFactory(
       socket.send(payload);
     },
     close(): void {
-      socket.close();
-      if (socket.readyState === WebSocket.CLOSED) {
-        return;
-      }
-      const timer = setTimeout(() => {
-        socket.terminate();
-      }, CLOSE_GRACE_MS);
-      timer.unref();
-      socket.once("close", () => {
-        clearTimeout(timer);
-      });
+      closeWithinGrace(socket);
     },
     get readyState(): number {
       return socket.readyState;
@@ -78,6 +68,21 @@ export async function wsTransportFactory(
       socket.off(event, wrapped);
     },
   };
+}
+
+/** Sends the close frame, and drops the connection if it is not answered in time. */
+function closeWithinGrace(socket: WebSocket): void {
+  socket.close();
+  if (socket.readyState === WebSocket.CLOSED) {
+    return;
+  }
+  const timer = setTimeout(() => {
+    socket.terminate();
+  }, CLOSE_GRACE_MS);
+  timer.unref();
+  socket.once("close", () => {
+    clearTimeout(timer);
+  });
 }
 
 async function waitForOpen(socket: WebSocket, url: string, timeoutMs: number | undefined): Promise<void> {
