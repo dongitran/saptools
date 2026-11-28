@@ -7,6 +7,7 @@ import { exitQuietlyOnBrokenPipe } from "./cli-broken-pipe.js";
 import { printEmptyColumnsHint, printEmptyTablesHint } from "./cli-catalog-hints.js";
 import {
   enrichAndRethrowQueryError,
+  renamedColumnsNote,
   rethrowWithPrivilegeHint,
 } from "./cli-query-hints.js";
 import { registerResultCommands } from "./cli-results.js";
@@ -261,6 +262,10 @@ async function printSelectResult(
     }
   } else {
     print(formatResult(result, format));
+  }
+  const renamedNote = renamedColumnsNote(result.columns);
+  if (renamedNote !== undefined) {
+    process.stderr.write(`${renamedNote}\n`);
   }
   if (result.truncated) {
     process.stderr.write(`${CLI_NAME}: row limit reached; rerun with --limit for more rows\n`);

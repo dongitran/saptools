@@ -733,6 +733,23 @@ test("User is told when a FOR JSON or FOR XML document runs without the row cap"
   expect(disabled.stderr).not.toContain("not row-capped");
 });
 
+test("User selecting same-named columns gets every value and is told how they were renamed", async () => {
+  const sql = "SELECT A.ID, B.ID FROM DUPLICATE_COLUMNS_FIXTURE A, DUPLICATE_COLUMNS_FIXTURE B";
+
+  const json = await runCli(["query", SELECTOR, sql, "--read-only", "--format", "json"], fakeEnv());
+  const compact = await runCli(["query", SELECTOR, sql, "--read-only"], fakeEnv());
+
+  expect(json.exitCode).toBe(0);
+  expect(JSON.parse(json.stdout)).toEqual([{ ID: "a-1", ID_2: "b-1" }]);
+  expect(compact.stdout).toBe("ID,ID_2\r\na-1,b-1\n");
+  for (const result of [json, compact]) {
+    expect(result.stderr).toContain(
+      "cf-hana: columns with the same name were renamed so no value is lost: ID -> ID_2. " +
+        "Use AS aliases to choose the names.",
+    );
+  }
+});
+
 test("User piping query output into a reader that stops early gets a quiet exit, not a crash", async () => {
   const child = spawn("node", [CLI_PATH, "query", SELECTOR, "SELECT * FROM ITEMS", "--read-only", "--format", "csv"], {
     env: { ...process.env, SAPTOOLS_AUTO_UPDATE: "off", ...fakeEnv() },

@@ -22,6 +22,12 @@ export type OutputFormat = "table" | "json" | "json-compact" | "csv";
 export interface QueryResultColumn {
   readonly name: string;
   readonly typeName: string;
+  /**
+   * The name HANA reported for this column. Present only when several result
+   * columns share that name: `name` then becomes NAME_2, NAME_3, and so on, so
+   * every value keeps its own key in the rows.
+   */
+  readonly sourceName?: string;
 }
 
 export interface QueryResult<TRow = QueryRow> {

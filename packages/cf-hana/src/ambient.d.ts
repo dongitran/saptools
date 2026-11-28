@@ -9,11 +9,17 @@ declare module "hdb" {
     readonly fraction: number;
   }
 
+  export interface HdbExecOptions {
+    /** Return each row as an array in result-set column order instead of an object. */
+    readonly rowsAsArray?: boolean;
+  }
+
   export interface HdbStatement {
     readonly functionCode: number;
     readonly resultSetMetadata?: readonly HdbColumnMetadata[];
     exec(
       values: readonly unknown[],
+      options: HdbExecOptions,
       callback: (error: Error | null, result: unknown) => void,
     ): void;
     drop(callback?: (error?: Error | null) => void): void;

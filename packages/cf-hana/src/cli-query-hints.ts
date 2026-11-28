@@ -12,6 +12,24 @@ import {
   rankCatalogSuggestions,
   rankNameSuggestions,
 } from "./suggestions.js";
+import type { QueryResultColumn } from "./types.js";
+
+/**
+ * The note for a result whose same-named columns (`A.ID, B.ID`) were given
+ * distinct keys, so a reader does not mistake ID_2 for a real column name.
+ */
+export function renamedColumnsNote(columns: readonly QueryResultColumn[]): string | undefined {
+  const renames = columns.flatMap((column) =>
+    column.sourceName === undefined ? [] : [`${column.sourceName} -> ${column.name}`],
+  );
+  if (renames.length === 0) {
+    return undefined;
+  }
+  return (
+    `${CLI_NAME}: columns with the same name were renamed so no value is lost: ` +
+    `${renames.join(", ")}. Use AS aliases to choose the names.`
+  );
+}
 
 async function loadSuggestionCatalogObjects(
   client: HanaClient,

@@ -5,6 +5,7 @@ import { CfHanaError, QueryError } from "../errors.js";
 import { classifyStatement } from "../statements.js";
 import type { SqlParam, StatementKind } from "../types.js";
 
+import { shapeArrayRows } from "./hdb-rows.js";
 import type {
   DriverConnectParams,
   DriverConnection,
@@ -211,6 +212,17 @@ function lobFixtureResult(): DriverExecResult {
 function matchDataFixture(upperSql: string): DriverExecResult | undefined {
   if (upperSql.includes("LOB_FIXTURE")) {
     return lobFixtureResult();
+  }
+  if (upperSql.includes("DUPLICATE_COLUMNS_FIXTURE")) {
+    // Shaped like the hdb driver shapes a self-join's same-named columns.
+    const shaped = shapeArrayRows(
+      [
+        { name: "ID", typeName: "NVARCHAR" },
+        { name: "ID", typeName: "NVARCHAR" },
+      ],
+      [["a-1", "b-1"]],
+    );
+    return { rows: shaped.rows, columns: shaped.columns, affectedRows: 0 };
   }
   if (upperSql.includes("SINGLE_COLUMN_FIXTURE")) {
     return {

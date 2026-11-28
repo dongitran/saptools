@@ -13,11 +13,22 @@ interface MockColumnMetadata {
   readonly fraction: number;
 }
 
+interface MockParameterMetadata {
+  readonly dataType: number;
+  readonly ioType: number;
+}
+
+interface MockExecOptions {
+  readonly rowsAsArray?: boolean;
+}
+
 interface MockStatement {
   readonly functionCode: number;
   readonly resultSetMetadata: readonly MockColumnMetadata[];
+  readonly parameterMetadata: readonly MockParameterMetadata[];
   exec(
     values: readonly unknown[],
+    options: MockExecOptions,
     callback: (error: Error | null, result: unknown) => void,
   ): void;
   drop(callback?: (error?: Error | null) => void): void;
@@ -44,7 +55,10 @@ interface HdbMockState {
   autoCommit: boolean;
   createClientOptions?: Record<string, unknown>;
   resultSetMetadata?: readonly MockColumnMetadata[];
+  parameterMetadata?: readonly MockParameterMetadata[];
   rows?: readonly Record<string, unknown>[];
+  arrayRows?: readonly (readonly unknown[])[];
+  execCalls: { readonly values: readonly unknown[]; readonly options: MockExecOptions }[];
 }
 
 const connectParams: DriverConnectParams = {
@@ -57,14 +71,29 @@ const connectParams: DriverConnectParams = {
   connectTimeoutMs: 30_000,
 };
 
+// hdb returns each row as an array in result-set column order when asked
+// for `rowsAsArray`, and as an object keyed by display name otherwise.
+function mockResultRows(state: HdbMockState, metadata: readonly MockColumnMetadata[], options: MockExecOptions): unknown {
+  const objectRows = state.rows ?? [{ ID: 1 }];
+  if (options.rowsAsArray !== true) {
+    return objectRows;
+  }
+  return state.arrayRows ?? objectRows.map((row) =>
+    metadata.map((column) => row[column.columnDisplayName ?? column.columnName]),
+  );
+}
+
 function createMockClient(state: HdbMockState): MockClient {
+  const resultSetMetadata = state.resultSetMetadata ?? [
+    { columnName: "ID", dataType: 3, length: 10, fraction: 0 },
+  ];
   const statement: MockStatement = {
     functionCode: 0,
-    resultSetMetadata: state.resultSetMetadata ?? [
-      { columnName: "ID", dataType: 3, length: 10, fraction: 0 },
-    ],
-    exec: (_values, callback): void => {
-      callback(null, state.rows ?? [{ ID: 1 }]);
+    resultSetMetadata,
+    parameterMetadata: state.parameterMetadata ?? [],
+    exec: (values, options, callback): void => {
+      state.execCalls.push({ values, options });
+      callback(null, mockResultRows(state, resultSetMetadata, options));
     },
     drop: (): void => {
       if (state.dropError !== undefined) {
@@ -144,6 +173,7 @@ function mockState(overrides: Partial<HdbMockState> = {}): HdbMockState {
     closeCount: 0,
     disconnectCount: 0,
     autoCommit: true,
+    execCalls: [],
     ...overrides,
   };
 }
@@ -164,14 +194,7 @@ afterEach(() => {
 
 describe("hdb driver", () => {
   it("preserves a successful query result when statement cleanup fails", async () => {
-    const state: HdbMockState = {
-      clients: [],
-      dropError: new Error("drop failed"),
-      schemaError: undefined,
-      closeCount: 0,
-      disconnectCount: 0,
-      autoCommit: true,
-    };
+    const state = mockState({ dropError: new Error("drop failed") });
     const connection = await openMockConnection(state);
 
     await expect(connection.exec("SELECT ID FROM T", [])).resolves.toMatchObject({
@@ -180,14 +203,7 @@ describe("hdb driver", () => {
   });
 
   it("closes an opened client when schema setup fails", async () => {
-    const state: HdbMockState = {
-      clients: [],
-      dropError: undefined,
-      schemaError: Object.assign(new Error("schema failed"), { code: 260 }),
-      closeCount: 0,
-      disconnectCount: 0,
-      autoCommit: true,
-    };
+    const state = mockState({ schemaError: Object.assign(new Error("schema failed"), { code: 260 }) });
 
     const failure = openMockConnection(state);
     await expect(failure).rejects.toThrow("schema failed");
@@ -197,14 +213,7 @@ describe("hdb driver", () => {
   });
 
   it("does not pass a servername to createClient on the direct path", async () => {
-    const state: HdbMockState = {
-      clients: [],
-      dropError: undefined,
-      schemaError: undefined,
-      closeCount: 0,
-      disconnectCount: 0,
-      autoCommit: true,
-    };
+    const state = mockState();
     await openMockConnection(state);
 
     expect(state.createClientOptions).toMatchObject({
@@ -215,14 +224,7 @@ describe("hdb driver", () => {
   });
 
   it("passes an explicit servername to createClient for a tunneled connection", async () => {
-    const state: HdbMockState = {
-      clients: [],
-      dropError: undefined,
-      schemaError: undefined,
-      closeCount: 0,
-      disconnectCount: 0,
-      autoCommit: true,
-    };
+    const state = mockState();
     await openMockConnection(state, {
       ...connectParams,
       host: "127.0.0.1",
@@ -238,28 +240,14 @@ describe("hdb driver", () => {
   });
 
   it("disables cloud redirect unconditionally on the direct path", async () => {
-    const state: HdbMockState = {
-      clients: [],
-      dropError: undefined,
-      schemaError: undefined,
-      closeCount: 0,
-      disconnectCount: 0,
-      autoCommit: true,
-    };
+    const state = mockState();
     await openMockConnection(state);
 
     expect(state.createClientOptions).toMatchObject({ disableCloudRedirect: true });
   });
 
   it("disables cloud redirect unconditionally on the tunneled path", async () => {
-    const state: HdbMockState = {
-      clients: [],
-      dropError: undefined,
-      schemaError: undefined,
-      closeCount: 0,
-      disconnectCount: 0,
-      autoCommit: true,
-    };
+    const state = mockState();
     await openMockConnection(state, {
       ...connectParams,
       host: "127.0.0.1",
@@ -305,6 +293,38 @@ describe("hdb driver", () => {
       { IS_ACTIVE: true, LITERAL_FLAG: false, PRIORITY: 1 },
       { IS_ACTIVE: null, LITERAL_FLAG: true, PRIORITY: 0 },
     ]);
+  });
+
+  it("asks hdb for array rows and keeps every value of same-named columns", async () => {
+    const state = mockState({
+      resultSetMetadata: [
+        { columnName: "ID", columnDisplayName: "ID", dataType: 11, length: 36, fraction: 0 },
+        { columnName: "ID", columnDisplayName: "ID", dataType: 11, length: 36, fraction: 0 },
+      ],
+      arrayRows: [["a-1", "b-1"]],
+    });
+    const connection = await openMockConnection(state);
+
+    const result = await connection.exec("SELECT A.ID, B.ID FROM T A, T B", []);
+
+    expect(state.execCalls[0]?.options).toEqual({ rowsAsArray: true });
+    expect(result.columns).toEqual([
+      { name: "ID", typeName: "NVARCHAR" },
+      { name: "ID_2", typeName: "NVARCHAR", sourceName: "ID" },
+    ]);
+    expect(result.rows).toEqual([{ ID: "a-1", ID_2: "b-1" }]);
+  });
+
+  it("returns NCLOB text that HANA sent as CESU-8 as UTF-8 bytes", async () => {
+    const state = mockState({
+      resultSetMetadata: [{ columnName: "NOTE", dataType: 26, length: 0, fraction: 0 }],
+      arrayRows: [[Buffer.from([0x61, 0xed, 0xa0, 0xbd, 0xed, 0xb8, 0x80])]],
+    });
+    const connection = await openMockConnection(state);
+
+    const result = await connection.exec("SELECT NOTE FROM T", []);
+
+    expect(result.rows).toEqual([{ NOTE: Buffer.from("a\u{1F600}", "utf8") }]);
   });
 
   it("reports the second-precision date type (code 62) as SECONDDATE, not DECIMAL", async () => {

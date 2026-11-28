@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { enrichAndRethrowQueryError } from "../../src/cli-query-hints.js";
+import { enrichAndRethrowQueryError, renamedColumnsNote } from "../../src/cli-query-hints.js";
 import { HanaClient } from "../../src/client.js";
 import { QueryError } from "../../src/errors.js";
 import { ConnectionPool } from "../../src/pool.js";
@@ -52,6 +52,26 @@ function captureStderr(): { readonly text: () => string } {
 
 afterEach(() => {
   vi.restoreAllMocks();
+});
+
+describe("renamedColumnsNote", () => {
+  it("names each column that was renamed to keep a same-named value", () => {
+    expect(
+      renamedColumnsNote([
+        { name: "ID", typeName: "NVARCHAR" },
+        { name: "ID_2", typeName: "NVARCHAR", sourceName: "ID" },
+        { name: "NAME", typeName: "NVARCHAR" },
+        { name: "NAME_2", typeName: "NVARCHAR", sourceName: "NAME" },
+      ]),
+    ).toBe(
+      "cf-hana: columns with the same name were renamed so no value is lost: " +
+        "ID -> ID_2, NAME -> NAME_2. Use AS aliases to choose the names.",
+    );
+  });
+
+  it("has nothing to say when no column was renamed", () => {
+    expect(renamedColumnsNote([{ name: "ID", typeName: "INTEGER" }])).toBeUndefined();
+  });
 });
 
 describe("enrichAndRethrowQueryError: LOB sort, group, and distinct hints", () => {

@@ -6,6 +6,7 @@ import { CfHanaError, QueryError, databaseCode } from "../errors.js";
 import { quoteIdentifier } from "../statements.js";
 import type { QueryResultColumn, SqlParam } from "../types.js";
 
+import { shapeArrayRows } from "./hdb-rows.js";
 import type {
   DriverConnectParams,
   DriverConnection,
@@ -46,6 +47,9 @@ const TYPE_NAMES: Readonly<Record<number, string>> = {
   63: "DAYDATE",
   64: "SECONDTIME",
 };
+
+/** Rows by position, so same-named result columns cannot overwrite each other. */
+const ARRAY_ROWS = { rowsAsArray: true } as const;
 
 const TINYINT_TYPE_CODE = 1;
 /**
@@ -96,11 +100,11 @@ function toExecResult(statement: HdbStatement, raw: unknown): DriverExecResult {
     return { rows: [], columns: [], affectedRows: raw };
   }
   if (Array.isArray(raw)) {
-    return {
-      rows: raw as readonly Record<string, SqlParam>[],
-      columns: toColumns(statement.resultSetMetadata),
-      affectedRows: 0,
-    };
+    const shaped = shapeArrayRows(
+      toColumns(statement.resultSetMetadata),
+      raw as readonly (readonly SqlParam[])[],
+    );
+    return { rows: shaped.rows, columns: shaped.columns, affectedRows: 0 };
   }
   return { rows: [], columns: [], affectedRows: 0 };
 }
@@ -187,7 +191,7 @@ class HdbConnection implements DriverConnection {
     params: readonly SqlParam[],
   ): Promise<unknown> {
     return await new Promise<unknown>((resolve, reject) => {
-      statement.exec([...params], (error, result) => {
+      statement.exec([...params], ARRAY_ROWS, (error, result) => {
         if (error) {
           reject(toQueryError(error));
         } else {
