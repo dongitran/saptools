@@ -2,7 +2,7 @@ import process from "node:process";
 
 import { getPossibleBreakpoints } from "../../inspector/breakpoints.js";
 import type { InspectorSession } from "../../inspector/types.js";
-import { buildBreakpointUrlRegex, parseBreakpointSpec } from "../../pathMapper.js";
+import { buildBreakpointUrlRegex, compileUrlRegex, parseBreakpointSpec } from "../../pathMapper.js";
 import type { BreakLocation, InspectorIsolate } from "../../types.js";
 import type { CheckBreakpointCommandOptions } from "../commandTypes.js";
 import { writeJson } from "../output.js";
@@ -106,13 +106,7 @@ function writeHumanCheck(result: BreakpointCheckResult): void {
  * would fail here and the two would disagree on which scripts match.
  */
 function compileScriptMatcher(urlRegex: string): RegExp {
-  // --remote-root's regex mode is an intentional, documented escape hatch (see pathMapper.ts's
-  // parseRemoteRoot/toRegex): every other input path here already runs through escapeRegExp, and
-  // assertSafeRemoteRootPattern rejects patterns over 200 chars or the classic nested-quantifier
-  // ReDoS shape before urlRegex is ever built. Escaping this input — the only sanitizer shape
-  // CodeQL's js/regex-injection query recognizes — would defeat the feature's purpose.
-  // codeql[js/regex-injection]
-  return new RegExp(urlRegex);
+  return compileUrlRegex(urlRegex);
 }
 
 export const internalsForTesting = { checkSession, compileScriptMatcher };

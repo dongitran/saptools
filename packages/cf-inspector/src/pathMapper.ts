@@ -76,12 +76,24 @@ export function parseRemoteRoot(value: string | undefined): RemoteRootSetting {
   return { kind: "literal", value: stripTrailingSlash(trimmed) };
 }
 
+/**
+ * Compiles a breakpoint URL pattern the way V8 compiles a `urlRegex`: without
+ * flags. This is the one place a pattern from `--remote-root` becomes a
+ * RegExp in this process. Its raw-regex mode is an intentional, documented
+ * escape hatch: every other input goes through `escapeRegExp`, and
+ * `assertSafeRemoteRootPattern` rejects patterns over 200 chars and the
+ * classic nested-quantifier ReDoS shape first. Escaping it, the only sanitizer
+ * CodeQL's js/regex-injection query recognizes, would defeat the feature.
+ */
+export function compileUrlRegex(source: string): RegExp {
+  // codeql[js/regex-injection]
+  return new RegExp(source);
+}
+
 function toRegex(pattern: string, flags: string): RemoteRootSetting {
   assertSafeRemoteRootPattern(pattern);
   try {
-    // Compiled the way V8 compiles a urlRegex: without flags.
-    // codeql[js/regex-injection]
-    new RegExp(pattern);
+    compileUrlRegex(pattern);
   } catch (error: unknown) {
     throw new CfInspectorError(
       "INVALID_REMOTE_ROOT",
