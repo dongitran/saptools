@@ -17,6 +17,8 @@ import {
 import type { ActiveSession, SessionStatus, StartDebuggerOptions } from "../types.js";
 import { CfDebuggerError } from "../types.js";
 
+import { shellQuoteForCommand } from "./doctor-legacy.js";
+
 type SignalResult = Awaited<ReturnType<typeof cfSshOneShot>>;
 type Transition = (
   status: SessionStatus,
@@ -93,11 +95,22 @@ async function executeRemoteSignal(inputs: RemoteSignalInputs): Promise<SignalRe
   );
 }
 
+const SHELL_SAFE_WORD = /^[A-Za-z0-9_@%+=:,./-]+$/;
+
+function shellWord(value: string): string {
+  return SHELL_SAFE_WORD.test(value) ? value : shellQuoteForCommand(value);
+}
+
+function manualEnableCommand(options: StartDebuggerOptions): string {
+  const app = shellWord(options.app);
+  return `\`cf enable-ssh ${app} && cf restart ${app}\``;
+}
+
 function restartRefusal(options: StartDebuggerOptions, stderr: string): CfDebuggerError {
   return new CfDebuggerError(
     "SSH_NOT_ENABLED",
     `SSH is disabled for ${options.app}. Re-run with --allow-ssh-enable-restart, or run ` +
-      `\`cf enable-ssh ${options.app} && cf restart ${options.app}\` manually.`,
+      `${manualEnableCommand(options)} manually.`,
     stderr,
   );
 }
@@ -133,7 +146,7 @@ function rejectSshPolicy(
       "SSH_NOT_ENABLED",
       `SSH is disabled for space ${options.space}, so enabling SSH for ${options.app} or ` +
         "restarting it cannot help; no deployment change was made. A space or org manager can " +
-        `allow it with \`cf allow-space-ssh ${options.space}\`.`,
+        `allow it with \`cf allow-space-ssh ${shellWord(options.space)}\`.`,
       stderr,
     );
   }
@@ -147,16 +160,36 @@ function rejectSshPolicy(
   }
 }
 
+function requireAppLevelDisable(
+  options: StartDebuggerOptions,
+  enablement: SshEnablement,
+  stderr: string,
+): void {
+  rejectSshPolicy(options, enablement, stderr);
+  if (enablement.disabledScope === "app") {
+    return;
+  }
+  // Only a probe that names the app itself rules out a space or platform policy (CF CLI v7+).
+  throw new CfDebuggerError(
+    "SSH_STATE_UNKNOWN",
+    `cf ssh-enabled reported SSH as disabled for ${options.app} without naming whether the app, ` +
+      "its space, or the platform disables it, so no deployment change was made. CF CLI v7+ names " +
+      `that layer; otherwise check \`cf space-ssh-allowed ${shellWord(options.space)}\` and, if only ` +
+      `the app flag is off, run ${manualEnableCommand(options)} manually.`,
+    stderr,
+  );
+}
+
 function sshPermissionDenied(
   options: StartDebuggerOptions,
   enablement: SshEnablement,
   stderr: string,
 ): CfDebuggerError {
   const detail = enablement.state === "enabled"
-    ? "SSH is enabled for the app, its space, and the platform, so check that your user has " +
-      `the Space Developer role in ${options.org}/${options.space}.`
-    : "Its SSH enablement could not be verified; check your space role and the app, space, " +
-      "and platform SSH settings.";
+    ? "`cf ssh-enabled` reports SSH as enabled, so check that your user has the Space Developer " +
+      `role in ${options.org}/${options.space}, or restart the app if SSH was enabled after it last started.`
+    : "Its SSH state could not be verified with `cf ssh-enabled`; check your Space Developer role and " +
+      "the app, space, and platform SSH settings.";
   return new CfDebuggerError(
     "SSH_PERMISSION_DENIED",
     `CF SSH permission was denied for ${options.app}. ${detail}`,
@@ -186,7 +219,7 @@ async function enableAppSsh(
       stderr,
     );
   }
-  rejectSshPolicy(inputs.options, enablement, stderr);
+  requireAppLevelDisable(inputs.options, enablement, stderr);
   inputs.emit("ssh-enabling", "Enabling app-level SSH");
   await inputs.transition("ssh-enabling", "Enabling app-level SSH");
   await cfEnableSsh(
@@ -246,7 +279,8 @@ async function recoverSshAuthorizationFailure(
   if (enablement.state !== "disabled") {
     throw sshPermissionDenied(inputs.options, enablement, stderr);
   }
-  rejectSshPolicy(inputs.options, enablement, stderr);
+  // Classify before the permission check so a policy or an unnamed layer never suggests the flag.
+  requireAppLevelDisable(inputs.options, enablement, stderr);
   await enableAndRestart(inputs, stderr, enablement);
 }
 

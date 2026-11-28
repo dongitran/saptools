@@ -1,6 +1,7 @@
-import { execFile, spawn, type ChildProcess } from "node:child_process";
-import { createServer } from "node:net";
+import { execFile, spawn, type ChildProcessByStdio } from "node:child_process";
+import { createServer, type Server } from "node:net";
 import { basename } from "node:path";
+import type { Readable } from "node:stream";
 import { promisify } from "node:util";
 
 import { afterEach, describe, expect, it } from "vitest";
@@ -222,38 +223,62 @@ describe("Cloud Foundry Node process targeting", () => {
   });
 });
 
-async function freeLoopbackPort(): Promise<number> {
-  const server = createServer();
+async function listenOnLoopback(server: Server, port: number): Promise<number> {
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
-    server.listen(0, "127.0.0.1", resolve);
+    server.listen(port, "127.0.0.1", resolve);
   });
   const address = server.address();
-  await new Promise<void>((resolve) => {
-    server.close(() => {
-      resolve();
-    });
-  });
   if (address === null || typeof address === "string") {
     throw new Error("Expected a TCP address");
   }
   return address.port;
 }
 
-async function spawnIdleNode(inspectPort: number): Promise<ChildProcess> {
-  const child = spawn(process.execPath, [
+async function closeServer(server: Server): Promise<void> {
+  if (!server.listening) {
+    return;
+  }
+  await new Promise<void>((resolve) => {
+    server.close(() => {
+      resolve();
+    });
+  });
+}
+
+async function reserveLoopbackPorts(count: number): Promise<number[]> {
+  // Hold every probe server until all ports are known, so no two ports can collide.
+  const servers = Array.from({ length: count }, () => createServer());
+  try {
+    return await Promise.all(servers.map(async (server) => await listenOnLoopback(server, 0)));
+  } finally {
+    await Promise.all(servers.map(closeServer));
+  }
+}
+
+function spawnIdleNode(inspectPort: number): ChildProcessByStdio<null, Readable, null> {
+  return spawn(process.execPath, [
     `--inspect-port=127.0.0.1:${inspectPort.toString()}`,
     "-e",
     "process.stdout.write('ready\\n'); setInterval(() => {}, 1000);",
-  ], { stdio: ["ignore", "pipe", "ignore"] });
+  ], {
+    // An inherited NODE_OPTIONS hook (such as an IDE auto-attach) could open an inspector first.
+    env: { ...process.env, NODE_OPTIONS: "" },
+    stdio: ["ignore", "pipe", "ignore"],
+  });
+}
+
+async function waitUntilReady(child: ChildProcessByStdio<null, Readable, null>): Promise<void> {
   // SIGUSR1 terminates a Node process that has not installed its inspector handler yet.
   await new Promise<void>((resolve, reject) => {
     child.once("error", reject);
+    child.once("exit", (code, signal) => {
+      reject(new Error(`idle Node process exited early (${String(code ?? signal)})`));
+    });
     child.stdout.once("data", () => {
       resolve();
     });
   });
-  return child;
 }
 
 function withDefaultInspectorPort(script: string, port: number): string {
@@ -266,17 +291,35 @@ function withDefaultInspectorPort(script: string, port: number): string {
 describe.runIf(process.platform === "linux" && /^node(?:js)?$/.test(basename(process.execPath)))(
   "remote inspector script against a local Node process",
   () => {
-    let child: ChildProcess | undefined;
+    let child: ChildProcessByStdio<null, Readable, null> | undefined;
 
     afterEach(() => {
       child?.kill("SIGKILL");
       child = undefined;
     });
 
+    it("stays silent when another process owns the default inspector port", async () => {
+      const [defaultPort = 0, inspectPort = 0, requestedPort = 0] = await reserveLoopbackPorts(3);
+      const holder = createServer();
+      await listenOnLoopback(holder, defaultPort);
+      try {
+        child = spawnIdleNode(inspectPort);
+        await waitUntilReady(child);
+        const pid = child.pid ?? 0;
+        const script = withDefaultInspectorPort(buildNodeInspectorCommand(pid, requestedPort), defaultPort);
+
+        const { stdout } = await execFileAsync("sh", ["-c", script], { timeout: 30_000 });
+
+        expect(stdout.trim().split("\n")).toEqual([`saptools-inspector-not-ready=${pid.toString()}`]);
+      } finally {
+        await closeServer(holder);
+      }
+    }, 40_000);
+
     it("reports that SIGUSR1 opened a different port than the requested one", async () => {
-      const defaultPort = await freeLoopbackPort();
-      const requestedPort = await freeLoopbackPort();
-      child = await spawnIdleNode(defaultPort);
+      const [defaultPort = 0, requestedPort = 0] = await reserveLoopbackPorts(2);
+      child = spawnIdleNode(defaultPort);
+      await waitUntilReady(child);
       const pid = child.pid ?? 0;
       const script = withDefaultInspectorPort(buildNodeInspectorCommand(pid, requestedPort), defaultPort);
 
@@ -289,8 +332,9 @@ describe.runIf(process.platform === "linux" && /^node(?:js)?$/.test(basename(pro
     }, 40_000);
 
     it("selects the requested PID once SIGUSR1 opens the requested inspector port", async () => {
-      const inspectPort = await freeLoopbackPort();
-      child = await spawnIdleNode(inspectPort);
+      const [inspectPort = 0] = await reserveLoopbackPorts(1);
+      child = spawnIdleNode(inspectPort);
+      await waitUntilReady(child);
       const pid = child.pid ?? 0;
 
       const { stdout } = await execFileAsync(

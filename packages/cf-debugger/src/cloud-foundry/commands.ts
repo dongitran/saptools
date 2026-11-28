@@ -108,8 +108,8 @@ export async function cfTarget(
 
 export async function cfAppExists(appName: string, context: CfExecContext): Promise<boolean> {
   try {
-    // `--guid` needs one lookup instead of the full health summary (about a third of the
-    // latency on a remote landscape) and fails with the same "not found" diagnostic.
+    // `--guid` needs one lookup instead of the full health summary and fails with the same
+    // "not found" diagnostic.
     await runCf({
       args: ["app", appName, "--guid"],
       retryPolicy: "retry-transient",

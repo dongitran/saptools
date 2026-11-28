@@ -16,6 +16,13 @@ export interface DebugTarget {
   readonly app: string;
 }
 
+const PIN_VARIABLES = [
+  "CF_DEBUGGER_E2E_REGION",
+  "CF_DEBUGGER_E2E_ORG",
+  "CF_DEBUGGER_E2E_SPACE",
+  "CF_DEBUGGER_E2E_APPS",
+] as const;
+
 interface ScoredTarget extends DebugTarget {
   readonly appState: string;
   readonly runningInstances: number;
@@ -195,6 +202,9 @@ export async function discoverDebugTargets(
   // other org or space the credentials can reach.
   if (configuredTargetInput() !== undefined) {
     return await discoverConfiguredTargets(email, password, count);
+  }
+  if (PIN_VARIABLES.some((name) => (process.env[name] ?? "").trim().length > 0)) {
+    throw new Error(`Set all of ${PIN_VARIABLES.join(", ")} to pin live E2E targets, or none of them.`);
   }
 
   const regions = candidateRegions();

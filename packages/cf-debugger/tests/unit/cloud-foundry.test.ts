@@ -153,6 +153,13 @@ switch (args[0]) {
     process.stdout.write("restart ok\\n");
     break;
   }
+  case "ssh-enabled": {
+    if (args[1] === "missing-app") {
+      fail("App 'missing-app' not found.");
+    }
+    process.stdout.write("ssh support is disabled for app '" + args[1] + "'.\\nssh is disabled for app\\n");
+    break;
+  }
   case "enable-ssh": {
     await new Promise((resolve) => setTimeout(resolve, 2000));
     process.stdout.write("enable ssh ok\\n");
@@ -629,6 +636,21 @@ describe("cloud-foundry command wrappers", () => {
     await expect(cfAppExists("broken-app", context)).rejects.toMatchObject({
       code: "CF_CLI_FAILED",
     });
+  });
+
+  it("probes SSH enablement with cf ssh-enabled and keeps the disabling layer", async () => {
+    await expect(cfSshEnabled("demo-app", context)).resolves.toEqual({
+      state: "disabled",
+      disabledScope: "app",
+    });
+
+    expect((await readLog(logPath)).map((command) => command.args)).toEqual([
+      ["ssh-enabled", "demo-app"],
+    ]);
+  });
+
+  it("reports an unknown SSH state, never a disabled one, when the probe itself fails", async () => {
+    await expect(cfSshEnabled("missing-app", context)).resolves.toEqual({ state: "unknown" });
   });
 
   it("checks app existence with a GUID-only lookup instead of the full app summary", async () => {

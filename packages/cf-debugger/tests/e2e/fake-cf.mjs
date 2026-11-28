@@ -170,7 +170,11 @@ function handleSsh() {
   };
   writeState(nextState);
 
-  if (sshDisabledOnce() && !sshEnabledFor(state) && nextState.signalAttempts === 1) {
+  // Real CF keeps refusing until SSH is enabled; a policy keeps refusing even after `enable-ssh`.
+  if (sshDisabledOnce() && !sshEnabledFor(state)) {
+    if (cliV7Style()) {
+      process.stdout.write("FAILED\n");
+    }
     exitWithError(cliV7Style() ? SSH_AUTHORIZATION_ERROR : "SSH support is disabled");
   }
   writeInspectorMarkers();

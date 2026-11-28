@@ -709,29 +709,27 @@ test("User can see duplicate-session protection before a second tunnel starts", 
   }
 });
 
-test("User can exercise the SSH enable and restart retry path with a fake CF CLI", async () => {
+test("A CLI that cannot name the layer disabling SSH never enables SSH or restarts", async () => {
   expect(existsSync(CLI_PATH)).toBe(true);
   expect(existsSync(FAKE_CF_PATH)).toBe(true);
 
   const homeDir = await createIsolatedHome();
   const env = createFakeEnv(homeDir, { CF_DEBUGGER_FAKE_SSH_DISABLED_ONCE: "1" });
-  let session: StartedSession | undefined;
 
   try {
-    session = await startCli(env, [
+    const result = await runCliCommand(env, [
       "start",
       ...TARGET_ARGS,
       "--allow-ssh-enable-restart",
-      "--verbose",
-    ], 10_000);
-    await expect(canConnect(session.localPort, 1_000)).resolves.toBe(true);
+    ]);
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain("SSH_STATE_UNKNOWN");
+    expect(result.stderr).toContain("cf space-ssh-allowed dev");
     const commands = await readFakeCommands(homeDir);
-    expect(commands).toContain("enable-ssh demo-app");
-    expect(commands).toContain("restart demo-app");
+    expect(commands).toContain("ssh-enabled demo-app");
+    expect(commands).not.toContain("enable-ssh demo-app");
+    expect(commands).not.toContain("restart demo-app");
   } finally {
-    if (session !== undefined) {
-      await stopCli(session.child);
-    }
     await cleanupHome(homeDir);
   }
 });
