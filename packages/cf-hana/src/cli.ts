@@ -23,7 +23,7 @@ import { CfHanaError, errorMessage } from "./errors.js";
 import { formatCompactCsv, formatResult, formatTable } from "./format.js";
 import { createResultSession, tryCreateResultSession } from "./result-store.js";
 import type { ResultSession } from "./result-store.js";
-import { assertGuardAllows } from "./safety.js";
+import { assertGuardAllows, skipsAutoLimitForDocument } from "./safety.js";
 import { assertParamArity, classifyStatement } from "./statements.js";
 import type {
   ConnectOptions,
@@ -266,6 +266,16 @@ async function printSelectResult(
   }
 }
 
+/** The automatic cap never applies to a FOR JSON/FOR XML document; say so, since the default suggests otherwise. */
+function printUncappedDocumentNote(sql: string, opts: QueryCliOptions): void {
+  if (!opts.autoLimit || !skipsAutoLimitForDocument(sql)) {
+    return;
+  }
+  process.stderr.write(
+    `${CLI_NAME}: FOR JSON/FOR XML output is not row-capped; add LIMIT <n> before FOR JSON/FOR XML to bound it\n`,
+  );
+}
+
 const TABLE_LISTING_COLUMNS = ["SCHEMA", "TABLE", "TYPE"];
 const COLUMN_LISTING_COLUMNS = ["COLUMN", "TYPE", "LENGTH", "NULLABLE", "POSITION"];
 
@@ -305,22 +315,29 @@ function formatInfo(info: HanaClientInfo): string {
 }
 
 /**
- * Refuse a statement the write-backup planner, the parameter count, or the
- * safety guard would reject before any Cloud Foundry lookup or database
- * session, in the order the connected flow checks them; the client repeats
- * every check, so this only moves the failure earlier.
+ * Refuse a statement the write-backup planner, the safety guard, or the
+ * parameter count would reject before any Cloud Foundry lookup or database
+ * session, in exactly the order the connected flow checks them: a backed-up
+ * write is planned and guarded before its full parameter count is checked,
+ * any other statement has its count checked before the guard. The client
+ * repeats every check, so this only moves the failure earlier.
  */
 function assertStatementRunnable(
   sql: string,
   params: readonly string[],
   options: ConnectOptions,
 ): void {
-  buildWriteBackupPlan(sql, params);
-  assertParamArity(sql, params);
-  assertGuardAllows(sql, {
+  const guard = {
     readOnly: options.readOnly ?? false,
     allowDestructive: options.allowDestructive ?? false,
-  });
+  };
+  if (buildWriteBackupPlan(sql, params) === undefined) {
+    assertParamArity(sql, params);
+    assertGuardAllows(sql, guard);
+    return;
+  }
+  assertGuardAllows(sql, guard);
+  assertParamArity(sql, params);
 }
 
 function withConnectionOptions(command: Command): Command {
@@ -380,6 +397,7 @@ async function runQuery(selector: string, sql: string, command: Command): Promis
     );
     if (result.statement === "select") {
       await printSelectResult(result, client.info, opts, cellLimit, format);
+      printUncappedDocumentNote(sql, opts);
       return;
     }
     print(formatTable(result));
@@ -537,7 +555,7 @@ function registerCatalogCommands(program: Command): void {
   );
   const columns = program
     .command("columns <selector> <schema.table>")
-    .description("list the columns of a table")
+    .description("list the columns of a table or view")
     .addHelpText("after", COLUMNS_OUTPUT_HELP);
   withFormattedConnectionOptions(columns).action(
     async (selector: string, target: string, _options: unknown, action: Command) => {

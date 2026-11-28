@@ -339,30 +339,51 @@ function insertLimitBefore(sql: string, index: number, limit: number): string {
   return `${before}${separator}LIMIT ${String(limit)} ${sql.slice(index)}`;
 }
 
-/** Add a `LIMIT` to a SELECT whose returned rows have no cap of their own. */
-export function applyAutoLimit(sql: string, limit: number | false): AutoLimitResult {
-  if (limit === false || classifyStatement(sql) !== "select") {
-    return { sql, applied: false };
-  }
+type AutoLimitPlan =
+  | { readonly kind: "none" }
+  | { readonly kind: "document" }
+  | { readonly kind: "append" }
+  | { readonly kind: "insert"; readonly start: number };
 
+/** How the automatic row cap applies to `sql`, independent of the limit value. */
+function planAutoLimit(sql: string): AutoLimitPlan {
+  if (classifyStatement(sql) !== "select") {
+    return { kind: "none" };
+  }
   const masked = maskIgnoredSqlText(sql);
   const words = topLevelWords(masked);
   if (hasTopLevelRowCap(masked, words)) {
-    return { sql, applied: false };
+    return { kind: "none" };
   }
-
   const bodyStart = firstKeyword(sql) === "WITH" ? (resolveWithStatement(sql)?.index ?? 0) : 0;
   const clause = trailingClause(masked, words, bodyStart);
+  if (clause === undefined) {
+    return { kind: "append" };
+  }
   // A LIMIT would cap the rows inside a FOR JSON/FOR XML document while the
   // result keeps one row, so the cut could never be reported as truncation.
-  if (clause?.isDocument === true) {
+  return clause.isDocument ? { kind: "document" } : { kind: "insert", start: clause.start };
+}
+
+/** Whether a SELECT runs without the automatic row cap because it folds its rows into a FOR JSON/FOR XML document. */
+export function skipsAutoLimitForDocument(sql: string): boolean {
+  return planAutoLimit(sql).kind === "document";
+}
+
+/** Add a `LIMIT` to a SELECT whose returned rows have no cap of their own. */
+export function applyAutoLimit(sql: string, limit: number | false): AutoLimitResult {
+  if (limit === false) {
+    return { sql, applied: false };
+  }
+  const plan = planAutoLimit(sql);
+  if (plan.kind === "none" || plan.kind === "document") {
     return { sql, applied: false };
   }
   return {
     sql:
-      clause === undefined
+      plan.kind === "append"
         ? appendLimit(sql, limit + 1)
-        : insertLimitBefore(sql, clause.start, limit + 1),
+        : insertLimitBefore(sql, plan.start, limit + 1),
     applied: true,
     requestedLimit: limit,
   };

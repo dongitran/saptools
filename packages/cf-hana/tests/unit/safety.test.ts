@@ -9,6 +9,7 @@ import {
   assertGuardAllows,
   evaluateGuard,
   inspectStatement,
+  skipsAutoLimitForDocument,
 } from "../../src/safety.js";
 
 describe("inspectStatement", () => {
@@ -722,5 +723,21 @@ describe("applyAutoLimit", () => {
 
   it("is disabled when the limit is false", () => {
     expect(applyAutoLimit("SELECT * FROM T", false).applied).toBe(false);
+  });
+});
+
+describe("skipsAutoLimitForDocument", () => {
+  it.each([
+    ["SELECT ID FROM T FOR JSON", true],
+    ["select id from t for xml", true],
+    ["WITH A AS (SELECT ID FROM T) SELECT * FROM A FOR JSON", true],
+    ["SELECT ID FROM T LIMIT 5 FOR JSON", false],
+    ["SELECT TOP 5 ID FROM T FOR XML", false],
+    ["SELECT ID FROM T FOR UPDATE", false],
+    ["SELECT 'FOR JSON' AS NOTE FROM T", false],
+    ["SELECT ID FROM T", false],
+    ["INSERT INTO T VALUES (1)", false],
+  ])("reports whether %s runs uncapped because it builds a document", (sql, expected) => {
+    expect(skipsAutoLimitForDocument(sql)).toBe(expected);
   });
 });

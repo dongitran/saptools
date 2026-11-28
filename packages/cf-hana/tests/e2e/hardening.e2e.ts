@@ -698,3 +698,35 @@ test("User keeps the ping line shape while the first statement's connect time mo
     { sql: "SELECT 1 FROM DUMMY", paramCount: 0 },
   ]);
 });
+
+test("User sees early refusals in the order the connected flow reports them", async () => {
+  // A write is backed up and guarded before its full parameter count is checked...
+  const write = await runCli(
+    ["query", SELECTOR, "WITH C AS (SELECT ? AS X FROM DUMMY) DELETE FROM ORDERS WHERE ID = 1", "--read-only"],
+    fakeEnv(),
+  );
+  // ...while any other statement has its parameter count checked first.
+  const call = await runCli(["query", SELECTOR, "CALL REFRESH_TOTALS(?)", "--read-only"], fakeEnv());
+
+  expect(write.exitCode).toBe(1);
+  expect(write.stderr).toContain("read-only mode blocks DML statements");
+  expect(call.exitCode).toBe(1);
+  expect(call.stderr).toContain("SQL expects 1 bound parameter(s) but received 0 value(s)");
+  await expect(readFakeCfTraceEntries(home)).resolves.toEqual([]);
+});
+
+test("User is told when a FOR JSON or FOR XML document runs without the row cap", async () => {
+  const uncapped = await runCli(["query", SELECTOR, "SELECT * FROM ORDERS FOR JSON"], fakeEnv());
+  const capped = await runCli(["query", SELECTOR, "SELECT * FROM ORDERS LIMIT 5 FOR JSON"], fakeEnv());
+  const disabled = await runCli(
+    ["query", SELECTOR, "SELECT * FROM ORDERS FOR XML", "--no-auto-limit"],
+    fakeEnv(),
+  );
+
+  expect(uncapped.exitCode).toBe(0);
+  expect(uncapped.stderr).toContain(
+    "FOR JSON/FOR XML output is not row-capped; add LIMIT <n> before FOR JSON/FOR XML to bound it",
+  );
+  expect(capped.stderr).not.toContain("not row-capped");
+  expect(disabled.stderr).not.toContain("not row-capped");
+});
