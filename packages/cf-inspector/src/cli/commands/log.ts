@@ -1,5 +1,6 @@
 import process from "node:process";
 
+import { embedUserCode } from "../../inspector/conditionCode.js";
 import { validateExpression } from "../../inspector/runtime.js";
 import type { InspectorSession, InspectorSessionGroup } from "../../inspector/types.js";
 import type { LogpointStreamResult } from "../../logpoint/stream.js";
@@ -12,9 +13,9 @@ import { writeArmedEvent, writeLogEvent } from "../output.js";
 import { withTerminationSignal } from "../signals.js";
 import { parsePositiveInt, resolveTargetWithCurrentCfTarget, withSessions } from "../target.js";
 import {
+  InitialArmingWarnings,
   warnOnBoundBreakpointWithoutHit,
   warnOnMutationRisk,
-  warnOnUnboundBreakpoints,
 } from "../warnings.js";
 
 export async function handleLog(opts: LogCommandOptions): Promise<void> {
@@ -87,6 +88,9 @@ async function runLogGroup(
   const results: LogpointStreamResult[] = [];
   const pendingArming = new Set<InspectorSession>();
   const resolvedLocations = new Map<InspectorSession, number>();
+  // A file is often loaded by one isolate only, so a location counts as
+  // unbound only if no isolate attached at start bound it.
+  const unboundWarnings = new InitialArmingWarnings();
   let fatalError: unknown;
   let emitted = 0;
   let reason: LogGroupResult["stoppedReason"] = "signal";
@@ -148,14 +152,19 @@ async function runLogGroup(
     if (controller.signal.aborted) {
       return;
     }
+    unboundWarnings.expect(session);
     if (!readyEventEmitted) {
       pendingArming.add(session);
     }
     const task = (async (): Promise<LogpointStreamResult> => {
-      await validateExpression(session, options.expression);
-      if (options.condition !== undefined) {
-        await validateExpression(session, options.condition);
-      }
+      // Validate the text exactly as it is embedded in the logpoint condition:
+      // it must be one expression, or every hit would fail silently.
+      await Promise.all([
+        validateExpression(session, embedUserCode(options.expression)),
+        ...(options.condition === undefined
+          ? []
+          : [validateExpression(session, embedUserCode(options.condition))]),
+      ]);
       return await streamLogpoint(session, {
         location: options.location,
         expression: options.expression,
@@ -178,7 +187,7 @@ async function runLogGroup(
           }
         },
         onBreakpointSet: (handle) => {
-          warnOnUnboundBreakpoints([handle]);
+          unboundWarnings.settle(session, handle);
           if (!readyEventEmitted) {
             resolvedLocations.set(session, handle.resolvedLocations.length);
             pendingArming.delete(session);
@@ -196,6 +205,7 @@ async function runLogGroup(
         }
       },
       (error: unknown) => {
+        unboundWarnings.settle(session);
         if (
           options.emitReadyEvent &&
           (removedSessions.has(session) || fatalError !== undefined)
@@ -211,9 +221,11 @@ async function runLogGroup(
   };
   const detach = group.onSession(startSession);
   sessionRegistrationComplete = true;
+  unboundWarnings.completeRegistration();
   emitReadyEventIfArmed();
   const detachRemoved = group.onSessionRemoved((session) => {
     removedSessions.add(session);
+    unboundWarnings.settle(session);
     if (!readyEventEmitted) {
       if (controller.signal.aborted) {
         pendingArming.delete(session);

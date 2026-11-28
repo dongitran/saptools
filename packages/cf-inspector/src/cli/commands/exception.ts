@@ -6,7 +6,11 @@ import {
   resume,
   setPauseOnExceptions,
 } from "../../inspector/index.js";
-import type { InspectorSession, PauseOnExceptionsState } from "../../inspector/index.js";
+import type {
+  InspectorSession,
+  InspectorSessionGroup,
+  PauseOnExceptionsState,
+} from "../../inspector/index.js";
 import { parseRemoteRoot } from "../../pathMapper.js";
 import { captureSnapshot } from "../../snapshot/capture.js";
 import { DEFAULT_MAX_VALUE_LENGTH } from "../../snapshot/values.js";
@@ -18,7 +22,7 @@ import type { ExceptionCommandOptions, Target } from "../commandTypes.js";
 import { writeArmedEvent, writeHumanSnapshot, writeJson } from "../output.js";
 import { withTerminationSignal } from "../signals.js";
 import { parsePositiveInt, resolveTargetWithCurrentCfTarget, withSessions } from "../target.js";
-import { roundDurationMs, warnOnCaptureMutationRisk, withPausedDuration } from "../warnings.js";
+import { pauseEndedAt, roundDurationMs, warnOnCaptureMutationRisk, withPausedDuration } from "../warnings.js";
 
 const VALID_PAUSE_TYPES: readonly PauseOnExceptionsState[] = ["uncaught", "caught", "all"];
 
@@ -85,6 +89,7 @@ async function runExceptionCommand(
       await setPauseOnExceptions(session, command.state);
       return { handles: [] };
     }, ["exception", "promiseRejection"]);
+    const disarm = pauseOnExceptionsDisarmer(group);
     let winner: InspectorSession | undefined;
     let preserveWinner = false;
     try {
@@ -123,12 +128,14 @@ async function runExceptionCommand(
         preserveWinner = true;
         return { ...withPausedDuration(snapshot, null), isolate: hit.session.isolate ?? { kind: "main" } };
       }
-      const result = await resumeAfterException(hit.session, snapshot, pausedStartedAt);
+      // Queued ahead of Debugger.resume, so the next thrown exception cannot
+      // pause the target again before cleanup runs.
+      const firstAnswer = hit.session.client.nextResponseAt();
+      void disarm();
+      const result = await resumeAfterException(hit.session, snapshot, pausedStartedAt, firstAnswer);
       return { ...result, isolate: hit.session.isolate ?? { kind: "main" } };
     } finally {
-      await Promise.allSettled(group.list().map(async (session) => {
-        await disablePauseOnExceptionsBestEffort(session);
-      }));
+      await disarm();
       await fanout.cleanup(2_000, preserveWinner ? winner : undefined);
     }
   }, undefined, signal);
@@ -138,16 +145,34 @@ async function resumeAfterException(
   session: InspectorSession,
   snapshot: Awaited<ReturnType<typeof captureSnapshot>>,
   pausedStartedAt: number,
+  firstAnswer: Promise<number | undefined>,
 ): Promise<SnapshotResult> {
   try {
     await resume(session);
-    return withPausedDuration(snapshot, roundDurationMs(performance.now() - pausedStartedAt));
+    const pausedEndedAt = await pauseEndedAt(firstAnswer);
+    return withPausedDuration(snapshot, roundDurationMs(pausedEndedAt - pausedStartedAt));
   } catch {
     process.stderr.write(
       "[cf-inspector] warning: Debugger.resume failed after exception capture; pausedDurationMs is unknown.\n",
     );
     return withPausedDuration(snapshot, null);
   }
+}
+
+/**
+ * Returns a function that switches pause-on-exceptions off on every session
+ * of the group not handled yet. The requests are written before anything is
+ * awaited, so a caller can queue them ahead of Debugger.resume.
+ */
+function pauseOnExceptionsDisarmer(group: InspectorSessionGroup): () => Promise<void> {
+  const disarmed = new Set<InspectorSession>();
+  return async (): Promise<void> => {
+    const pending = group.list().filter((session) => !disarmed.has(session));
+    for (const session of pending) {
+      disarmed.add(session);
+    }
+    await Promise.all(pending.map(disablePauseOnExceptionsBestEffort));
+  };
 }
 
 async function disablePauseOnExceptionsBestEffort(session: InspectorSession): Promise<void> {

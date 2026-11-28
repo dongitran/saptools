@@ -10,13 +10,17 @@ import {
 } from "../../src/cli/output.js";
 import {
   enforceNativeConditionMutationPolicy,
+  InitialArmingWarnings,
   warnOnBoundBreakpointWithoutHit,
   warnOnCaptureMutationRisk,
   warnOnImplicitInspectorSelection,
+  pauseEndedAt,
   warnOnMutationRisk,
+  warnOnUnboundBreakpoints,
 } from "../../src/cli/warnings.js";
+import type { InspectorSession } from "../../src/inspector/types.js";
 import type { LogpointEvent } from "../../src/logpoint/events.js";
-import type { SnapshotResult, WatchEvent } from "../../src/types.js";
+import type { BreakpointHandle, SnapshotResult, WatchEvent } from "../../src/types.js";
 
 const writeSpy = vi.spyOn(process.stdout, "write");
 const writeErrorSpy = vi.spyOn(process.stderr, "write");
@@ -330,6 +334,90 @@ describe("mutation warnings", () => {
   });
 });
 
+describe("initial arming warnings", () => {
+  const sessionA = { target: { id: "a" } } as unknown as InspectorSession;
+  const sessionB = { target: { id: "b" } } as unknown as InspectorSession;
+  const late = { target: { id: "late" } } as unknown as InspectorSession;
+  const unbound: BreakpointHandle = {
+    breakpointId: "bp-a",
+    file: "src/worker.js",
+    line: 4,
+    urlRegex: "worker",
+    resolvedLocations: [],
+  };
+  const bound: BreakpointHandle = { ...unbound, breakpointId: "bp-b", resolvedLocations: [{ scriptId: "s", lineNumber: 3 }] };
+
+  it("reports only after every session attached at start has armed", () => {
+    const outputs: string[] = [];
+    const output = captureStderr(() => {
+      const warnings = new InitialArmingWarnings();
+      warnings.expect(sessionA);
+      warnings.expect(sessionB);
+      warnings.completeRegistration();
+      warnings.settle(sessionA, unbound);
+      outputs.push(writeErrorSpy.mock.calls.flat().join(""));
+      warnings.settle(sessionB, { ...unbound, breakpointId: "bp-b" });
+    });
+    expect(outputs[0]).toBe("");
+    expect(output.match(/src\/worker\.js:4 did not bind/g)).toHaveLength(1);
+  });
+
+  it("stays silent when the last initial session binds the location", () => {
+    const output = captureStderr(() => {
+      const warnings = new InitialArmingWarnings();
+      warnings.expect(sessionA);
+      warnings.expect(sessionB);
+      warnings.completeRegistration();
+      warnings.settle(sessionA, unbound);
+      warnings.settle(sessionB, bound);
+    });
+    expect(output).toBe("");
+  });
+
+  it("warns once when no initial session bound the location, ignoring later sessions", () => {
+    const output = captureStderr(() => {
+      const warnings = new InitialArmingWarnings();
+      warnings.expect(sessionA);
+      warnings.expect(sessionB);
+      warnings.completeRegistration();
+      warnings.expect(late);
+      warnings.settle(sessionA, unbound);
+      warnings.settle(sessionB);
+      warnings.settle(late, unbound);
+      warnings.settle(sessionA, unbound);
+    });
+    expect(output.match(/did not bind/g)).toHaveLength(1);
+  });
+
+  it("does not report before session registration is complete", () => {
+    const output = captureStderr(() => {
+      const warnings = new InitialArmingWarnings();
+      warnings.expect(sessionA);
+      warnings.settle(sessionA, unbound);
+    });
+    expect(output).toBe("");
+  });
+});
+
+describe("pause end estimate", () => {
+  it("uses the first answer to the requests queued with the resume", async () => {
+    const answeredAt = performance.now() - 40;
+    await expect(pauseEndedAt(Promise.resolve(answeredAt))).resolves.toBe(answeredAt);
+  });
+
+  it("falls back to now without a usable first answer", async () => {
+    const before = performance.now();
+    expect(await pauseEndedAt(undefined)).toBeGreaterThanOrEqual(before);
+    expect(await pauseEndedAt(Promise.resolve(undefined))).toBeGreaterThanOrEqual(before);
+  });
+
+  it("never reports a first answer that came after the resume acknowledgement", async () => {
+    const before = performance.now();
+    const ended = await pauseEndedAt(Promise.resolve(before + 60_000));
+    expect(ended).toBeLessThan(before + 60_000);
+  });
+});
+
 describe("worker diagnostics", () => {
   it("makes implicit raw-target and main-isolate selection visible", () => {
     const output = captureStderr(() => {
@@ -394,5 +482,40 @@ describe("worker diagnostics", () => {
       }]);
     });
     expect(output).toBe("");
+  });
+
+  it("treats a location bound by a later isolate as bound, the usual worker-only case", () => {
+    const output = captureStderr(() => {
+      warnOnUnboundBreakpoints([
+        { breakpointId: "main-1", file: "src/worker.js", line: 8, urlRegex: "worker", resolvedLocations: [] },
+        { breakpointId: "worker-1", file: "src/worker.js", line: 8, urlRegex: "worker", resolvedLocations: [{ scriptId: "s-2", lineNumber: 7 }] },
+        { breakpointId: "worker-2", file: "src/worker.js", line: 8, urlRegex: "worker", resolvedLocations: [] },
+      ]);
+    });
+    expect(output).toBe("");
+  });
+
+  it("treats a location bound by any isolate as bound across the whole fan-out", () => {
+    const output = captureStderr(() => {
+      warnOnUnboundBreakpoints([
+        { breakpointId: "main-1", file: "src/app.js", line: 3, urlRegex: "app", resolvedLocations: [{ scriptId: "s-1", lineNumber: 2 }] },
+        { breakpointId: "worker-1", file: "src/app.js", line: 3, urlRegex: "app", resolvedLocations: [] },
+        { breakpointId: "worker-2", file: "src/app.js", line: 3, urlRegex: "app", resolvedLocations: [] },
+      ]);
+    });
+    expect(output).toBe("");
+  });
+
+  it("warns once per location that no isolate bound", () => {
+    const output = captureStderr(() => {
+      warnOnUnboundBreakpoints([
+        { breakpointId: "main-1", file: "src/missing.ts", line: 9, urlRegex: "missing", resolvedLocations: [] },
+        { breakpointId: "worker-1", file: "src/missing.ts", line: 9, urlRegex: "missing", resolvedLocations: [] },
+        { breakpointId: "main-2", file: "src/other.js", line: 4, urlRegex: "other", resolvedLocations: [] },
+      ]);
+    });
+    expect(output.match(/src\/missing\.ts:9 did not bind/g)).toHaveLength(1);
+    expect(output.match(/src\/other\.js:4 did not bind/g)).toHaveLength(1);
+    expect(output).toContain("target the compiled .js file");
   });
 });

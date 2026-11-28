@@ -82,7 +82,7 @@ cf-inspector watch --port 9229 \
   --max-events 50
 ```
 
-Use `log` for low-impact observation. It creates a non-pausing logpoint by embedding a conditional breakpoint expression that writes tagged `console.log` output through CDP. It streams JSON Lines and does not intentionally pause the inspectee.
+Use `log` for low-impact observation. It creates a non-pausing logpoint from a conditional breakpoint expression that reports each hit through a CDP binding (`Runtime.addBinding`), so nothing is written to the app's own stdout or log stream. It streams JSON Lines and does not intentionally pause the inspectee. `--expr` and `--condition` see the frame's `this`, `arguments`, and locals, and each must be a single expression (no trailing `;`).
 
 ```bash
 cf-inspector log --port 9229 \
@@ -248,7 +248,7 @@ Use `--stack-depth <n>` and `--stack-captures <expr,...>` for call stack questio
 
 Use `--condition <expr>` to gate `snapshot`, `watch`, or `log`. The expression runs in the paused frame or inspectee context. Invalid syntax should fail fast with `INVALID_EXPRESSION`.
 
-Use `--hit-count <n>` to skip early hits. It composes with `--condition` through logical AND.
+Use `--hit-count <n>` to skip early hits. It composes with `--condition` through logical AND. Counts start from zero on every run and are removed from the inspectee when the command ends. With `--hit-count`, `--condition` must be a single expression (no trailing `;`).
 
 ```bash
 cf-inspector snapshot --port 9229 \

@@ -4,58 +4,127 @@ import type { InspectorSession } from "../../src/inspector/index.js";
 import { internalsForTesting, streamLogpoint } from "../../src/logpoint/index.js";
 import type { BreakpointLocation } from "../../src/types.js";
 
+import { evaluateInFrame } from "./frameEvaluation.js";
+
 const { buildLogpointCondition, parseLogEvent, generateSentinel, SENTINEL_PREFIX } = internalsForTesting;
 
 describe("buildLogpointCondition", () => {
-  it("embeds the sentinel as a JS string literal and wraps in IIFE returning false", () => {
-    const cond = buildLogpointCondition("__CFI_LOG_abc__", "user.id");
-    expect(cond.startsWith("(function(){")).toBe(true);
-    expect(cond.endsWith("})()")).toBe(true);
-    expect(cond).toContain('"__CFI_LOG_abc__"');
-    expect(cond).toContain("(user.id)");
-    expect(cond).toContain("return false;");
+  const sentinel = "__CFI_LOG_abc__";
+
+  function payloadsOf(condition: string, ticks: readonly number[] = [1]): readonly Record<string, unknown>[] {
+    return evaluateInFrame(condition, ticks).payloads.map((payload) => JSON.parse(payload) as Record<string, unknown>);
+  }
+
+  it("never pauses: the generated condition always evaluates to false", () => {
+    const evaluation = evaluateInFrame(buildLogpointCondition(sentinel, "k"), [1, 2]);
+    expect(evaluation.results).toEqual([false, false]);
+    expect(evaluation.payloads).toHaveLength(2);
   });
 
-  it("escapes a sentinel that contains characters needing JSON escaping", () => {
-    const cond = buildLogpointCondition('a"b\\c', "x");
-    expect(cond).toContain('"a\\"b\\\\c"');
+  it("evaluates the expression against the frame's receiver, arguments, and short local names", () => {
+    const expression = "JSON.stringify([this.name, arguments.length, arguments[0], r.statusCode, s, v, m, read, payload, value, error, hits, key, globalObject])";
+    const [event] = payloadsOf(buildLogpointCondition(sentinel, expression), [3]);
+    expect(event).toMatchObject({ s: sentinel });
+    expect(JSON.parse(String(event?.["v"]))).toEqual([
+      "frame-receiver", 2, 3, 200, "local-s", "local-v", 7,
+      "local-read", "local-payload", "local-value", "local-error", "local-hits", "local-key",
+      "local-globalObject",
+    ]);
+    expect(typeof event?.["t"]).toBe("number");
   });
 
-  it("wraps a multi-token user expression in parens so order of operations is preserved", () => {
-    const cond = buildLogpointCondition("S", "1 + 2");
-    expect(cond).toContain("(1 + 2)");
+  it("sends strings as-is and other values as JSON text", () => {
+    expect(payloadsOf(buildLogpointCondition(sentinel, "s"))[0]?.["v"]).toBe("local-s");
+    expect(payloadsOf(buildLogpointCondition(sentinel, "r"))[0]?.["v"]).toBe('{"statusCode":200}');
+    expect(payloadsOf(buildLogpointCondition(sentinel, "m"))[0]?.["v"]).toBe("7");
   });
 
-  it("wraps the IIFE in a predicate gate when a condition is supplied", () => {
-    const cond = buildLogpointCondition("__CFI_LOG_abc__", "user.id", { predicate: "userId === 7" });
-    expect(cond.startsWith("(")).toBe(true);
-    expect(cond).toContain("(userId === 7)");
-    expect(cond).toContain("(function(){");
-    expect(cond.endsWith(":false")).toBe(true);
+  it("reports a throwing expression through an explicit error field", () => {
+    const [event] = payloadsOf(buildLogpointCondition(sentinel, "r.missing.deep"));
+    expect(event?.["v"]).toBeUndefined();
+    expect(String(event?.["e"])).toContain("Cannot read properties of undefined");
   });
 
-  it("wraps the IIFE in a hit-count gate when a hit count is supplied", () => {
-    const cond = buildLogpointCondition("__CFI_LOG_abc__", "user.id", { hitCount: 4, counterKey: "k1" });
-    expect(cond).toContain("globalThis.__CFI_LOG_HITS");
-    expect(cond).toContain("\"k1\"");
-    expect(cond).toContain("return m[k]>=4;");
-    expect(cond).toContain(":false");
+  it("reports a value that cannot be serialized as an error instead of throwing out of the condition", () => {
+    const evaluation = evaluateInFrame(buildLogpointCondition(sentinel, "(() => { const loop = {}; loop.self = loop; return loop; })()"));
+    expect(evaluation.results).toEqual([false]);
+    const event = JSON.parse(evaluation.payloads[0] ?? "{}") as Record<string, unknown>;
+    expect(String(event["e"])).toMatch(/circular/i);
   });
 
-  it("composes hit count and predicate gates with logical AND", () => {
-    const cond = buildLogpointCondition("__CFI_LOG_abc__", "user.id", {
+  it("keeps reporting when the frame has locals named JSON, Date, or String", () => {
+    const value = evaluateInFrame(buildLogpointCondition(sentinel, "m"), [1], { shadowBuiltins: true });
+    expect(value.payloads.map((payload) => (JSON.parse(payload) as Record<string, unknown>)["v"])).toEqual(["7"]);
+    const failure = evaluateInFrame(buildLogpointCondition(sentinel, "r.missing.deep"), [1], { shadowBuiltins: true });
+    expect(failure.results).toEqual([false]);
+    expect(String((JSON.parse(failure.payloads[0] ?? "{}") as Record<string, unknown>)["e"]))
+      .toContain("Cannot read properties of undefined");
+  });
+
+  it("keeps reporting when the frame has a local named globalThis", () => {
+    const evaluation = evaluateInFrame(buildLogpointCondition(sentinel, "m"), [1], { shadowGlobalThis: true });
+    expect(evaluation.results).toEqual([false]);
+    expect(evaluation.payloads.map((payload) => (JSON.parse(payload) as Record<string, unknown>)["v"])).toEqual(["7"]);
+  });
+
+  it("keeps counting hits when the frame has a local named globalThis", () => {
+    const condition = buildLogpointCondition(sentinel, "k", { hitCount: 2, counterKey: "k1" });
+    const evaluation = evaluateInFrame(condition, [1, 2, 3], { shadowGlobalThis: true });
+    expect(evaluation.payloads.map((payload) => (JSON.parse(payload) as Record<string, unknown>)["v"]))
+      .toEqual(["2", "3"]);
+    expect(evaluation.globals["__CFI_LOG_HITS"]).toEqual({ k1: 3 });
+  });
+
+  it("falls back to globalThis when the generated code runs as strict code", () => {
+    const condition = buildLogpointCondition(sentinel, "k", { hitCount: 2, counterKey: "k1" });
+    const evaluation = evaluateInFrame(condition, [1, 2], { strict: true });
+    expect(evaluation.payloads.map((payload) => (JSON.parse(payload) as Record<string, unknown>)["v"])).toEqual(["2"]);
+    expect(evaluation.globals["__CFI_LOG_HITS"]).toEqual({ k1: 2 });
+  });
+
+  it("embeds the sentinel as a JSON string literal", () => {
+    const [event] = payloadsOf(buildLogpointCondition('a"b\\c', "m"));
+    expect(event?.["s"]).toBe('a"b\\c');
+  });
+
+  it("delivers through a custom binding name when one is supplied", () => {
+    const condition = buildLogpointCondition(sentinel, "m", { bindingName: "__customBinding" });
+    const evaluation = evaluateInFrame(condition, [1], "__customBinding");
+    expect(evaluation.payloads).toHaveLength(1);
+  });
+
+  it("evaluates the predicate against the paused frame", () => {
+    const condition = buildLogpointCondition(sentinel, "k", {
+      predicate: "this.name === \"frame-receiver\" && arguments[0] === 2 && m === 7",
+    });
+    expect(payloadsOf(condition, [1, 2, 3]).map((event) => event["v"])).toEqual(["2"]);
+  });
+
+  it("starts emitting once the hit count is reached and counts every hit", () => {
+    const condition = buildLogpointCondition(sentinel, "k", { hitCount: 3, counterKey: "k1" });
+    const evaluation = evaluateInFrame(condition, [1, 2, 3, 4]);
+    expect(evaluation.payloads.map((payload) => (JSON.parse(payload) as Record<string, unknown>)["v"]))
+      .toEqual(["3", "4"]);
+    expect(evaluation.globals["__CFI_LOG_HITS"]).toEqual({ k1: 4 });
+  });
+
+  it("composes the hit count and the predicate with logical AND", () => {
+    const condition = buildLogpointCondition(sentinel, "k", {
       hitCount: 2,
       counterKey: "k1",
-      predicate: "shouldLog",
+      predicate: "k % 2 === 1",
     });
-    expect(cond).toContain("&&");
-    expect(cond).toContain("(shouldLog)");
-    expect(cond).toContain("globalThis.__CFI_LOG_HITS");
+    expect(payloadsOf(condition, [1, 2, 3, 4, 5]).map((event) => event["v"])).toEqual(["3", "5"]);
   });
 
-  it("ignores an empty predicate string and produces the same IIFE as no options", () => {
-    const cond = buildLogpointCondition("__CFI_LOG_abc__", "user.id", { predicate: "   " });
-    expect(cond).toBe(buildLogpointCondition("__CFI_LOG_abc__", "user.id"));
+  it("keeps working when the expression and predicate end with a line comment", () => {
+    const condition = buildLogpointCondition(sentinel, "m // the local m", { predicate: "k > 0 // any tick" });
+    expect(payloadsOf(condition).map((event) => event["v"])).toEqual(["7"]);
+  });
+
+  it("ignores an empty predicate string and produces the same condition as no options", () => {
+    const cond = buildLogpointCondition(sentinel, "user.id", { predicate: "   " });
+    expect(cond).toBe(buildLogpointCondition(sentinel, "user.id"));
   });
 });
 
@@ -75,75 +144,80 @@ describe("parseLogEvent", () => {
   const location: BreakpointLocation = { file: "src/handler.ts", line: 42 };
   const sentinel = "__CFI_LOG_test__";
 
-  function arg(value: unknown, type = "string"): unknown {
-    return { type, value };
+  function payload(fields: Readonly<Record<string, unknown>>): string {
+    return JSON.stringify({ s: sentinel, ...fields });
   }
 
   it("returns undefined when the sentinel does not match", () => {
-    expect(
-      parseLogEvent([arg("other-prefix"), arg("payload")], sentinel, location, undefined),
-    ).toBeUndefined();
+    expect(parseLogEvent(JSON.stringify({ s: "other", v: "x" }), sentinel, location)).toBeUndefined();
   });
 
-  it("returns undefined when args is not an array or has fewer than two entries", () => {
-    expect(parseLogEvent(undefined, sentinel, location, undefined)).toBeUndefined();
-    expect(parseLogEvent([arg(sentinel)], sentinel, location, undefined)).toBeUndefined();
+  it("returns undefined for a payload that is not a JSON object string", () => {
+    expect(parseLogEvent(undefined, sentinel, location)).toBeUndefined();
+    expect(parseLogEvent(42, sentinel, location)).toBeUndefined();
+    expect(parseLogEvent("not json", sentinel, location)).toBeUndefined();
+    expect(parseLogEvent("[1,2]", sentinel, location)).toBeUndefined();
+    expect(parseLogEvent("null", sentinel, location)).toBeUndefined();
   });
 
-  it("decodes a JSON-encoded primitive value", () => {
-    const event = parseLogEvent(
-      [arg(sentinel), arg("42")],
-      sentinel,
-      location,
-      1_000_000,
-    );
+  it("decodes a JSON-encoded primitive value and stamps the inspectee time", () => {
+    const event = parseLogEvent(payload({ v: "42", t: 1_000_000 }), sentinel, location);
     expect(event?.value).toBe("42");
     expect(event?.at).toBe("src/handler.ts:42");
     expect(event?.ts).toBe(new Date(1_000_000).toISOString());
   });
 
+  it("falls back to the local clock when the payload carries no usable time", () => {
+    const before = Date.now();
+    const event = parseLogEvent(payload({ v: "1", t: "soon" }), sentinel, location);
+    expect(Date.parse(event?.ts ?? "")).toBeGreaterThanOrEqual(before);
+  });
+
   it("decodes a JSON-encoded string value back to the original string", () => {
-    const event = parseLogEvent([arg(sentinel), arg('"hi"')], sentinel, location, undefined);
-    expect(event?.value).toBe("hi");
+    expect(parseLogEvent(payload({ v: '"hi"' }), sentinel, location)?.value).toBe("hi");
   });
 
   it("preserves an unparseable raw payload as both value and raw", () => {
-    const event = parseLogEvent(
-      [arg(sentinel), arg("not json")],
-      sentinel,
-      location,
-      undefined,
-    );
+    const event = parseLogEvent(payload({ v: "not json" }), sentinel, location);
     expect(event?.value).toBe("not json");
     expect(event?.raw).toBe("not json");
   });
 
-  it("surfaces an inspectee-side error when the payload starts with !err:", () => {
-    const event = parseLogEvent(
-      [arg(sentinel), arg("!err:expression threw")],
-      sentinel,
-      location,
-      undefined,
-    );
+  it("keeps an undefined result as an empty raw value", () => {
+    const event = parseLogEvent(payload({}), sentinel, location);
+    expect(event?.value).toBe("");
+    expect(event?.raw).toBe("");
+  });
+
+  it("surfaces an inspectee-side error from the explicit error field", () => {
+    const event = parseLogEvent(payload({ e: "expression threw" }), sentinel, location);
     expect(event?.error).toBe("expression threw");
     expect(event?.value).toBeUndefined();
   });
 
-  it("re-stringifies a JSON object so the value field is a stable JSON string", () => {
-    const event = parseLogEvent(
-      [arg(sentinel), arg('{"id":7,"name":"x"}')],
-      sentinel,
-      location,
-      undefined,
-    );
-    expect(event?.value).toBe('{"id":7,"name":"x"}');
-    expect(event?.raw).toBeUndefined();
+  it("treats a value that merely starts with !err: as a value", () => {
+    const event = parseLogEvent(payload({ v: "!err:not an error" }), sentinel, location);
+    expect(event?.error).toBeUndefined();
+    expect(event?.value).toBe("!err:not an error");
   });
 
-  it("ignores non-string first args (number/object) so app traffic is filtered out", () => {
-    expect(
-      parseLogEvent([arg(7, "number"), arg("payload")], sentinel, location, undefined),
-    ).toBeUndefined();
+  it("truncates long errors and values to the requested limit", () => {
+    expect(parseLogEvent(payload({ e: "abcdef" }), sentinel, location, 3)).toMatchObject({
+      error: "abc",
+      truncated: true,
+      originalLength: 6,
+    });
+    expect(parseLogEvent(payload({ v: "abcdef" }), sentinel, location, 3)).toMatchObject({
+      value: "abc",
+      truncated: true,
+      originalLength: 6,
+    });
+  });
+
+  it("re-stringifies a JSON object so the value field is a stable JSON string", () => {
+    const event = parseLogEvent(payload({ v: '{ "id": 7, "name": "x" }' }), sentinel, location);
+    expect(event?.value).toBe('{"id":7,"name":"x"}');
+    expect(event?.raw).toBeUndefined();
   });
 });
 
@@ -152,7 +226,7 @@ describe("streamLogpoint", () => {
 
   function makeSession(): {
     session: InspectorSession;
-    fire: (args: unknown) => void;
+    fire: (sentinel: string, value: string, bindingName?: string) => void;
     closeFn: () => void;
     sendCalls: { method: string; params: Record<string, unknown> }[];
   } {
@@ -169,10 +243,14 @@ describe("streamLogpoint", () => {
       }
       return {};
     });
-    const fire = (args: unknown): void => {
-      const listeners = eventListeners.get("Runtime.consoleAPICalled") ?? [];
+    const fire = (sentinel: string, value: string, bindingName = "__cfiLogpoint"): void => {
+      const listeners = eventListeners.get("Runtime.bindingCalled") ?? [];
       for (const fn of listeners) {
-        fn({ type: "log", args, timestamp: 1_000 });
+        fn({
+          name: bindingName,
+          payload: JSON.stringify({ s: sentinel, t: 1_000, v: value }),
+          executionContextId: 1,
+        });
       }
     };
     const session: InspectorSession = {
@@ -223,18 +301,24 @@ describe("streamLogpoint", () => {
       },
     });
     // Yield the event loop so streamLogpoint completes its setBreakpoint await
-    // chain and attaches the Runtime.consoleAPICalled listener before we fire.
+    // chain before the test fires binding events.
     await new Promise<void>((r) => setImmediate(r));
 
+    const methods = sendCalls.map((call) => call.method);
+    expect(methods.indexOf("Runtime.addBinding")).toBeGreaterThanOrEqual(0);
+    expect(methods.indexOf("Runtime.addBinding")).toBeLessThan(methods.indexOf("Debugger.setBreakpointByUrl"));
+    expect(sendCalls.find((c) => c.method === "Runtime.addBinding")?.params["name"]).toBe("__cfiLogpoint");
     const setCall = sendCalls.find((c) => c.method === "Debugger.setBreakpointByUrl");
     expect(setCall).toBeDefined();
-    expect(setCall?.params["condition"]).toContain("(user.id)");
+    expect(setCall?.params["condition"]).toContain("user.id");
     expect(setCall?.params["condition"]).toContain("__CFI_LOG_");
+    expect(setCall?.params["condition"]).not.toContain("console.log");
 
     const sentinel = /__CFI_LOG_[0-9a-f]+__/.exec(setCall?.params["condition"] as string)![0];
-    // One matching log + one non-matching (must be filtered out by sentinel check).
-    fire([{ type: "string", value: sentinel }, { type: "string", value: "42" }]);
-    fire([{ type: "string", value: "not-our-sentinel" }, { type: "string", value: "xx" }]);
+    // One matching event; another sentinel and another binding must be filtered out.
+    fire(sentinel, "42");
+    fire("not-our-sentinel", "xx");
+    fire(sentinel, "other-binding", "__someoneElse");
 
     const result = await stream;
     expect(result.emitted).toBe(1);
@@ -244,6 +328,97 @@ describe("streamLogpoint", () => {
 
     const removeCall = sendCalls.find((c) => c.method === "Debugger.removeBreakpoint");
     expect(removeCall?.params["breakpointId"]).toBe("bp-1");
+  });
+
+  it("sends the breakpoint without waiting for the binding acknowledgement", async () => {
+    const order: string[] = [];
+    let acknowledgeBinding: () => void = (): void => undefined;
+    const send = vi.fn(async (method: string): Promise<unknown> => {
+      order.push(method);
+      if (method === "Runtime.addBinding") {
+        await Promise.race([
+          new Promise<void>((resolveBinding) => {
+            acknowledgeBinding = resolveBinding;
+          }),
+          new Promise<void>((resolveLate) => setTimeout(resolveLate, 300)),
+        ]);
+        order.push("binding acknowledged");
+        return {};
+      }
+      if (method === "Debugger.setBreakpointByUrl") {
+        acknowledgeBinding();
+        return { breakpointId: "bp-1", locations: [] };
+      }
+      return {};
+    });
+    const session = {
+      ...makeSession().session,
+      client: {
+        send,
+        on: (): (() => void) => (): void => undefined,
+        onClose: (): (() => void) => (): void => undefined,
+      } as never,
+    };
+    const result = await streamLogpoint(session, {
+      location,
+      expression: "user.id",
+      durationMs: 5,
+      onEvent: (): void => undefined,
+    });
+    expect(result.stoppedReason).toBe("duration");
+    expect(order.indexOf("Runtime.addBinding")).toBeLessThan(order.indexOf("Debugger.setBreakpointByUrl"));
+    expect(order.indexOf("Debugger.setBreakpointByUrl")).toBeLessThan(order.indexOf("binding acknowledged"));
+  });
+
+  it("removes the breakpoint and rethrows when the binding cannot be added", async () => {
+    const calls: { method: string; params: Record<string, unknown> }[] = [];
+    const listeners = new Map<string, number>();
+    const send = vi.fn(async (method: string, params: Record<string, unknown> = {}): Promise<unknown> => {
+      calls.push({ method, params });
+      if (method === "Runtime.addBinding") {
+        throw new Error("bindings unsupported");
+      }
+      if (method === "Debugger.setBreakpointByUrl") {
+        return { breakpointId: "bp-9", locations: [] };
+      }
+      return {};
+    });
+    const session = {
+      ...makeSession().session,
+      client: {
+        send,
+        on: (method: string): (() => void) => {
+          listeners.set(method, (listeners.get(method) ?? 0) + 1);
+          return (): void => {
+            listeners.set(method, (listeners.get(method) ?? 1) - 1);
+          };
+        },
+        onClose: (): (() => void) => (): void => undefined,
+      } as never,
+    };
+    await expect(streamLogpoint(session, {
+      location,
+      expression: "user.id",
+      onEvent: (): void => undefined,
+    })).rejects.toThrow("bindings unsupported");
+    expect(calls.find((call) => call.method === "Debugger.removeBreakpoint")?.params["breakpointId"]).toBe("bp-9");
+    expect(listeners.get("Runtime.bindingCalled")).toBe(0);
+  });
+
+  it("clears its hit counter from the inspectee when the stream stops", async () => {
+    const { session, sendCalls } = makeSession();
+    const result = await streamLogpoint(session, {
+      location,
+      expression: "user.id",
+      hitCount: 3,
+      durationMs: 5,
+      onEvent: (): void => undefined,
+    });
+    expect(result.stoppedReason).toBe("duration");
+    const cleanup = sendCalls.find((call) => call.method === "Runtime.evaluate");
+    expect(String(cleanup?.params["expression"])).toContain("__CFI_LOG_HITS");
+    expect(String(cleanup?.params["expression"])).toContain(result.sentinel);
+    expect(String(cleanup?.params["expression"])).toContain("delete");
   });
 
   it("propagates an explicit value limit into emitted log events", async () => {
@@ -262,10 +437,7 @@ describe("streamLogpoint", () => {
     const setCall = sendCalls.find((call) => call.method === "Debugger.setBreakpointByUrl");
     const sentinelMatch = /__CFI_LOG_[0-9a-f]+__/.exec(String(setCall?.params["condition"]));
     expect(sentinelMatch?.[0]).toBeDefined();
-    fire([
-      { type: "string", value: sentinelMatch?.[0] ?? "" },
-      { type: "string", value: JSON.stringify("abcdef") },
-    ]);
+    fire(sentinelMatch?.[0] ?? "", JSON.stringify("abcdef"));
     await expect(stream).resolves.toMatchObject({ emitted: 1, stoppedReason: "max-events" });
     expect(events[0]).toMatchObject({
       value: "abcde",
@@ -291,10 +463,10 @@ describe("streamLogpoint", () => {
     const setCall = sendCalls.find((call) => call.method === "Debugger.setBreakpointByUrl");
     const sentinel = /__CFI_LOG_[0-9a-f]+__/.exec(String(setCall?.params["condition"]))?.[0] ?? "";
 
-    fire([{ type: "string", value: sentinel }, { type: "string", value: "before" }]);
+    fire(sentinel, "before");
     expect(events).toHaveLength(0);
     open = true;
-    fire([{ type: "string", value: sentinel }, { type: "string", value: "after" }]);
+    fire(sentinel, "after");
 
     await expect(stream).resolves.toMatchObject({ emitted: 1, stoppedReason: "max-events" });
     expect(events).toHaveLength(1);
@@ -374,9 +546,9 @@ describe("streamLogpoint", () => {
     await new Promise<void>((r) => setImmediate(r));
     const setCall = sendCalls.find((c) => c.method === "Debugger.setBreakpointByUrl");
     const sentinel = /__CFI_LOG_[0-9a-f]+__/.exec(setCall?.params["condition"] as string)![0];
-    fire([{ type: "string", value: sentinel }, { type: "string", value: "1" }]);
-    fire([{ type: "string", value: sentinel }, { type: "string", value: "2" }]);
-    fire([{ type: "string", value: sentinel }, { type: "string", value: "3" }]);
+    fire(sentinel, "1");
+    fire(sentinel, "2");
+    fire(sentinel, "3");
     const result = await stream;
     expect(result.stoppedReason).toBe("max-events");
     expect(result.emitted).toBe(2);
@@ -420,7 +592,7 @@ describe("streamLogpoint", () => {
     expect(result.stoppedReason).toBe("signal");
   });
 
-  it("detaches the consoleAPICalled listener and rethrows when setBreakpoint fails", async () => {
+  it("detaches the bindingCalled listener and rethrows when setBreakpoint fails", async () => {
     // We attach the listener BEFORE setBreakpoint to fix a race where a fast
     // inspectee could fire the BP before we subscribe. If setBreakpoint
     // rejects, the early listener must still be cleaned up — otherwise it
@@ -462,6 +634,6 @@ describe("streamLogpoint", () => {
         onEvent: (): void => undefined,
       }),
     ).rejects.toThrow(/backend down/);
-    expect(eventListeners.get("Runtime.consoleAPICalled") ?? []).toHaveLength(0);
+    expect(eventListeners.get("Runtime.bindingCalled") ?? []).toHaveLength(0);
   });
 });

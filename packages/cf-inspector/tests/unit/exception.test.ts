@@ -175,4 +175,50 @@ describe("captureException", () => {
     expect(result?.originalLength).toBe(result?.valueOriginalLength);
     expect(typeof result?.description).toBe("string");
   });
+
+  it("reads the exception object's own properties in a single request without previews", async () => {
+    const reads: Record<string, unknown>[] = [];
+    const session = makeSession((method, params) => {
+      if (method === "Runtime.getProperties") {
+        reads.push(params);
+        if (params["objectId"] === "exc-once") {
+          return {
+            result: [
+              { name: "stack", value: { type: "string", value: "Error: once\n    at x" } },
+              { name: "message", value: { type: "string", value: "once" } },
+            ],
+          };
+        }
+      }
+      return {};
+    });
+    const result = await captureException(
+      session,
+      pauseFor("exception", { type: "object", description: "Error: once", objectId: "exc-once" }),
+      4096,
+    );
+    expect(result?.description).toBe("once");
+    expect(JSON.parse(result?.value ?? "{}")).toMatchObject({ message: "once" });
+    expect(reads.filter((params) => params["objectId"] === "exc-once")).toHaveLength(1);
+    expect(reads.every((params) => params["generatePreview"] === false)).toBe(true);
+  });
+
+  it("finds the message even when it is not among the first expanded properties", async () => {
+    const session = makeSession((method, params) => {
+      if (method === "Runtime.getProperties" && params["objectId"] === "exc-wide") {
+        const filler = Array.from({ length: 25 }, (_unused, index) => ({
+          name: `field${index.toString()}`,
+          value: { type: "number", value: index },
+        }));
+        return { result: [...filler, { name: "message", value: { type: "string", value: "late message" } }] };
+      }
+      return {};
+    });
+    const result = await captureException(
+      session,
+      pauseFor("exception", { type: "object", description: "Error: late message", objectId: "exc-wide" }),
+      4096,
+    );
+    expect(result?.description).toBe("late message");
+  });
 });

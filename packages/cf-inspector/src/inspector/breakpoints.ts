@@ -11,6 +11,12 @@ import type {
 } from "../types.js";
 
 import {
+  BREAKPOINT_HIT_COUNTERS,
+  buildHitCountGate,
+  createHitCounterKey,
+  embedUserCode,
+} from "./conditionCode.js";
+import {
   asString,
   toBreakLocations,
   toResolvedLocations,
@@ -23,14 +29,6 @@ import type {
   InspectorSession,
   SetBreakpointInput,
 } from "./types.js";
-
-const HITS_GLOBAL = "globalThis.__CFI_HITS";
-let counterKeyCounter = 0;
-
-function nextCounterKey(file: string, line: number): string {
-  counterKeyCounter += 1;
-  return `${file}:${line.toString()}:${counterKeyCounter.toString()}`;
-}
 
 function validateHitCount(hitCount: number | undefined): number | undefined {
   if (hitCount === undefined) {
@@ -45,36 +43,37 @@ function validateHitCount(hitCount: number | undefined): number | undefined {
   return hitCount;
 }
 
+/**
+ * Combines a hit-count gate with an optional user condition. The user
+ * condition stays at the top level of the generated expression, so it sees the
+ * paused frame's `this`, `arguments`, and locals exactly as it would on its own.
+ */
 export function buildHitCountedCondition(
   hitCount: number,
   counterKey: string,
   userCondition: string | undefined,
 ): string {
-  const keyLiteral = JSON.stringify(counterKey);
-  const baseCondition = userCondition !== undefined && userCondition.trim().length > 0
-    ? `(${userCondition})`
-    : "true";
-  return [
-    "(function(){",
-    `var m=(${HITS_GLOBAL}=${HITS_GLOBAL}||{});`,
-    `var k=${keyLiteral};`,
-    "m[k]=(m[k]||0)+1;",
-    `if(m[k]<${hitCount.toString()})return false;`,
-    `return ${baseCondition};`,
-    "})()",
-  ].join("");
+  const gate = buildHitCountGate(BREAKPOINT_HIT_COUNTERS, counterKey, hitCount);
+  return userCondition !== undefined && userCondition.trim().length > 0
+    ? `${gate} && ${embedUserCode(userCondition)}`
+    : gate;
+}
+
+interface ResolvedCondition {
+  readonly condition?: string;
+  readonly hitCountKey?: string;
 }
 
 function resolveCondition(
   input: SetBreakpointInput,
-): string | undefined {
+): ResolvedCondition {
   const condition = input.condition;
   const hitCount = validateHitCount(input.hitCount);
   if (hitCount === undefined) {
-    return condition !== undefined && condition.length > 0 ? condition : undefined;
+    return condition !== undefined && condition.length > 0 ? { condition } : {};
   }
-  const counterKey = nextCounterKey(input.file, input.line);
-  return buildHitCountedCondition(hitCount, counterKey, condition);
+  const hitCountKey = createHitCounterKey(input.file, input.line);
+  return { condition: buildHitCountedCondition(hitCount, hitCountKey, condition), hitCountKey };
 }
 
 export async function setBreakpoint(
@@ -87,7 +86,7 @@ export async function setBreakpoint(
     lineNumber: input.line - 1,
     urlRegex,
   };
-  const condition = resolveCondition(input);
+  const { condition, hitCountKey } = resolveCondition(input);
   if (condition !== undefined) {
     params["condition"] = condition;
   }
@@ -108,6 +107,7 @@ export async function setBreakpoint(
     line: input.line,
     urlRegex,
     resolvedLocations: toResolvedLocations(result.locations),
+    ...(hitCountKey === undefined ? {} : { hitCountKey }),
   };
 }
 

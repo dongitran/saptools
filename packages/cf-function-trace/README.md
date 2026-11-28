@@ -42,8 +42,8 @@ The tracer uses an ownership-only tunnel and passes `allowSshEnableRestart: fals
 application and return the stable code `SSH_NOT_ENABLED`. Enabling SSH and restarting an app remain
 explicit operator actions outside this CLI.
 
-The published package requires `@saptools/cf-inspector@^0.6.0`, which in turn resolves a compatible
-`@saptools/cf-debugger`. CI installs the function-trace tarball by itself in a clean project so this
+The published package requires `@saptools/cf-inspector` (`^0.6.2 || ^0.8.0 || ^0.9.0 || ^0.10.0`),
+which in turn resolves a compatible `@saptools/cf-debugger`. CI installs the function-trace tarball by itself in a clean project so this
 registry dependency chain is verified without workspace links.
 
 ## Updates

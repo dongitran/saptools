@@ -1,5 +1,3 @@
-import { looksLikeMutation } from "../cli/captureParser.js";
-import { evaluateOnFrame, isSideEffectRefusal } from "../inspector/runtime.js";
 import type { InspectorSession } from "../inspector/types.js";
 import type {
   CallFrameInfo,
@@ -7,9 +5,7 @@ import type {
   FrameSnapshot,
 } from "../types.js";
 
-import { evalResultToCaptured, sideEffectRefusalToCaptured } from "./evaluation.js";
-import { withSerializedObjectCapture } from "./objects.js";
-import { limitValueLength, textTruncationFields } from "./values.js";
+import { evaluateCapture } from "./evaluation.js";
 
 export const DEFAULT_STACK_DEPTH = 1;
 export const MAX_STACK_DEPTH = 64;
@@ -30,61 +26,22 @@ function buildBaseFrame(frame: CallFrameInfo): FrameSnapshot {
   return frame.url === undefined ? base : { ...base, url: frame.url };
 }
 
-async function captureFrameExpression(
-  session: InspectorSession,
-  callFrameId: string,
-  expression: string,
-  maxValueLength: number,
-  throwOnSideEffect: boolean | undefined,
-): Promise<CapturedExpression> {
-  const mutationRisk = throwOnSideEffect === false && looksLikeMutation(expression);
-  try {
-    const result = await evaluateOnFrame(session, callFrameId, expression, {
-      ...(throwOnSideEffect === undefined ? {} : { throwOnSideEffect }),
-    });
-    if (isSideEffectRefusal(result)) {
-      return sideEffectRefusalToCaptured(expression);
-    }
-    const captured = evalResultToCaptured(expression, result, maxValueLength);
-    const serialized = await withSerializedObjectCapture(
-      session,
-      expression,
-      result,
-      captured,
-      maxValueLength,
-    );
-    return mutationRisk ? { ...serialized, mutationRisk: true } : serialized;
-  } catch (err: unknown) {
-    const message = err instanceof Error ? err.message : String(err);
-    const limited = limitValueLength(message, maxValueLength);
-    const captured: CapturedExpression = {
-      expression,
-      error: limited.text,
-      ...textTruncationFields(limited),
-    };
-    return mutationRisk ? { ...captured, mutationRisk: true } : captured;
-  }
-}
-
 async function captureFrameExpressions(
   session: InspectorSession,
   frame: CallFrameInfo,
   expressions: readonly string[],
-  maxValueLength: number,
-  throwOnSideEffect: boolean | undefined,
+  options: WalkStackOptions,
 ): Promise<readonly CapturedExpression[]> {
   if (expressions.length === 0) {
     return [];
   }
   return await Promise.all(
     expressions.map((expression) =>
-      captureFrameExpression(
-        session,
-        frame.callFrameId,
-        expression,
-        maxValueLength,
-        throwOnSideEffect,
-      ),
+      evaluateCapture(session, frame.callFrameId, expression, {
+        maxValueLength: options.maxValueLength,
+        throwOnSideEffect: options.throwOnSideEffect,
+        ...(options.objectGroup === undefined ? {} : { objectGroup: options.objectGroup }),
+      }),
     ),
   );
 }
@@ -94,6 +51,8 @@ export interface WalkStackOptions {
   readonly stackCaptures: readonly string[];
   readonly maxValueLength: number;
   readonly throwOnSideEffect?: boolean;
+  /** Object group for the remote objects stack captures create; release it when done. */
+  readonly objectGroup?: string;
 }
 
 export async function walkStack(
@@ -112,13 +71,7 @@ export async function walkStack(
       if (options.stackCaptures.length === 0) {
         return base;
       }
-      const captures = await captureFrameExpressions(
-        session,
-        frame,
-        options.stackCaptures,
-        options.maxValueLength,
-        options.throwOnSideEffect,
-      );
+      const captures = await captureFrameExpressions(session, frame, options.stackCaptures, options);
       return { ...base, captures };
     }),
   );

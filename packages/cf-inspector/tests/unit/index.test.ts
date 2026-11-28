@@ -1,12 +1,16 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  BREAKPOINT_HIT_COUNTERS,
   buildBreakpointUrlRegex,
   buildHitCountedCondition,
   buildLogpointCondition,
+  LOGPOINT_BINDING_NAME,
+  LOGPOINT_HIT_COUNTERS,
   captureException,
   captureSnapshot,
   CfInspectorError,
+  clearHitCounters,
   connectInspector,
   discoverInspectorTargets,
   evaluateGlobal,
@@ -44,6 +48,7 @@ describe("public package API", () => {
     expect(buildLogpointCondition).toEqual(expect.any(Function));
     expect(captureException).toEqual(expect.any(Function));
     expect(captureSnapshot).toEqual(expect.any(Function));
+    expect(clearHitCounters).toEqual(expect.any(Function));
     expect(connectInspector).toEqual(expect.any(Function));
     expect(discoverInspectorTargets).toEqual(expect.any(Function));
     expect(evaluateGlobal).toEqual(expect.any(Function));
@@ -72,6 +77,12 @@ describe("public package API", () => {
     expect(validateExpression).toEqual(expect.any(Function));
     expect(waitForPause).toEqual(expect.any(Function));
     expect(walkStack).toEqual(expect.any(Function));
+  });
+
+  it("exports the names of the logpoint binding and the inspectee hit-counter globals", () => {
+    expect(LOGPOINT_BINDING_NAME).toBe("__cfiLogpoint");
+    expect(BREAKPOINT_HIT_COUNTERS).toBe("__CFI_HITS");
+    expect(LOGPOINT_HIT_COUNTERS).toBe("__CFI_LOG_HITS");
   });
 
   it("keeps the package error type constructible", () => {

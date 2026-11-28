@@ -1,5 +1,115 @@
 # Changelog
 
+## 0.10.0
+
+### Fixed
+
+- `log` no longer writes to the inspectee's stdout. Logpoint events used to be
+  sent with `console.log`, so every hit also landed in the application's own
+  log stream, along with the captured value, and kept firing until the
+  breakpoint was removed. Events now go through a `Runtime.addBinding` binding,
+  only to the inspector sessions that registered it.
+- Logpoint expressions, and `snapshot`/`watch` `--condition` combined with
+  `--hit-count`, are evaluated directly in the paused frame. Before, they ran
+  inside a generated wrapper function, so:
+  - `this` and `arguments` referred to the wrapper;
+  - frame variables named `s`, `v`, or `r` (in a logpoint expression), or `m`
+    or `k` (in a hit-count condition), were hidden by the wrapper's own
+    variables. For example, `log --expr 'r.statusCode'` threw, and
+    `--hit-count 2 --condition 'm === 7'` never paused.
+
+  A logpoint `--condition` was not affected.
+- Generated condition code no longer relies on global names that the paused
+  frame can redefine. A frame variable named `console`, `JSON`, or `String`
+  could break a logpoint, and one named `globalThis` kept `--hit-count` from
+  ever counting. The code now reaches the global object through a plain
+  function call.
+- A trailing `//` comment no longer disables a logpoint `--expr` or
+  `--condition`, or a `--condition` combined with `--hit-count`.
+- User code that is embedded in generated code is validated as the single
+  expression it must be. A statement such as `m;` used to pass validation and
+  then silently disable the logpoint or hit-count condition; it is now rejected
+  with `INVALID_EXPRESSION` before any breakpoint is set. A multi-property
+  object literal such as `--expr '{ id: user.id, name: user.name }'` used to be
+  rejected and now works.
+- `snapshot` and `watch` `--hit-count` counters use a key that is new for every
+  run. Before, a second run on the same `file:line` reused the first run's
+  counter and paused too early. All hit counters, including those of `log`, are
+  now removed from the inspectee when the command finishes.
+- A logpoint value that starts with `!err:` is reported as a value. Errors now
+  travel in their own field.
+- `snapshot` removes its breakpoints before it resumes the winning isolate, and
+  `exception` switches pause-on-exceptions off before it resumes. `watch` does
+  the same before the resume after which it stops, whether on `--max-events`,
+  `--duration`, or a signal. Before, a busy line could pause the target a
+  second time, unobserved, before cleanup ran.
+- `resume()` no longer marks a session as running when the next
+  `Debugger.paused` arrives before the resume acknowledgement is handled.
+  Cleanup now counts and resumes such a pause instead of leaving it until the
+  session closes.
+- `eval` connects without enabling the Debugger and Runtime domains.
+  - A `debugger` statement in the expression no longer stops the target until
+    the request times out a minute later.
+  - `eval` no longer streams every loaded script and the console history
+    before it evaluates.
+- `watch` no longer ignores a SIGINT or SIGTERM that arrives while it is still
+  connecting. Before, the signal was lost and `watch` ran until `--duration`
+  ran out.
+- The "did not bind to any loaded script" warning is printed once per location,
+  and only when no isolate attached at start bound it. Before, it was printed
+  for every worker that does not load the file.
+
+### Changed
+
+- **BEHAVIOR CHANGE:** `buildLogpointCondition` generates a condition that
+  reports through the `__cfiLogpoint` binding (`LOGPOINT_BINDING_NAME`) instead
+  of `console.log`.
+  - Register the binding with `Runtime.addBinding` and read
+    `Runtime.bindingCalled`; `streamLogpoint` does both.
+  - The payload is JSON: `{ "s": tag, "t": epochMs, "v": text }`, where `v`
+    is left out when the value has no JSON form (such as `undefined`), or
+    `{ "s", "t", "e": message }` when the expression threw.
+  - Without the binding, every evaluation throws and nothing is reported.
+- Captures, stack captures, scopes, and the exception value are read
+  concurrently while the V8 side-effect guard is on. The exception object's
+  properties are read once instead of twice. On a high-latency tunnel this
+  takes about one round trip per phase off the time the target is paused. With
+  `--allow-mutation`, the phases keep their sequential order.
+- Each capture runs in an object group of its own, released when the capture
+  ends. A long `watch` therefore no longer keeps every captured value alive in
+  the inspectee until the session ends.
+- Capture evaluations and property reads no longer request object previews,
+  which the output never used. Responses for arrays of objects shrink two to
+  three times.
+- Session setup sends independent CDP requests together, and the logpoint
+  binding is registered in the same round trip as its breakpoint. The worker
+  sessions of a fan-out close in parallel instead of one after another.
+- Breakpoint cleanup sends the resume of a paused isolate right behind the
+  breakpoint removals instead of waiting for their answers. Once the removals
+  are answered, it checks again, so an isolate that hit a breakpoint while its
+  removal was in flight is resumed too. A worker that attaches after the
+  breakpoints were removed is no longer armed.
+- Cleanup also sends one `Runtime.evaluate` per isolate that used
+  `--hit-count`, to remove the counters. This is best effort: a counter created
+  inside a `vm` context stays there.
+- `pausedDurationMs` ends at the first answer to the requests sent with
+  `Debugger.resume`, not at the resume's own answer. That keeps it close to the
+  target's actual pause now that breakpoint removals are queued ahead of the
+  resume.
+
+### Added
+
+- `connectInspector({ enableDomains: false })` for one-off global
+  evaluations.
+- `generatePreview` option for `evaluateOnFrame` and `getProperties`, with the
+  `GetPropertiesOptions` type.
+- `BreakpointHandle.hitCountKey` and `clearHitCounters(session, keys,
+  globalName?)` for hit-count breakpoints set through the API, plus the
+  `BREAKPOINT_HIT_COUNTERS`, `LOGPOINT_HIT_COUNTERS`, and
+  `LOGPOINT_BINDING_NAME` constants.
+- `LogpointConditionOptions.bindingName`, `WalkStackOptions.objectGroup`,
+  `BreakpointFanout.disarm()`, and `CdpClient.nextResponseAt()`.
+
 ## 0.9.3
 
 ### Fixed

@@ -1,3 +1,4 @@
+import { performance } from "node:perf_hooks";
 import process from "node:process";
 
 import type { InspectorSession } from "../inspector/types.js";
@@ -51,18 +52,75 @@ export function warnOnMutationRisk(expression: string, context: string): void {
   );
 }
 
+/**
+ * Warns once per requested location that no handle bound. Pass the handles of
+ * every isolate together: a file is often loaded by one isolate only, so a
+ * location bound anywhere counts as bound.
+ */
 export function warnOnUnboundBreakpoints(handles: readonly BreakpointHandle[]): void {
+  const unbound = new Map<string, BreakpointHandle>();
+  const bound = new Set<string>();
   for (const handle of handles) {
-    if (handle.resolvedLocations.length === 0) {
-      const tsHint = handle.file.endsWith(".ts")
-        ? " Hint: Source TS breakpoints may not bind. Try inspecting loaded scripts with list-scripts and target the compiled .js file instead."
-        : "";
-      process.stderr.write(
-        `[cf-inspector] warning: breakpoint ${handle.file}:${handle.line.toString()} ` +
-          `did not bind to any loaded script. Check the path or pass --remote-root. ` +
-          `Use 'list-scripts' to inspect what V8 currently has loaded.${tsHint}\n`,
-      );
+    const location = `${handle.file}:${handle.line.toString()}`;
+    if (handle.resolvedLocations.length > 0) {
+      bound.add(location);
+      unbound.delete(location);
+    } else if (!bound.has(location) && !unbound.has(location)) {
+      unbound.set(location, handle);
     }
+  }
+  for (const [location, handle] of unbound) {
+    const tsHint = handle.file.endsWith(".ts")
+      ? " Hint: Source TS breakpoints may not bind. Try inspecting loaded scripts with list-scripts and target the compiled .js file instead."
+      : "";
+    process.stderr.write(
+      `[cf-inspector] warning: breakpoint ${location} ` +
+        `did not bind to any loaded script. Check the path or pass --remote-root. ` +
+        `Use 'list-scripts' to inspect what V8 currently has loaded.${tsHint}\n`,
+    );
+  }
+}
+
+/**
+ * Collects the breakpoint handles of the sessions attached when a command
+ * starts and reports unbound locations once, after each of them has armed,
+ * failed, or detached. Sessions attached later are not waited for.
+ */
+export class InitialArmingWarnings {
+  private readonly expected = new Set<InspectorSession>();
+  private readonly settled = new Set<InspectorSession>();
+  private readonly handles: BreakpointHandle[] = [];
+  private registrationComplete = false;
+  private reported = false;
+
+  public expect(session: InspectorSession): void {
+    if (!this.registrationComplete) {
+      this.expected.add(session);
+    }
+  }
+
+  public settle(session: InspectorSession, handle?: BreakpointHandle): void {
+    if (!this.expected.has(session) || this.settled.has(session)) {
+      return;
+    }
+    this.settled.add(session);
+    if (handle !== undefined) {
+      this.handles.push(handle);
+    }
+    this.reportIfComplete();
+  }
+
+  public completeRegistration(): void {
+    this.registrationComplete = true;
+    this.reportIfComplete();
+  }
+
+  private reportIfComplete(): void {
+    if (this.reported || !this.registrationComplete || this.settled.size < this.expected.size) {
+      return;
+    }
+    this.reported = true;
+    warnOnUnboundBreakpoints(this.handles);
   }
 }
 
@@ -108,6 +166,17 @@ export function warnOnBoundBreakpointWithoutHit(handles: readonly BreakpointHand
 
 export function roundDurationMs(durationMs: number): number {
   return Math.round(durationMs * 1000) / 1000;
+}
+
+/**
+ * When the paused target resumed, as close as the client can tell, called
+ * right after Debugger.resume is acknowledged: the first answer to the
+ * requests queued with the resume if one was observed, otherwise now.
+ */
+export async function pauseEndedAt(firstAnswer: Promise<number | undefined> | undefined): Promise<number> {
+  const now = performance.now();
+  const answeredAt = firstAnswer === undefined ? undefined : await firstAnswer;
+  return answeredAt === undefined ? now : Math.min(answeredAt, now);
 }
 
 export function warnOnUnmatchedPause(pause: PauseEvent): void {

@@ -195,13 +195,18 @@ export async function connectInspector(options: InspectorConnectOptions): Promis
     url: target.webSocketDebuggerUrl,
     connectTimeoutMs,
   });
-  let workerDiscovery: NodeWorkerDiscovery | undefined;
+  const workerDiscovery = new NodeWorkerDiscovery(client);
+  const enableDomains = options.enableDomains !== false;
   try {
-    workerDiscovery = await startNodeWorkerDiscovery(client);
     if (options.workerIndex === undefined && options.workerId === undefined) {
-      const session = await initSession(client, target, { kind: "main" });
+      // Independent CDP domains: sent together to save a round trip.
+      const [, session] = await Promise.all([
+        workerDiscovery.enable(),
+        initSession(client, target, { kind: "main" }, enableDomains),
+      ]);
       return withWorkerMetadata(session, workerDiscovery, targetIndex, targets.length);
     }
+    await workerDiscovery.enable();
     return await initWorkerSession(
       client,
       workerDiscovery,
@@ -209,12 +214,13 @@ export async function connectInspector(options: InspectorConnectOptions): Promis
       options.workerId,
       targetIndex,
       targets.length,
+      enableDomains,
     );
   } catch (err: unknown) {
     // The CdpClient is alive (its WS is open) but the inspector handshake
     // failed before we could hand the session to the caller. Dispose so the
     // underlying WS does not leak.
-    await workerDiscovery?.dispose();
+    await workerDiscovery.dispose();
     client.dispose();
     throw err;
   }
@@ -227,6 +233,7 @@ async function initWorkerSession(
   workerId: string | undefined,
   targetIndex: number,
   targetCount: number,
+  enableDomains: boolean,
 ): Promise<InspectorSession> {
   if (!discovery.supported) {
     throw new CfInspectorError(
@@ -251,12 +258,12 @@ async function initWorkerSession(
   const session = await initSession(client, workerToInspectorTarget(worker), {
     kind: "worker",
     workerId: worker.workerId,
-  });
+  }, enableDomains);
   return withWorkerMetadata(session, discovery, targetIndex, targetCount, workerIndex, parent);
 }
 
 export async function connectInspectorGroup(
-  options: Omit<InspectorConnectOptions, "workerIndex" | "workerId">,
+  options: Omit<InspectorConnectOptions, "workerIndex" | "workerId" | "enableDomains">,
 ): Promise<InspectorSessionGroup> {
   const host = options.host ?? DEFAULT_HOST;
   const connectTimeoutMs = options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
@@ -270,10 +277,14 @@ export async function connectInspectorGroup(
     );
   }
   const parent = await CdpClient.connect({ url: target.webSocketDebuggerUrl, connectTimeoutMs });
-  let discovery: NodeWorkerDiscovery | undefined;
+  const discovery = new NodeWorkerDiscovery(parent);
   try {
-    discovery = await startNodeWorkerDiscovery(parent);
-    const main = await initSession(parent, target, { kind: "main" });
+    // Independent CDP domains: sent together to save a round trip. Workers
+    // reported meanwhile are kept by the discovery and attached below.
+    const [, main] = await Promise.all([
+      discovery.enable(),
+      initSession(parent, target, { kind: "main" }),
+    ]);
     const group = new DynamicInspectorSessionGroup(
       parent,
       discovery,
@@ -284,7 +295,7 @@ export async function connectInspectorGroup(
     await group.initialize();
     return group;
   } catch (error: unknown) {
-    await discovery?.dispose();
+    await discovery.dispose();
     parent.dispose();
     throw error;
   }
@@ -371,12 +382,19 @@ class DynamicInspectorSessionGroup implements InspectorSessionGroup {
       detach();
     }
     await Promise.allSettled([...this.pending]);
-    const sessions = [...this.list()].reverse();
-    for (const session of sessions) {
+    // Worker sessions are independent of each other, so one round trip closes
+    // them all. The main session goes last because closing it closes the
+    // parent connection the worker sessions are carried by.
+    const main = this.sessions.get("main");
+    const workers = this.list().filter((session) => session !== main);
+    await Promise.allSettled(workers.map(async (session) => {
+      await session.dispose();
+    }));
+    if (main !== undefined) {
       try {
-        await session.dispose();
+        await main.dispose();
       } catch {
-        // Continue closing every remaining session and the parent transport.
+        // Continue closing the discovery and the parent transport.
       }
     }
     this.sessions.clear();
@@ -506,16 +524,25 @@ async function initSession(
   client: CdpClient,
   target: InspectorSession["target"],
   isolate: NonNullable<InspectorSession["isolate"]>,
+  enableDomains = true,
 ): Promise<InspectorSession> {
   const scripts = new Map<string, ScriptInfo>();
-  registerScriptTracking(client, scripts);
   const pauseBuffer: PauseEvent[] = [];
   const pauseWaitGate = { active: false };
   const debuggerState: DebuggerState = { paused: false };
-  registerPauseTracking(client, scripts, pauseBuffer, pauseWaitGate, debuggerState);
-  await client.send("Runtime.enable");
-  await client.send("Debugger.enable");
-  return createSession(client, target, isolate, scripts, pauseBuffer, pauseWaitGate, debuggerState);
+  if (enableDomains) {
+    registerScriptTracking(client, scripts);
+    registerPauseTracking(client, scripts, pauseBuffer, pauseWaitGate, debuggerState);
+    // Independent domains: sent together to save a round trip.
+    await Promise.all([client.send("Runtime.enable"), client.send("Debugger.enable")]);
+  }
+  return createSession(
+    client,
+    target,
+    isolate,
+    { scripts, pauseBuffer, pauseWaitGate, debuggerState },
+    enableDomains,
+  );
 }
 
 function registerScriptTracking(client: CdpClient, scripts: Map<string, ScriptInfo>): void {
@@ -553,28 +580,32 @@ function registerPauseTracking(
   });
 }
 
+interface SessionState {
+  readonly scripts: ReadonlyMap<string, ScriptInfo>;
+  readonly pauseBuffer: PauseEvent[];
+  readonly pauseWaitGate: { active: boolean };
+  readonly debuggerState: DebuggerState;
+}
+
 function createSession(
   client: CdpClient,
   target: InspectorSession["target"],
   isolate: NonNullable<InspectorSession["isolate"]>,
-  scripts: ReadonlyMap<string, ScriptInfo>,
-  pauseBuffer: PauseEvent[],
-  pauseWaitGate: { active: boolean },
-  debuggerState: DebuggerState,
+  state: SessionState,
+  debuggerEnabled: boolean,
 ): InspectorSession {
   return {
     client,
     target,
     isolate,
-    scripts,
-    pauseBuffer,
-    pauseWaitGate,
-    debuggerState,
+    ...state,
     dispose: async (): Promise<void> => {
-      try {
-        await client.send("Debugger.disable");
-      } catch {
-        // best-effort
+      if (debuggerEnabled) {
+        try {
+          await client.send("Debugger.disable");
+        } catch {
+          // best-effort
+        }
       }
       client.dispose();
     },

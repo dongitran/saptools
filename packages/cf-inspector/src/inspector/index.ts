@@ -5,6 +5,7 @@ export {
   setBreakpoint,
   setBreakpointAtLocation,
 } from "./breakpoints.js";
+export { clearHitCounters } from "./conditionCode.js";
 export { discoverInspectorTargets, fetchInspectorVersion, startInspectorKeepalive } from "./discovery.js";
 export { waitForPause } from "./pause.js";
 export { BreakpointFanout } from "./fanout.js";
@@ -32,7 +33,12 @@ export {
   stepOver,
   validateExpression,
 } from "./runtime.js";
-export type { EvaluateOnFrameOptions, PauseOnExceptionsState, StepIntoOptions } from "./runtime.js";
+export type {
+  EvaluateOnFrameOptions,
+  GetPropertiesOptions,
+  PauseOnExceptionsState,
+  StepIntoOptions,
+} from "./runtime.js";
 export { connectInspector, connectInspectorGroup } from "./session.js";
 export type {
   CdpEvalResult,

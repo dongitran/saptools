@@ -61,6 +61,8 @@ export interface BreakpointHandle {
   readonly line: number;
   readonly urlRegex: string;
   readonly resolvedLocations: readonly ResolvedLocation[];
+  /** Inspectee hit-counter key of a `hitCount` breakpoint; pass it to `clearHitCounters` after removal. */
+  readonly hitCountKey?: string;
 }
 
 export interface ScriptLocation {
@@ -285,6 +287,15 @@ export interface InspectorConnectOptions {
   readonly targetIndex?: number;
   readonly workerIndex?: number;
   readonly workerId?: string;
+  /**
+   * Enable the Runtime and Debugger domains on the selected isolate (default:
+   * true). Pass false for one-off `Runtime.evaluate` calls: the session then
+   * skips the script list and console-message replay that enabling them
+   * streams, tracks no scripts or pauses, and does not stop the target on a
+   * `debugger` statement (another client with the Debugger domain enabled
+   * still would).
+   */
+  readonly enableDomains?: boolean;
 }
 
 export type CdpMessage =

@@ -146,6 +146,66 @@ test("User can snapshot worker-local state without selecting a worker", async ()
   }
 });
 
+test("A breakpoint bound by one isolate is not reported as unbound by the others", async () => {
+  ensureCliBuilt();
+  const fixture = await spawnFixture({ fixturePath: HOST_FIXTURE, readyText: "thread-host ready" });
+  const breakpoints = [
+    {
+      at: `fixtures/000-thread-host.mjs:${markerLine(HOST_FIXTURE, "cf-inspector-main-breakpoint").toString()}`,
+      capture: "mainLocal.tick",
+    },
+    {
+      at: `fixtures/001-thread-worker.mjs:${markerLine(WORKER_FIXTURE, "cf-inspector-worker-breakpoint").toString()}`,
+      capture: "workerLocal.tick",
+    },
+  ];
+  const port = fixture.port.toString();
+  try {
+    for (const { at, capture } of breakpoints) {
+      const runs = [
+        ["snapshot", "--port", port, "--bp", at, "--capture", capture, "--timeout", "10"],
+        ["watch", "--port", port, "--bp", at, "--capture", capture, "--max-events", "1", "--timeout", "10"],
+        ["log", "--port", port, "--at", at, "--expr", capture, "--max-events", "1", "--duration", "10"],
+      ];
+      for (const args of runs) {
+        const label = `${args[0] ?? ""} ${at}`;
+        const result = await runCli(args, 45_000);
+        expect(result.exitCode, `${label} stderr: ${result.stderr}`).toBe(0);
+        expect(result.stderr, `${label} stderr`).not.toContain("did not bind");
+      }
+    }
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("snapshot, watch, and log report a location that no isolate binds exactly once", async () => {
+  ensureCliBuilt();
+  const fixture = await spawnFixture({ fixturePath: HOST_FIXTURE, readyText: "thread-host ready" });
+  const port = fixture.port.toString();
+  const missing = "fixtures/no-such-file.mjs:3";
+  try {
+    const runs = [
+      { args: ["snapshot", "--port", port, "--bp", missing, "--capture", "1", "--timeout", "1"], exits: "BREAKPOINT_NOT_HIT" },
+      { args: ["watch", "--port", port, "--bp", missing, "--capture", "1", "--duration", "1", "--timeout", "1"], exits: "cleanly" },
+      { args: ["log", "--port", port, "--at", missing, "--expr", "1", "--duration", "1"], exits: "cleanly" },
+    ];
+    for (const { args, exits } of runs) {
+      const label = args[0] ?? "";
+      const result = await runCli(args, 45_000);
+      if (exits === "cleanly") {
+        expect(result.exitCode, `${label} stderr: ${result.stderr}`).toBe(0);
+      } else {
+        expect(result.exitCode, `${label} stderr: ${result.stderr}`).not.toBe(0);
+        expect(result.stderr, `${label} stderr`).toContain(exits);
+      }
+      expect(result.stderr.match(/no-such-file\.mjs:3 did not bind/g), `${label} stderr`).toHaveLength(1);
+    }
+  } finally {
+    await fixture.close();
+  }
+});
+
 test("A worker spawned after snapshot starts is armed and can win", async () => {
   ensureCliBuilt();
   const fixture = await spawnFixture({

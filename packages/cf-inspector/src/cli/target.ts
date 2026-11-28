@@ -212,12 +212,19 @@ interface ResolvedTunnel {
   readonly dispose: () => Promise<void>;
 }
 
+export interface WithSessionOptions {
+  readonly reportProgress?: ProgressReporter;
+  readonly signal?: AbortSignal;
+  /** See `InspectorConnectOptions.enableDomains`. */
+  readonly enableDomains?: boolean;
+}
+
 export async function withSession<T>(
   target: Target,
   fn: (session: InspectorSession, port: number) => Promise<T>,
-  reportProgress?: ProgressReporter,
-  signal?: AbortSignal,
+  options: WithSessionOptions = {},
 ): Promise<T> {
+  const { reportProgress, signal } = options;
   const lock = await acquireDebugSessionLock(target);
   try {
     const tunnel = await openTarget(target, reportProgress, signal);
@@ -231,6 +238,7 @@ export async function withSession<T>(
         host: tunnel.host,
         ...selectionOptions(target.targetIndex, target.workerIndex),
         ...(target.workerId === undefined ? {} : { workerId: target.workerId }),
+        ...(options.enableDomains === undefined ? {} : { enableDomains: options.enableDomains }),
       });
       warnOnImplicitInspectorSelection(
         session,

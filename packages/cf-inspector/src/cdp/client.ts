@@ -1,4 +1,5 @@
 import { EventEmitter } from "node:events";
+import { performance } from "node:perf_hooks";
 
 import { CfInspectorError } from "../types.js";
 
@@ -46,6 +47,12 @@ interface PendingRequest {
   readonly timer: ReturnType<typeof setTimeout>;
 }
 
+interface ResponseWaiter {
+  /** Answers to requests with a lower id were sent before the wait started. */
+  readonly firstRequestId: number;
+  readonly resolve: (receivedAtMs: number | undefined) => void;
+}
+
 interface ParsedMessage {
   readonly id?: number;
   readonly method?: string;
@@ -80,6 +87,7 @@ export class CdpClient {
   private readonly transport: CdpTransport;
   private readonly requestTimeoutMs: number;
   private readonly pending = new Map<number, PendingRequest>();
+  private readonly responseWaiters = new Set<ResponseWaiter>();
   private readonly emitter = new EventEmitter();
   private nextId = 1;
   private closed = false;
@@ -251,6 +259,34 @@ export class CdpClient {
     }
   }
 
+  /**
+   * Resolves with the time (`performance.now()`) at which the first answer to
+   * a request sent after this call arrives, or `undefined` once the
+   * connection closes. Answers to earlier requests do not count; on a parent
+   * connection they include worker traffic. Requests written back to back are
+   * answered in order, so that first answer marks when the inspectee handled
+   * the batch, even if the inspector socket holds later answers back.
+   */
+  public async nextResponseAt(): Promise<number | undefined> {
+    if (this.closed) {
+      return undefined;
+    }
+    const firstRequestId = this.nextId;
+    return await new Promise<number | undefined>((resolve) => {
+      this.responseWaiters.add({ firstRequestId, resolve });
+    });
+  }
+
+  private settleResponseWaiters(receivedAtMs?: number, responseId?: number): void {
+    for (const waiter of [...this.responseWaiters]) {
+      if (responseId !== undefined && responseId < waiter.firstRequestId) {
+        continue;
+      }
+      this.responseWaiters.delete(waiter);
+      waiter.resolve(receivedAtMs);
+    }
+  }
+
   public onClose(listener: (err: Error) => void): () => void {
     if (this.closed) {
       const reason = this.closeReason ?? new CfInspectorError("INSPECTOR_CONNECTION_FAILED", "Connection closed");
@@ -293,6 +329,7 @@ export class CdpClient {
     }
     this.pending.delete(parsed.id ?? -1);
     clearTimeout(pending.timer);
+    this.settleResponseWaiters(performance.now(), parsed.id);
     if (parsed.error) {
       pending.reject(
         new CfInspectorError(
@@ -361,6 +398,7 @@ export class CdpClient {
       pending.reject(reason);
     }
     this.pending.clear();
+    this.settleResponseWaiters();
     this.emitter.emit("__close__", reason);
     this.emitter.removeAllListeners();
   }

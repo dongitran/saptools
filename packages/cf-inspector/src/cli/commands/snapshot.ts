@@ -1,6 +1,7 @@
 import { performance } from "node:perf_hooks";
 import process from "node:process";
 
+import { breakpointConditionSource } from "../../inspector/conditionCode.js";
 import {
   BreakpointFanout,
   resume,
@@ -24,6 +25,7 @@ import { parsePositiveInt, resolveTargetWithCurrentCfTarget, withSessions } from
 import type { ProgressReporter } from "../target.js";
 import {
   enforceNativeConditionMutationPolicy,
+  pauseEndedAt,
   roundDurationMs,
   warnOnCaptureMutationRisk,
   warnOnBoundBreakpointWithoutHit,
@@ -176,7 +178,9 @@ async function runSnapshotCommand(
       reportProgress?.(
         `Breakpoint hit; capturing ${captureCount.toString()} ${captureCount === 1 ? "expression" : "expressions"}...`,
       );
-      const result = await captureSnapshotResult(hit.session, hit.pause, command, opts, reportProgress);
+      const result = await captureSnapshotResult(hit.session, hit.pause, command, opts, reportProgress, () => {
+        void fanout.disarm();
+      });
       preserveWinner = opts.keepPaused === true;
       return { ...result, isolate: hit.session.isolate ?? { kind: "main" } };
     } catch (error: unknown) {
@@ -204,7 +208,7 @@ async function prepareSnapshotSession(
     await runSetupEvals(session, command.setupEvals);
   }
   if (command.condition !== undefined) {
-    await validateExpression(session, command.condition);
+    await validateExpression(session, breakpointConditionSource(command.condition, command.hitCount));
   }
 }
 
@@ -215,9 +219,7 @@ function reportBreakpointOutcomes(
   }[],
   reportProgress?: ProgressReporter,
 ): BreakpointSetupSummary {
-  for (const outcome of outcomes) {
-    warnOnUnboundBreakpoints(outcome.setup.handles);
-  }
+  warnOnUnboundBreakpoints(outcomes.flatMap((outcome) => outcome.setup.handles));
   const boundSessions = outcomes.filter((outcome) =>
     outcome.setup.handles.some((handle) => handle.resolvedLocations.length > 0)).length;
   const locations = outcomes.reduce((total, outcome) => total + outcome.setup.handles.reduce(
@@ -246,7 +248,8 @@ async function captureSnapshotResult(
   pause: Awaited<ReturnType<typeof waitForPause>>,
   command: PreparedSnapshotCommand,
   opts: SnapshotCommandOptions,
-  reportProgress?: ProgressReporter,
+  reportProgress: ProgressReporter | undefined,
+  disarmBeforeResume: () => void,
 ): Promise<SnapshotResult> {
   const pausedStartedAt = pause.receivedAtMs ?? performance.now();
   const snapshot = await captureSnapshot(session, pause, {
@@ -261,7 +264,11 @@ async function captureSnapshotResult(
     return withPausedDuration(snapshot, null);
   }
   reportProgress?.("Snapshot captured; resuming the target...");
-  return await resumeAfterSnapshot(session, snapshot, pausedStartedAt, reportProgress);
+  // Queue the breakpoint removals ahead of Debugger.resume: V8 handles them in
+  // order while still paused, so the location cannot pause the target again.
+  const firstAnswer = session.client.nextResponseAt();
+  disarmBeforeResume();
+  return await resumeAfterSnapshot(session, snapshot, pausedStartedAt, reportProgress, firstAnswer);
 }
 
 async function runSnapshotOnSession(
@@ -279,7 +286,7 @@ async function runSnapshotOnSession(
 
   if (command.condition !== undefined) {
     reportProgress?.("Validating the breakpoint condition...");
-    await validateExpression(session, command.condition);
+    await validateExpression(session, breakpointConditionSource(command.condition, command.hitCount));
     reportProgress?.("Breakpoint condition is valid.");
   }
   const breakpointCount = command.breakpoints.length;
@@ -385,11 +392,13 @@ async function resumeAfterSnapshot(
   snapshot: Awaited<ReturnType<typeof captureSnapshot>>,
   pausedStartedAt: number,
   reportProgress?: ProgressReporter,
+  firstAnswer?: Promise<number | undefined>,
 ): Promise<SnapshotResult> {
   try {
     await resume(session);
+    const pausedEndedAt = await pauseEndedAt(firstAnswer);
     reportProgress?.("Target resumed.");
-    return withPausedDuration(snapshot, roundDurationMs(performance.now() - pausedStartedAt));
+    return withPausedDuration(snapshot, roundDurationMs(pausedEndedAt - pausedStartedAt));
   } catch {
     process.stderr.write(
       "[cf-inspector] warning: Debugger.resume failed after snapshot; pausedDurationMs is unknown.\n",
