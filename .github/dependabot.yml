@@ -1,12 +1,16 @@
-# cspell:words cloudfoundry
+# cspell:words cloudfoundry cooldown
 version: 2
 
+# Every block waits 7 days instead of GitHub's default 3 before proposing a new release, because
+# merged updates run in the live E2E jobs with SAP credentials. Security updates skip the cooldown.
 updates:
   - package-ecosystem: npm
     directory: "/"
     schedule:
       interval: weekly
       day: monday
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 5
     commit-message:
       prefix: chore
@@ -26,6 +30,8 @@ updates:
     schedule:
       interval: weekly
       day: monday
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 3
     commit-message:
       prefix: ci
@@ -35,6 +41,8 @@ updates:
     schedule:
       interval: weekly
       day: monday
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 1
     commit-message:
       prefix: ci
