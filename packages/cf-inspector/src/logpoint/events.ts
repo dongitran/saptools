@@ -16,62 +16,50 @@ export interface LogpointEvent {
   readonly isolate?: InspectorIsolate;
 }
 
-interface CdpRemoteObject {
-  type?: unknown;
-  value?: unknown;
+interface LogpointPayload {
+  readonly s?: unknown;
+  readonly t?: unknown;
+  readonly v?: unknown;
+  readonly e?: unknown;
 }
 
-export interface ConsoleAPICalledParams {
-  type?: unknown;
-  args?: unknown;
-  timestamp?: unknown;
-}
-
-export function asString(value: unknown): string | undefined {
-  return typeof value === "string" ? value : undefined;
-}
-
-function readArg(arg: unknown, index: number): string | undefined {
-  if (typeof arg !== "object" || arg === null) {
+function decodePayload(payload: unknown): LogpointPayload | undefined {
+  if (typeof payload !== "string") {
     return undefined;
   }
-  const candidate = arg as CdpRemoteObject;
-  if (candidate.type === "string" && typeof candidate.value === "string") {
-    return candidate.value;
+  try {
+    const parsed: unknown = JSON.parse(payload);
+    return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
+      ? parsed
+      : undefined;
+  } catch {
+    return undefined;
   }
-  const isPrimitiveType =
-    candidate.type === "number" ||
-    candidate.type === "boolean" ||
-    candidate.type === "bigint";
-  const isPrimitiveValue =
-    typeof candidate.value === "number" ||
-    typeof candidate.value === "boolean" ||
-    typeof candidate.value === "bigint";
-  if (isPrimitiveType && isPrimitiveValue) {
-    return String(candidate.value);
-  }
-  return index === 0 ? undefined : "";
 }
 
+function eventTimestamp(raw: unknown): string {
+  const date = new Date(typeof raw === "number" ? raw : Number.NaN);
+  return (Number.isNaN(date.getTime()) ? new Date() : date).toISOString();
+}
+
+/**
+ * Decodes one `Runtime.bindingCalled` payload written by the logpoint
+ * condition. Payloads from other logpoints (another sentinel) are ignored.
+ */
 export function parseLogEvent(
-  rawArgs: unknown,
+  payload: unknown,
   sentinel: string,
   location: BreakpointLocation,
-  timestamp: number | undefined,
   maxValueLength = DEFAULT_STREAM_MAX_VALUE_LENGTH,
 ): LogpointEvent | undefined {
-  if (!Array.isArray(rawArgs) || rawArgs.length < 2) {
+  const decoded = decodePayload(payload);
+  if (decoded?.s !== sentinel) {
     return undefined;
   }
-  const tag = readArg(rawArgs[0], 0);
-  if (tag !== sentinel) {
-    return undefined;
-  }
-  const payload = readArg(rawArgs[1], 1) ?? "";
-  const ts = new Date(typeof timestamp === "number" ? timestamp : Date.now()).toISOString();
+  const ts = eventTimestamp(decoded.t);
   const at = `${location.file}:${location.line.toString()}`;
-  if (payload.startsWith("!err:")) {
-    const limited = limitValueLength(payload.slice("!err:".length), maxValueLength);
+  if (typeof decoded.e === "string") {
+    const limited = limitValueLength(decoded.e, maxValueLength);
     return {
       ts,
       at,
@@ -79,7 +67,7 @@ export function parseLogEvent(
       ...textTruncationFields(limited),
     };
   }
-  return parsePayload(ts, at, payload, maxValueLength);
+  return parsePayload(ts, at, typeof decoded.v === "string" ? decoded.v : "", maxValueLength);
 }
 
 function parsePayload(

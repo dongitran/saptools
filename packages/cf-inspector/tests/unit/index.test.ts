@@ -7,6 +7,7 @@ import {
   captureException,
   captureSnapshot,
   CfInspectorError,
+  clearHitCounters,
   connectInspector,
   discoverInspectorTargets,
   evaluateGlobal,
@@ -44,6 +45,7 @@ describe("public package API", () => {
     expect(buildLogpointCondition).toEqual(expect.any(Function));
     expect(captureException).toEqual(expect.any(Function));
     expect(captureSnapshot).toEqual(expect.any(Function));
+    expect(clearHitCounters).toEqual(expect.any(Function));
     expect(connectInspector).toEqual(expect.any(Function));
     expect(discoverInspectorTargets).toEqual(expect.any(Function));
     expect(evaluateGlobal).toEqual(expect.any(Function));

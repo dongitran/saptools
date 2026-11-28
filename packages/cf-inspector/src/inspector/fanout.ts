@@ -4,6 +4,7 @@ import type { BreakpointHandle, PauseEvent } from "../types.js";
 import { CfInspectorError } from "../types.js";
 
 import { removeBreakpoint } from "./breakpoints.js";
+import { clearHitCounters } from "./conditionCode.js";
 import { waitForPause } from "./pause.js";
 import { resume } from "./runtime.js";
 import type { InspectorSession, InspectorSessionGroup, WaitForPauseOptions } from "./types.js";
@@ -27,6 +28,9 @@ export interface FanoutReadyOptions {
 interface SessionRecord {
   readonly session: InspectorSession;
   readonly handles: BreakpointHandle[];
+  /** Removal already sent per breakpointId; it settles without rejecting. */
+  readonly removals: Map<string, Promise<void>>;
+  readonly cleared: Set<string>;
   setup: Promise<void>;
 }
 
@@ -62,7 +66,13 @@ export class BreakpointFanout {
   ) {
     this.pauseReasons = pauseReasons;
     this.detach = group.onSession((session) => {
-      const record: SessionRecord = { session, handles: [], setup: Promise.resolve() };
+      const record: SessionRecord = {
+        session,
+        handles: [],
+        removals: new Map(),
+        cleared: new Set(),
+        setup: Promise.resolve(),
+      };
       this.records.set(session, record);
       record.setup = setupSession(session, (handle) => {
         this.trackHandle(session, handle);
@@ -200,6 +210,20 @@ export class BreakpointFanout {
     return await this.resumePausedLosers(except, DEFAULT_CLEANUP_TIMEOUT_MS);
   }
 
+  /**
+   * Sends `Debugger.removeBreakpoint` for every tracked breakpoint right away,
+   * without waiting. A caller that disarms before resuming the winning isolate
+   * gets the removal queued ahead of the resume, so a busy line cannot pause
+   * the target again in between. `cleanup` reuses these removals.
+   */
+  public async disarm(): Promise<void> {
+    const records = [...this.records.values()];
+    for (const record of records) {
+      this.startRemovals(record);
+    }
+    await Promise.all(records.flatMap((record) => [...record.removals.values()]));
+  }
+
   public async cleanup(
     timeoutMs = DEFAULT_CLEANUP_TIMEOUT_MS,
     preservePaused?: InspectorSession,
@@ -211,19 +235,33 @@ export class BreakpointFanout {
     await settleWithin(Promise.allSettled([...this.records.values()].map(async (record) => {
       await record.setup;
     })), remaining(deadline));
-    const breakpointEntries = [...this.records.values()].flatMap((record) =>
-      record.handles.map((handle) => ({
-          session: record.session,
-          breakpointId: handle.breakpointId,
-        })));
-    let cleared = 0;
-    const clearWork = Promise.allSettled(breakpointEntries.map(async (entry) => {
-      await removeBreakpoint(entry.session, entry.breakpointId);
-      cleared += 1;
-    }));
-    await settleWithin(clearWork, remaining(deadline));
+    const records = [...this.records.values()];
+    const work = records.flatMap((record) => {
+      this.startRemovals(record);
+      // Sent after this session's removals, so no hit can recreate the counter.
+      const counters = clearHitCounters(record.session, hitCountKeys(record.handles));
+      return [...record.removals.values(), counters];
+    });
+    await settleWithin(Promise.all(work), remaining(deadline));
+    const attempted = records.reduce((total, record) => total + record.handles.length, 0);
+    const cleared = records.reduce((total, record) => total + record.cleared.size, 0);
     const resumed = await this.resumePausedLosers(preservePaused, remaining(deadline));
-    return { attempted: breakpointEntries.length, cleared, resumed };
+    return { attempted, cleared, resumed };
+  }
+
+  /** Sends the removals that were not sent yet; each settles without rejecting. */
+  private startRemovals(record: SessionRecord): void {
+    for (const handle of record.handles) {
+      if (record.removals.has(handle.breakpointId)) {
+        continue;
+      }
+      const removal = removeBreakpoint(record.session, handle.breakpointId).then(() => {
+        record.cleared.add(handle.breakpointId);
+      }).catch(() => {
+        // A failed removal shows up in the cleanup summary's cleared count.
+      });
+      record.removals.set(handle.breakpointId, removal);
+    }
   }
 
   private async resumePausedLosers(
@@ -370,6 +408,10 @@ class ActivePauseRace {
       this.controller.abort();
     }
   }
+}
+
+function hitCountKeys(handles: readonly BreakpointHandle[]): readonly string[] {
+  return handles.flatMap((handle) => handle.hitCountKey === undefined ? [] : [handle.hitCountKey]);
 }
 
 function isExpectedRaceStop(error: unknown): boolean {

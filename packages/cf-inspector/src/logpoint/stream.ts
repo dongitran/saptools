@@ -1,4 +1,5 @@
 import { removeBreakpoint, setBreakpoint } from "../inspector/breakpoints.js";
+import { clearHitCounters, LOGPOINT_HIT_COUNTERS } from "../inspector/conditionCode.js";
 import type { InspectorSession } from "../inspector/types.js";
 import {
   DEFAULT_STREAM_MAX_VALUE_LENGTH,
@@ -7,9 +8,9 @@ import {
 import { CfInspectorError } from "../types.js";
 import type { BreakpointHandle, BreakpointLocation, RemoteRootSetting } from "../types.js";
 
-import { buildLogpointCondition, generateSentinel } from "./condition.js";
-import { asString, parseLogEvent } from "./events.js";
-import type { ConsoleAPICalledParams, LogpointEvent } from "./events.js";
+import { buildLogpointCondition, generateSentinel, LOGPOINT_BINDING_NAME } from "./condition.js";
+import { parseLogEvent } from "./events.js";
+import type { LogpointEvent } from "./events.js";
 
 export type LogpointStopReason =
   | "duration"
@@ -82,7 +83,7 @@ export async function streamLogpoint(
   let emitted = 0;
   let maxEventsReached = false;
   let stopMaxEvents: (() => void) | undefined;
-  const offEvent = session.client.on("Runtime.consoleAPICalled", (raw) => {
+  const offEvent = session.client.on("Runtime.bindingCalled", (raw) => {
     if (maxEventsReached) {
       return;
     }
@@ -108,6 +109,10 @@ export async function streamLogpoint(
 
   let handle: BreakpointHandle;
   try {
+    // Adding a binding is idempotent per session. It stays registered after
+    // the stream stops: only logpoint conditions call it, and those are
+    // removed below, while removing it could cut off a concurrent stream.
+    await session.client.send("Runtime.addBinding", { name: LOGPOINT_BINDING_NAME });
     handle = await setBreakpoint(session, {
       file: options.location.file,
       line: options.location.line,
@@ -130,8 +135,20 @@ export async function streamLogpoint(
     return { handle, sentinel, emitted, stoppedReason: reason };
   } finally {
     offEvent();
-    await removeBreakpointBestEffort(session, handle.breakpointId);
+    // Sent back to back, so the counter is cleared only after the breakpoint
+    // that increments it is gone.
+    await Promise.all([
+      removeBreakpointBestEffort(session, handle.breakpointId),
+      hitCount === undefined
+        ? Promise.resolve()
+        : clearHitCounters(session, [sentinel], LOGPOINT_HIT_COUNTERS),
+    ]);
   }
+}
+
+interface BindingCalledParams {
+  readonly name?: unknown;
+  readonly payload?: unknown;
 }
 
 function toLogpointEvent(
@@ -140,12 +157,14 @@ function toLogpointEvent(
   location: BreakpointLocation,
   maxValueLength: number,
 ): LogpointEvent | undefined {
-  const params = raw as ConsoleAPICalledParams;
-  if (asString(params.type) !== "log") {
+  if (typeof raw !== "object" || raw === null) {
     return undefined;
   }
-  const ts = typeof params.timestamp === "number" ? params.timestamp : undefined;
-  return parseLogEvent(params.args, sentinel, location, ts, maxValueLength);
+  const params: BindingCalledParams = raw;
+  if (params.name !== LOGPOINT_BINDING_NAME) {
+    return undefined;
+  }
+  return parseLogEvent(params.payload, sentinel, location, maxValueLength);
 }
 
 async function removeBreakpointBestEffort(

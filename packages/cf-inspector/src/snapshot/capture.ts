@@ -1,7 +1,7 @@
-import { looksLikeMutation } from "../cli/captureParser.js";
-import { evaluateOnFrame, isSideEffectRefusal } from "../inspector/runtime.js";
+import { releaseObjectGroupInBackground } from "../inspector/runtime.js";
 import type { InspectorSession } from "../inspector/types.js";
 import type {
+  CallFrameInfo,
   CapturedExpression,
   ExceptionSnapshot,
   FrameSnapshot,
@@ -9,10 +9,10 @@ import type {
   SnapshotCaptureResult,
 } from "../types.js";
 
-import { evalResultToCaptured, sideEffectRefusalToCaptured } from "./evaluation.js";
+import { CAPTURE_OBJECT_GROUP, evalResultToCaptured, evaluateCapture } from "./evaluation.js";
 import { captureException } from "./exception.js";
-import { withSerializedObjectCapture } from "./objects.js";
 import { describeProperty } from "./properties.js";
+import type { CapturedScopes } from "./scopes.js";
 import { captureScopes, selectScopes } from "./scopes.js";
 import { DEFAULT_STACK_DEPTH, walkStack } from "./stack.js";
 import {
@@ -20,7 +20,6 @@ import {
   DEFAULT_STREAM_MAX_VALUE_LENGTH,
   limitValueLength,
   resolveMaxValueLength,
-  textTruncationFields,
 } from "./values.js";
 
 export interface CaptureSnapshotOptions {
@@ -39,50 +38,100 @@ export async function captureSnapshot(
 ): Promise<SnapshotCaptureResult> {
   const maxValueLength = resolveMaxValueLength(options.maxValueLength);
   const top = pause.callFrames[0];
-  let topFrame: FrameSnapshot | undefined;
-  let captures: CapturedExpression[] = [];
-  let stack: readonly FrameSnapshot[] = [];
-  if (top) {
-    topFrame = {
-      functionName: top.functionName,
-      ...(top.url === undefined ? {} : { url: top.url }),
-      line: top.lineNumber + 1,
-      column: top.columnNumber + 1,
-    };
-    if (options.includeScopes === true) {
-      const capturedScopes = await captureScopes(session, top, maxValueLength);
-      topFrame = {
-        ...topFrame,
-        scopes: capturedScopes.scopes,
-        ...(capturedScopes.omittedCount === undefined
-          ? {}
-          : { truncated: true, omittedCount: capturedScopes.omittedCount }),
-      };
+  const evaluatesExpressions = top !== undefined &&
+    ((options.captures?.length ?? 0) > 0 || (options.stackCaptures?.length ?? 0) > 0);
+  try {
+    if (top === undefined) {
+      const exception = await captureException(session, pause, maxValueLength);
+      return buildResult({ pause, topFrame: undefined, captures: [], stack: [], exception });
     }
-    captures = await captureExpressions(
-      session,
-      top.callFrameId,
-      options.captures,
-      maxValueLength,
-      options.throwOnSideEffect,
-    );
-    stack = await walkStack(session, pause.callFrames, {
-      stackDepth: options.stackDepth ?? DEFAULT_STACK_DEPTH,
-      stackCaptures: options.stackCaptures ?? [],
-      maxValueLength,
-      ...(options.throwOnSideEffect === undefined
-        ? {}
-        : { throwOnSideEffect: options.throwOnSideEffect }),
-    });
+    return buildResult({ pause, ...await capturePausedFrame(session, pause, top, options, maxValueLength) });
+  } finally {
+    if (evaluatesExpressions) {
+      // Not awaited: the release is queued ahead of whatever the caller sends
+      // next (usually Debugger.resume), so it costs no extra round trip.
+      releaseObjectGroupInBackground(session, CAPTURE_OBJECT_GROUP);
+    }
   }
-  const exception = await captureException(session, pause, maxValueLength);
-  return buildResult({
-    pause,
-    topFrame,
-    captures,
-    stack,
-    exception,
+}
+
+type PausedFrameParts = Omit<BuildResultInput, "pause">;
+
+/**
+ * Captures scopes, expressions, the stack walk, and the exception. With the
+ * V8 side-effect guard on, these reads are independent, so they run
+ * concurrently and the paused target waits for one wave of round trips
+ * instead of one per phase. Mutation-capable captures keep their sequential
+ * order so each phase observes the previous one deterministically.
+ */
+async function capturePausedFrame(
+  session: InspectorSession,
+  pause: PauseEvent,
+  top: CallFrameInfo,
+  options: CaptureSnapshotOptions,
+  maxValueLength: number,
+): Promise<PausedFrameParts> {
+  const scopes = async (): Promise<CapturedScopes | undefined> =>
+    options.includeScopes === true ? await captureScopes(session, top, maxValueLength) : undefined;
+  const captures = async (): Promise<readonly CapturedExpression[]> => await captureExpressions(
+    session,
+    top.callFrameId,
+    options.captures,
+    maxValueLength,
+    options.throwOnSideEffect,
+  );
+  const stack = async (): Promise<readonly FrameSnapshot[]> => await walkStack(session, pause.callFrames, {
+    stackDepth: options.stackDepth ?? DEFAULT_STACK_DEPTH,
+    stackCaptures: options.stackCaptures ?? [],
+    maxValueLength,
+    ...(options.throwOnSideEffect === undefined
+      ? {}
+      : { throwOnSideEffect: options.throwOnSideEffect }),
   });
+  const exception = async (): Promise<ExceptionSnapshot | undefined> =>
+    await captureException(session, pause, maxValueLength);
+  if (options.throwOnSideEffect === true) {
+    const [scopeResult, captureResult, stackResult, exceptionResult] = await Promise.all([
+      scopes(),
+      captures(),
+      stack(),
+      exception(),
+    ]);
+    return {
+      topFrame: frameWithScopes(top, scopeResult),
+      captures: captureResult,
+      stack: stackResult,
+      exception: exceptionResult,
+    };
+  }
+  const scopeResult = await scopes();
+  const captureResult = await captures();
+  const stackResult = await stack();
+  return {
+    topFrame: frameWithScopes(top, scopeResult),
+    captures: captureResult,
+    stack: stackResult,
+    exception: await exception(),
+  };
+}
+
+function frameWithScopes(top: CallFrameInfo, scopes: CapturedScopes | undefined): FrameSnapshot {
+  const frame: FrameSnapshot = {
+    functionName: top.functionName,
+    ...(top.url === undefined ? {} : { url: top.url }),
+    line: top.lineNumber + 1,
+    column: top.columnNumber + 1,
+  };
+  if (scopes === undefined) {
+    return frame;
+  }
+  return {
+    ...frame,
+    scopes: scopes.scopes,
+    ...(scopes.omittedCount === undefined
+      ? {}
+      : { truncated: true, omittedCount: scopes.omittedCount }),
+  };
 }
 
 interface BuildResultInput {
@@ -116,52 +165,14 @@ async function captureExpressions(
     return [];
   }
   return await Promise.all(
-    captures.map(async (expression): Promise<CapturedExpression> => {
-      return await captureExpression(
-        session,
-        callFrameId,
-        expression,
-        maxValueLength,
-        throwOnSideEffect,
-      );
-    }),
-  );
-}
-
-async function captureExpression(
-  session: InspectorSession,
-  callFrameId: string,
-  expression: string,
-  maxValueLength: number,
-  throwOnSideEffect: boolean | undefined,
-): Promise<CapturedExpression> {
-  const mutationRisk = throwOnSideEffect === false && looksLikeMutation(expression);
-  try {
-    const result = await evaluateOnFrame(session, callFrameId, expression, {
-      ...(throwOnSideEffect === undefined ? {} : { throwOnSideEffect }),
-    });
-    if (isSideEffectRefusal(result)) {
-      return sideEffectRefusalToCaptured(expression);
-    }
-    const captured = evalResultToCaptured(expression, result, maxValueLength);
-    const serialized = await withSerializedObjectCapture(
+    captures.map(async (expression): Promise<CapturedExpression> => await evaluateCapture(
       session,
+      callFrameId,
       expression,
-      result,
-      captured,
       maxValueLength,
-    );
-    return mutationRisk ? { ...serialized, mutationRisk: true } : serialized;
-  } catch (err: unknown) {
-    const message = err instanceof Error ? err.message : String(err);
-    const limited = limitValueLength(message, maxValueLength);
-    const captured: CapturedExpression = {
-      expression,
-      error: limited.text,
-      ...textTruncationFields(limited),
-    };
-    return mutationRisk ? { ...captured, mutationRisk: true } : captured;
-  }
+      throwOnSideEffect,
+    )),
+  );
 }
 
 export const internalsForTesting = {

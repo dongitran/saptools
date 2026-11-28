@@ -14,6 +14,7 @@ import {
   warnOnCaptureMutationRisk,
   warnOnImplicitInspectorSelection,
   warnOnMutationRisk,
+  warnOnUnboundBreakpoints,
 } from "../../src/cli/warnings.js";
 import type { LogpointEvent } from "../../src/logpoint/events.js";
 import type { SnapshotResult, WatchEvent } from "../../src/types.js";
@@ -394,5 +395,29 @@ describe("worker diagnostics", () => {
       }]);
     });
     expect(output).toBe("");
+  });
+
+  it("treats a location bound by any isolate as bound across the whole fan-out", () => {
+    const output = captureStderr(() => {
+      warnOnUnboundBreakpoints([
+        { breakpointId: "main-1", file: "src/app.js", line: 3, urlRegex: "app", resolvedLocations: [{ scriptId: "s-1", lineNumber: 2 }] },
+        { breakpointId: "worker-1", file: "src/app.js", line: 3, urlRegex: "app", resolvedLocations: [] },
+        { breakpointId: "worker-2", file: "src/app.js", line: 3, urlRegex: "app", resolvedLocations: [] },
+      ]);
+    });
+    expect(output).toBe("");
+  });
+
+  it("warns once per location that no isolate bound", () => {
+    const output = captureStderr(() => {
+      warnOnUnboundBreakpoints([
+        { breakpointId: "main-1", file: "src/missing.ts", line: 9, urlRegex: "missing", resolvedLocations: [] },
+        { breakpointId: "worker-1", file: "src/missing.ts", line: 9, urlRegex: "missing", resolvedLocations: [] },
+        { breakpointId: "main-2", file: "src/other.js", line: 4, urlRegex: "other", resolvedLocations: [] },
+      ]);
+    });
+    expect(output.match(/src\/missing\.ts:9 did not bind/g)).toHaveLength(1);
+    expect(output.match(/src\/other\.js:4 did not bind/g)).toHaveLength(1);
+    expect(output).toContain("target the compiled .js file");
   });
 });

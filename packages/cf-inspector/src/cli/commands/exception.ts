@@ -85,6 +85,16 @@ async function runExceptionCommand(
       await setPauseOnExceptions(session, command.state);
       return { handles: [] };
     }, ["exception", "promiseRejection"]);
+    const disarmed = new Set<InspectorSession>();
+    // Sends `none` to every session not handled yet, without waiting first,
+    // so a caller can queue it ahead of Debugger.resume.
+    const disarm = async (): Promise<void> => {
+      const pending = group.list().filter((session) => !disarmed.has(session));
+      for (const session of pending) {
+        disarmed.add(session);
+      }
+      await Promise.all(pending.map(disablePauseOnExceptionsBestEffort));
+    };
     let winner: InspectorSession | undefined;
     let preserveWinner = false;
     try {
@@ -123,12 +133,13 @@ async function runExceptionCommand(
         preserveWinner = true;
         return { ...withPausedDuration(snapshot, null), isolate: hit.session.isolate ?? { kind: "main" } };
       }
+      // Queued ahead of Debugger.resume, so the next thrown exception cannot
+      // pause the target again before cleanup runs.
+      void disarm();
       const result = await resumeAfterException(hit.session, snapshot, pausedStartedAt);
       return { ...result, isolate: hit.session.isolate ?? { kind: "main" } };
     } finally {
-      await Promise.allSettled(group.list().map(async (session) => {
-        await disablePauseOnExceptionsBestEffort(session);
-      }));
+      await disarm();
       await fanout.cleanup(2_000, preserveWinner ? winner : undefined);
     }
   }, undefined, signal);

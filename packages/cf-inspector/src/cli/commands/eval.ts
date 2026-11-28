@@ -9,9 +9,12 @@ import { warnOnMutationRisk } from "../warnings.js";
 export async function handleEval(opts: EvalCommandOptions): Promise<void> {
   warnOnMutationRisk(opts.expr, "eval --expr");
   const target = await resolveTargetWithCurrentCfTarget(opts);
+  // A global evaluation needs neither the Debugger nor the Runtime domain:
+  // skipping them avoids streaming every loaded script and the console
+  // history, and keeps a `debugger` statement from pausing the target.
   const result = await withSession(target, async (session) => {
     return await evaluateGlobal(session, opts.expr);
-  });
+  }, { enableDomains: false });
   if (opts.json) {
     writeJson(result);
     if (result.exceptionDetails !== undefined) {

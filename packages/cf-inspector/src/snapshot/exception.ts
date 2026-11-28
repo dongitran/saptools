@@ -1,12 +1,12 @@
-import { getProperties } from "../inspector/runtime.js";
-import type { InspectorSession } from "../inspector/types.js";
+import type { CdpProperty, InspectorSession } from "../inspector/types.js";
 import type { ExceptionSnapshot, PauseEvent } from "../types.js";
 
 import {
-  captureProperties,
+  captureFetchedProperties,
   countPropertyOmissions,
   MAX_SCOPE_VARIABLES,
   MAX_VARIABLE_DEPTH,
+  readOwnProperties,
 } from "./properties.js";
 import { limitValueLength, toStructuredValue } from "./values.js";
 import type { LimitedValue } from "./values.js";
@@ -29,12 +29,12 @@ interface MaterializedObject {
 
 async function materializeObject(
   session: InspectorSession,
-  objectId: string,
+  properties: readonly CdpProperty[],
 ): Promise<MaterializedObject | undefined> {
   try {
-    const captured = await captureProperties(
+    const captured = await captureFetchedProperties(
       session,
-      objectId,
+      properties,
       MAX_SCOPE_VARIABLES,
       MAX_VARIABLE_DEPTH,
       Number.MAX_SAFE_INTEGER,
@@ -55,32 +55,37 @@ async function materializeObject(
   }
 }
 
-async function readPropertyDescription(
+async function readExceptionProperties(
   session: InspectorSession,
   objectId: string,
-  name: string,
-): Promise<string | undefined> {
+): Promise<readonly CdpProperty[] | undefined> {
   try {
-    const properties = await getProperties(session, objectId);
-    for (const prop of properties) {
-      if (prop.name !== name) {
-        continue;
-      }
-      const value = prop.value;
-      if (value === undefined) {
-        continue;
-      }
-      if (typeof value.value === "string") {
-        return value.value;
-      }
-      if (typeof value.description === "string") {
-        return value.description;
-      }
-    }
-    return undefined;
+    return await readOwnProperties(session, objectId);
   } catch {
     return undefined;
   }
+}
+
+function findPropertyDescription(
+  properties: readonly CdpProperty[],
+  name: string,
+): string | undefined {
+  for (const prop of properties) {
+    if (prop.name !== name) {
+      continue;
+    }
+    const value = prop.value;
+    if (value === undefined) {
+      continue;
+    }
+    if (typeof value.value === "string") {
+      return value.value;
+    }
+    if (typeof value.description === "string") {
+      return value.description;
+    }
+  }
+  return undefined;
 }
 
 export async function captureException(
@@ -111,8 +116,9 @@ export async function captureException(
     }
     return { error: "exception data has no objectId or value" };
   }
-  const message = await readPropertyDescription(session, objectId, "message");
-  const rendered = await materializeObject(session, objectId);
+  const properties = await readExceptionProperties(session, objectId);
+  const message = properties === undefined ? undefined : findPropertyDescription(properties, "message");
+  const rendered = properties === undefined ? undefined : await materializeObject(session, properties);
   if (rendered !== undefined) {
     return buildResult(
       type,

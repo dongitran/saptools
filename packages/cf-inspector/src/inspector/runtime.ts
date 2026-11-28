@@ -8,6 +8,13 @@ export type PauseOnExceptionsState = "none" | "uncaught" | "caught" | "all";
 export interface EvaluateOnFrameOptions {
   readonly throwOnSideEffect?: boolean;
   readonly objectGroup?: string;
+  /** Ask V8 for an object preview (default: true). */
+  readonly generatePreview?: boolean;
+}
+
+export interface GetPropertiesOptions {
+  /** Ask V8 for a preview of every property value (default: true). */
+  readonly generatePreview?: boolean;
 }
 
 export interface StepIntoOptions {
@@ -44,7 +51,7 @@ export async function evaluateOnFrame(
     callFrameId,
     expression,
     returnByValue: false,
-    generatePreview: true,
+    generatePreview: options.generatePreview ?? true,
     silent: true,
     ...(options.throwOnSideEffect === undefined
       ? {}
@@ -138,12 +145,13 @@ export async function validateExpression(
 export async function getProperties(
   session: InspectorSession,
   objectId: string,
+  options: GetPropertiesOptions = {},
 ): Promise<readonly CdpProperty[]> {
   const result = await session.client.send<{ result?: unknown }>("Runtime.getProperties", {
     objectId,
     ownProperties: true,
     accessorPropertiesOnly: false,
-    generatePreview: true,
+    generatePreview: options.generatePreview ?? true,
   });
   if (!Array.isArray(result.result)) {
     return [];
@@ -202,6 +210,13 @@ export async function releaseObjectGroup(
   objectGroup: string,
 ): Promise<void> {
   await session.client.send("Runtime.releaseObjectGroup", { objectGroup });
+}
+
+/** Sends `Runtime.releaseObjectGroup` without waiting; queued CDP messages are processed in order. */
+export function releaseObjectGroupInBackground(session: InspectorSession, objectGroup: string): void {
+  session.client.send("Runtime.releaseObjectGroup", { objectGroup }).catch(() => {
+    // Best-effort: the objects go away with the session anyway.
+  });
 }
 
 export type { CdpEvalResult, CdpProperty } from "./types.js";

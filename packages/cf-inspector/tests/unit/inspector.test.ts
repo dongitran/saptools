@@ -1,4 +1,5 @@
 import { performance } from "node:perf_hooks";
+import { runInNewContext } from "node:vm";
 
 import { describe, expect, it, vi } from "vitest";
 
@@ -6,6 +7,7 @@ import type { CdpClient } from "../../src/cdp/client.js";
 import type { InspectorSession } from "../../src/inspector/index.js";
 import {
   buildHitCountedCondition,
+  clearHitCounters,
   evaluateGlobal,
   evaluateOnFrame,
   getProperties,
@@ -20,6 +22,8 @@ import {
 import { internalsForTesting as sessionInternals } from "../../src/inspector/session.js";
 import { CfInspectorError } from "../../src/types.js";
 import type { PauseEvent, ScriptInfo } from "../../src/types.js";
+
+import { evaluateInFrame } from "./frameEvaluation.js";
 
 function makeSession(
   buffer: PauseEvent[] = [],
@@ -447,20 +451,34 @@ describe("setBreakpoint", () => {
 });
 
 describe("buildHitCountedCondition", () => {
-  it("returns an IIFE that increments a global counter and gates by N when no user condition is given", () => {
-    const out = buildHitCountedCondition(3, "src/handler.ts:1:1", undefined);
-    expect(out.startsWith("(function(){")).toBe(true);
-    expect(out.endsWith("})()")).toBe(true);
-    expect(out).toContain("globalThis.__CFI_HITS");
-    expect(out).toContain("\"src/handler.ts:1:1\"");
-    expect(out).toContain("if(m[k]<3)return false;");
-    expect(out).toContain("return true;");
+  it("pauses from the Nth hit on and counts every hit in a global counter", () => {
+    const evaluation = evaluateInFrame(buildHitCountedCondition(3, "src/handler.ts:1:abc", undefined), [1, 2, 3, 4]);
+    expect(evaluation.results).toEqual([false, false, true, true]);
+    expect(evaluation.globals["__CFI_HITS"]).toEqual({ "src/handler.ts:1:abc": 4 });
   });
 
-  it("composes the user condition inside the gate so both must be truthy", () => {
-    const out = buildHitCountedCondition(2, "k", "req.userId === 'foo'");
-    expect(out).toContain("if(m[k]<2)return false;");
-    expect(out).toContain("return (req.userId === 'foo');");
+  it("requires both the hit count and the user condition", () => {
+    const evaluation = evaluateInFrame(buildHitCountedCondition(2, "key-1", "k % 2 === 1"), [1, 2, 3, 4, 5]);
+    expect(evaluation.results).toEqual([false, false, true, false, true]);
+  });
+
+  it("evaluates the user condition against the frame's receiver, arguments, and short local names", () => {
+    const condition = buildHitCountedCondition(
+      1,
+      "key-1",
+      "this.name === \"frame-receiver\" && arguments.length === 2 && arguments[0] === k && m === 7 && hits === \"local-hits\" && key === \"local-key\"",
+    );
+    expect(evaluateInFrame(condition, [1]).results).toEqual([true]);
+  });
+
+  it("keeps working when the user condition ends with a line comment", () => {
+    const condition = buildHitCountedCondition(1, "key-1", "m === 7 // the local m");
+    expect(evaluateInFrame(condition, [1]).results).toEqual([true]);
+  });
+
+  it("embeds the counter key as a JSON string literal", () => {
+    const evaluation = evaluateInFrame(buildHitCountedCondition(1, "a\"b", undefined), [1]);
+    expect(evaluation.globals["__CFI_HITS"]).toEqual({ "a\"b": 1 });
   });
 });
 
@@ -475,13 +493,66 @@ describe("setBreakpoint hit-count", () => {
     ).rejects.toMatchObject({ code: "INVALID_HIT_COUNT" });
   });
 
-  it("forwards a hit-count gate as the CDP condition string", async () => {
+  it("forwards a hit-count gate as the CDP condition string and reports its counter key", async () => {
     const { session, calls } = makeSendSession(() => ({ breakpointId: "bp-1", locations: [] }));
-    await setBreakpoint(session, { file: "x.ts", line: 5, hitCount: 7 });
+    const handle = await setBreakpoint(session, { file: "x.ts", line: 5, hitCount: 7 });
     const cond = calls[0]?.params["condition"];
     expect(typeof cond).toBe("string");
-    expect(cond as string).toContain("globalThis.__CFI_HITS");
-    expect(cond as string).toContain("if(m[k]<7)return false;");
+    expect(handle.hitCountKey).toBeDefined();
+    const evaluation = evaluateInFrame(String(cond), [1, 2, 3, 4, 5, 6, 7]);
+    expect(evaluation.results.at(-1)).toBe(true);
+    expect(evaluation.results.slice(0, -1).every((result) => result === false)).toBe(true);
+    expect(Object.keys(evaluation.globals["__CFI_HITS"] as object)).toEqual([handle.hitCountKey]);
+  });
+
+  it("omits the counter key when no hit count is requested", async () => {
+    const { session } = makeSendSession(() => ({ breakpointId: "bp-1", locations: [] }));
+    const handle = await setBreakpoint(session, { file: "x.ts", line: 5, condition: "ok" });
+    expect(handle.hitCountKey).toBeUndefined();
+  });
+
+  it("uses a fresh counter key in every process so earlier runs cannot pre-satisfy the count", async () => {
+    const keys: string[] = [];
+    for (let run = 0; run < 2; run += 1) {
+      vi.resetModules();
+      const fresh = await import("../../src/inspector/breakpoints.js");
+      const { session } = makeSendSession(() => ({ breakpointId: "bp-1", locations: [] }));
+      const handle = await fresh.setBreakpoint(session, { file: "x.ts", line: 5, hitCount: 2 });
+      keys.push(handle.hitCountKey ?? "");
+    }
+    expect(keys[0]).not.toBe("");
+    expect(keys[0]).not.toBe(keys[1]);
+  });
+});
+
+describe("clearHitCounters", () => {
+  it("deletes the given keys from the inspectee counter global and drops it when empty", async () => {
+    const { session, calls } = makeSendSession(() => ({ result: { type: "undefined" } }));
+    await clearHitCounters(session, ["k1", "k\"2"]);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.method).toBe("Runtime.evaluate");
+    expect(calls[0]?.params["silent"]).toBe(true);
+    const context: Record<string, unknown> = { __CFI_HITS: { k1: 3, "k\"2": 1 } };
+    runInNewContext(String(calls[0]?.params["expression"]), context);
+    expect("__CFI_HITS" in context).toBe(false);
+  });
+
+  it("keeps counters that belong to other sessions", async () => {
+    const { session, calls } = makeSendSession(() => ({ result: { type: "undefined" } }));
+    await clearHitCounters(session, ["mine"]);
+    const context: Record<string, unknown> = { __CFI_HITS: { mine: 1, theirs: 4 } };
+    runInNewContext(String(calls[0]?.params["expression"]), context);
+    expect(context["__CFI_HITS"]).toEqual({ theirs: 4 });
+  });
+
+  it("does nothing without keys and swallows transport failures", async () => {
+    const quiet = makeSendSession(() => ({}));
+    await clearHitCounters(quiet.session, []);
+    expect(quiet.calls).toHaveLength(0);
+    const failing = makeSendSession(() => {
+      throw new Error("tunnel gone");
+    });
+    await expect(clearHitCounters(failing.session, ["k1"])).resolves.toBeUndefined();
   });
 });
 

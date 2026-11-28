@@ -51,18 +51,32 @@ export function warnOnMutationRisk(expression: string, context: string): void {
   );
 }
 
+/**
+ * Warns once per requested location that no handle bound. Pass the handles of
+ * every isolate together: a file is often loaded by one isolate only, so a
+ * location bound anywhere counts as bound.
+ */
 export function warnOnUnboundBreakpoints(handles: readonly BreakpointHandle[]): void {
+  const unbound = new Map<string, BreakpointHandle>();
+  const bound = new Set<string>();
   for (const handle of handles) {
-    if (handle.resolvedLocations.length === 0) {
-      const tsHint = handle.file.endsWith(".ts")
-        ? " Hint: Source TS breakpoints may not bind. Try inspecting loaded scripts with list-scripts and target the compiled .js file instead."
-        : "";
-      process.stderr.write(
-        `[cf-inspector] warning: breakpoint ${handle.file}:${handle.line.toString()} ` +
-          `did not bind to any loaded script. Check the path or pass --remote-root. ` +
-          `Use 'list-scripts' to inspect what V8 currently has loaded.${tsHint}\n`,
-      );
+    const location = `${handle.file}:${handle.line.toString()}`;
+    if (handle.resolvedLocations.length > 0) {
+      bound.add(location);
+      unbound.delete(location);
+    } else if (!bound.has(location) && !unbound.has(location)) {
+      unbound.set(location, handle);
     }
+  }
+  for (const [location, handle] of unbound) {
+    const tsHint = handle.file.endsWith(".ts")
+      ? " Hint: Source TS breakpoints may not bind. Try inspecting loaded scripts with list-scripts and target the compiled .js file instead."
+      : "";
+    process.stderr.write(
+      `[cf-inspector] warning: breakpoint ${location} ` +
+        `did not bind to any loaded script. Check the path or pass --remote-root. ` +
+        `Use 'list-scripts' to inspect what V8 currently has loaded.${tsHint}\n`,
+    );
   }
 }
 

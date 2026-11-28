@@ -42,6 +42,7 @@ export {
 export {
   buildHitCountedCondition,
   BreakpointFanout,
+  clearHitCounters,
   connectInspector,
   connectInspectorGroup,
   discoverInspectorTargets,
@@ -72,6 +73,7 @@ export type {
   DebuggerState,
   EvaluateOnFrameOptions,
   FanoutReadyOptions,
+  GetPropertiesOptions,
   InspectorSession,
   InspectorSessionGroup,
   InspectorTarget,

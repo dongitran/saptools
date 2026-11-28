@@ -388,14 +388,13 @@ describe("tiered command defaults", () => {
 
   it("keeps log events compact by default and honors an explicit exact limit", () => {
     const value = "x".repeat(4_097);
+    const payload = (fields: Readonly<Record<string, unknown>>): string =>
+      JSON.stringify({ s: "sentinel", ...fields });
+    const location = { file: "handler.mjs", line: 5 };
     const defaultEvent = logpointInternals.parseLogEvent(
-      [
-        { type: "string", value: "sentinel" },
-        { type: "string", value: JSON.stringify(value) },
-      ],
+      payload({ v: JSON.stringify(value) }),
       "sentinel",
-      { file: "handler.mjs", line: 5 },
-      void 0,
+      location,
     );
     expect(defaultEvent).toMatchObject({
       value: "x".repeat(4_096),
@@ -404,13 +403,9 @@ describe("tiered command defaults", () => {
     });
 
     const exactEvent = logpointInternals.parseLogEvent(
-      [
-        { type: "string", value: "sentinel" },
-        { type: "string", value: JSON.stringify("abcdef") },
-      ],
+      payload({ v: JSON.stringify("abcdef") }),
       "sentinel",
-      { file: "handler.mjs", line: 5 },
-      void 0,
+      location,
       5,
     );
     expect(exactEvent).toMatchObject({
@@ -419,32 +414,14 @@ describe("tiered command defaults", () => {
       originalLength: 6,
     });
 
-    const errorEvent = logpointInternals.parseLogEvent(
-      [
-        { type: "string", value: "sentinel" },
-        { type: "string", value: "!err:abcdef" },
-      ],
-      "sentinel",
-      { file: "handler.mjs", line: 5 },
-      void 0,
-      5,
-    );
+    const errorEvent = logpointInternals.parseLogEvent(payload({ e: "abcdef" }), "sentinel", location, 5);
     expect(errorEvent).toMatchObject({
       error: "abcde",
       truncated: true,
       originalLength: 6,
     });
 
-    const rawEvent = logpointInternals.parseLogEvent(
-      [
-        { type: "string", value: "sentinel" },
-        { type: "string", value: "abcdef" },
-      ],
-      "sentinel",
-      { file: "handler.mjs", line: 5 },
-      void 0,
-      5,
-    );
+    const rawEvent = logpointInternals.parseLogEvent(payload({ v: "abcdef" }), "sentinel", location, 5);
     expect(rawEvent).toMatchObject({
       value: "abcde",
       raw: "abcde",

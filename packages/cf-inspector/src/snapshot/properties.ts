@@ -70,6 +70,14 @@ function isExpandable(type: string | undefined): boolean {
   return type === "object" || type === "function";
 }
 
+/** Own properties of a remote object, without previews: rendering never reads them. */
+export async function readOwnProperties(
+  session: InspectorSession,
+  objectId: string,
+): Promise<readonly CdpProperty[]> {
+  return await getProperties(session, objectId, { generatePreview: false });
+}
+
 export async function captureProperties(
   session: InspectorSession,
   objectId: string,
@@ -77,7 +85,18 @@ export async function captureProperties(
   depth: number,
   maxValueLength: number,
 ): Promise<CapturedProperties> {
-  const properties = await getProperties(session, objectId);
+  const properties = await readOwnProperties(session, objectId);
+  return await captureFetchedProperties(session, properties, limit, depth, maxValueLength);
+}
+
+/** Like `captureProperties`, for properties the caller has already read. */
+export async function captureFetchedProperties(
+  session: InspectorSession,
+  properties: readonly CdpProperty[],
+  limit: number,
+  depth: number,
+  maxValueLength: number,
+): Promise<CapturedProperties> {
   const limited = properties.slice(0, limit);
   const variables = await Promise.all(
     limited.map(async (prop): Promise<VariableSnapshot> => {
@@ -149,7 +168,7 @@ async function countDepthOmissions(
   objectId: string,
 ): Promise<CapturedProperties | undefined> {
   try {
-    const properties = await getProperties(session, objectId);
+    const properties = await readOwnProperties(session, objectId);
     return properties.length === 0
       ? undefined
       : { variables: [], omittedCount: properties.length };

@@ -146,6 +146,27 @@ test("User can snapshot worker-local state without selecting a worker", async ()
   }
 });
 
+test("A breakpoint bound by one isolate is not reported as unbound by the others", async () => {
+  ensureCliBuilt();
+  const fixture = await spawnFixture({ fixturePath: HOST_FIXTURE, readyText: "thread-host ready" });
+  const mainBreakpoint = `fixtures/000-thread-host.mjs:${markerLine(HOST_FIXTURE, "cf-inspector-main-breakpoint").toString()}`;
+  const port = fixture.port.toString();
+  try {
+    const runs = [
+      ["snapshot", "--port", port, "--bp", mainBreakpoint, "--capture", "mainLocal.tick", "--timeout", "10"],
+      ["watch", "--port", port, "--bp", mainBreakpoint, "--capture", "mainLocal.tick", "--max-events", "1", "--timeout", "10"],
+      ["log", "--port", port, "--at", mainBreakpoint, "--expr", "mainLocal.tick", "--max-events", "1", "--duration", "10"],
+    ];
+    for (const args of runs) {
+      const result = await runCli(args, 45_000);
+      expect(result.exitCode, `${args[0] ?? ""} stderr: ${result.stderr}`).toBe(0);
+      expect(result.stderr, `${args[0] ?? ""} stderr`).not.toContain("did not bind");
+    }
+  } finally {
+    await fixture.close();
+  }
+});
+
 test("A worker spawned after snapshot starts is armed and can win", async () => {
   ensureCliBuilt();
   const fixture = await spawnFixture({

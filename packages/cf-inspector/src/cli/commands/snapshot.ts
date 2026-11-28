@@ -176,7 +176,9 @@ async function runSnapshotCommand(
       reportProgress?.(
         `Breakpoint hit; capturing ${captureCount.toString()} ${captureCount === 1 ? "expression" : "expressions"}...`,
       );
-      const result = await captureSnapshotResult(hit.session, hit.pause, command, opts, reportProgress);
+      const result = await captureSnapshotResult(hit.session, hit.pause, command, opts, reportProgress, () => {
+        void fanout.disarm();
+      });
       preserveWinner = opts.keepPaused === true;
       return { ...result, isolate: hit.session.isolate ?? { kind: "main" } };
     } catch (error: unknown) {
@@ -215,9 +217,7 @@ function reportBreakpointOutcomes(
   }[],
   reportProgress?: ProgressReporter,
 ): BreakpointSetupSummary {
-  for (const outcome of outcomes) {
-    warnOnUnboundBreakpoints(outcome.setup.handles);
-  }
+  warnOnUnboundBreakpoints(outcomes.flatMap((outcome) => outcome.setup.handles));
   const boundSessions = outcomes.filter((outcome) =>
     outcome.setup.handles.some((handle) => handle.resolvedLocations.length > 0)).length;
   const locations = outcomes.reduce((total, outcome) => total + outcome.setup.handles.reduce(
@@ -246,7 +246,8 @@ async function captureSnapshotResult(
   pause: Awaited<ReturnType<typeof waitForPause>>,
   command: PreparedSnapshotCommand,
   opts: SnapshotCommandOptions,
-  reportProgress?: ProgressReporter,
+  reportProgress: ProgressReporter | undefined,
+  disarmBeforeResume: () => void,
 ): Promise<SnapshotResult> {
   const pausedStartedAt = pause.receivedAtMs ?? performance.now();
   const snapshot = await captureSnapshot(session, pause, {
@@ -261,6 +262,9 @@ async function captureSnapshotResult(
     return withPausedDuration(snapshot, null);
   }
   reportProgress?.("Snapshot captured; resuming the target...");
+  // Queue the breakpoint removals ahead of Debugger.resume: V8 handles them in
+  // order while still paused, so the location cannot pause the target again.
+  disarmBeforeResume();
   return await resumeAfterSnapshot(session, snapshot, pausedStartedAt, reportProgress);
 }
 

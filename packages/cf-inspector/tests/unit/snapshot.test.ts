@@ -459,7 +459,8 @@ describe("captureSnapshot", () => {
       line: 1,
       column: 1,
     });
-    expect(sendOrder).toEqual(["Debugger.evaluateOnCallFrame"]);
+    expect(sendOrder).toEqual(["Debugger.evaluateOnCallFrame", "Runtime.releaseObjectGroup"]);
+    expect(sendOrder).not.toContain("Debugger.resume");
   });
 
   it("renders object captures as JSON when object serialization succeeds", async () => {
@@ -633,6 +634,114 @@ describe("captureSnapshot", () => {
     expect(snapshot.exception?.value).toBe("\"boom\"");
     expect(snapshot.exception?.type).toBe("string");
     expect(snapshot.reason).toBe("exception");
+  });
+
+  it("evaluates captures in a dedicated object group without previews and releases the group afterwards", async () => {
+    const session = makeSession();
+    const send = vi.spyOn(session.client, "send");
+    const pause = makePauseEvent();
+    await captureSnapshot(session, pause, {
+      captures: ["user", "user.id"],
+      includeScopes: true,
+      stackDepth: 1,
+    });
+    const calls = send.mock.calls.map(([method, params]) => ({ method, params: params ?? {} }));
+    const evaluations = calls.filter((call) => call.method === "Debugger.evaluateOnCallFrame");
+    expect(evaluations).toHaveLength(2);
+    const groups = new Set(evaluations.map((call) => call.params["objectGroup"]));
+    expect(groups.size).toBe(1);
+    const [group] = [...groups];
+    expect(typeof group).toBe("string");
+    expect(evaluations.every((call) => call.params["generatePreview"] === false)).toBe(true);
+    const propertyReads = calls.filter((call) => call.method === "Runtime.getProperties");
+    expect(propertyReads.length).toBeGreaterThan(0);
+    expect(propertyReads.every((call) => call.params["generatePreview"] === false)).toBe(true);
+    const releases = calls.filter((call) => call.method === "Runtime.releaseObjectGroup");
+    expect(releases).toEqual([{ method: "Runtime.releaseObjectGroup", params: { objectGroup: group } }]);
+    expect(calls.at(-1)?.method).toBe("Runtime.releaseObjectGroup");
+  });
+
+  it("walks the stack while top-frame captures are still in flight", async () => {
+    const order: string[] = [];
+    let releaseTop: () => void = (): void => undefined;
+    const topGate = new Promise<void>((resolveGate) => {
+      releaseTop = resolveGate;
+    });
+    const send = vi.fn(async (method: string, params: Record<string, unknown> = {}) => {
+      if (method !== "Debugger.evaluateOnCallFrame") {
+        return {};
+      }
+      order.push(`eval:${String(params["callFrameId"])}`);
+      if (params["callFrameId"] === "top") {
+        await Promise.race([topGate, new Promise<void>((resolveLate) => setTimeout(resolveLate, 500))]);
+        order.push("top-settled");
+      } else {
+        releaseTop();
+      }
+      return { result: { type: "number", value: 1 } };
+    });
+    const session: InspectorSession = {
+      client: { send } as never,
+      target: { id: "t", type: "node" } as never,
+      scripts: new Map(),
+      pauseBuffer: [],
+      pauseWaitGate: { active: false },
+      debuggerState: {},
+      dispose: async (): Promise<void> => undefined,
+    };
+    const frame = (callFrameId: string): CallFrameInfo => ({
+      callFrameId,
+      functionName: callFrameId,
+      lineNumber: 0,
+      columnNumber: 0,
+      scopeChain: [],
+    });
+    const snapshot = await captureSnapshot(session, {
+      reason: "other",
+      hitBreakpoints: [],
+      callFrames: [frame("top"), frame("caller")],
+    }, { captures: ["a"], stackDepth: 2, stackCaptures: ["b"], throwOnSideEffect: true });
+    expect(order.indexOf("eval:caller")).toBeGreaterThanOrEqual(0);
+    expect(order.indexOf("eval:caller")).toBeLessThan(order.indexOf("top-settled"));
+    expect(snapshot.captures.map((capture) => capture.value)).toEqual(["1"]);
+    expect(snapshot.stack?.map((entry) => entry.functionName)).toEqual(["top", "caller"]);
+  });
+
+  it("keeps mutation-capable phases in their original order", async () => {
+    const order: string[] = [];
+    const send = vi.fn(async (method: string, params: Record<string, unknown> = {}) => {
+      if (method === "Debugger.evaluateOnCallFrame") {
+        order.push(`${String(params["expression"])}@${String(params["callFrameId"])}`);
+        if (params["expression"] === "a = 1") {
+          await new Promise<void>((resolveLater) => setTimeout(resolveLater, 20));
+          order.push("a settled");
+        }
+        return { result: { type: "number", value: 1 } };
+      }
+      return {};
+    });
+    const session: InspectorSession = {
+      client: { send } as never,
+      target: { id: "t", type: "node" } as never,
+      scripts: new Map(),
+      pauseBuffer: [],
+      pauseWaitGate: { active: false },
+      debuggerState: {},
+      dispose: async (): Promise<void> => undefined,
+    };
+    const frame = (callFrameId: string): CallFrameInfo => ({
+      callFrameId,
+      functionName: callFrameId,
+      lineNumber: 0,
+      columnNumber: 0,
+      scopeChain: [],
+    });
+    await captureSnapshot(session, {
+      reason: "other",
+      hitBreakpoints: [],
+      callFrames: [frame("top"), frame("caller")],
+    }, { captures: ["a = 1"], stackDepth: 2, stackCaptures: ["b"], throwOnSideEffect: false });
+    expect(order).toEqual(["a = 1@top", "a settled", "b@top", "b@caller"]);
   });
 });
 

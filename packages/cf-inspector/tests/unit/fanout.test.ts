@@ -465,6 +465,63 @@ describe("BreakpointFanout", () => {
     await expect(fanout.cleanup()).resolves.toMatchObject({ resumed: 1 });
     expect(main.calls).toContain("Debugger.resume");
   });
+
+  it("disarms every isolate before the caller resumes the winner and does not clear twice", async () => {
+    const group = new FakeGroup();
+    const main = fakeSession({ kind: "main" }, "bp-main");
+    const worker = fakeSession({ kind: "worker", workerId: "13" }, "bp-worker");
+    group.add(main.session);
+    group.add(worker.session);
+    const fanout = new BreakpointFanout(group, async (session) => ({
+      handles: [breakpoint(session.target.id)],
+    }));
+    await fanout.ready();
+    const pending = fanout.waitForFirst(1_000);
+    await vi.waitFor(() => {
+      expect(main.session.pauseWaitGate.active).toBe(true);
+    });
+    main.pause();
+    const hit = await pending;
+
+    const disarmed = fanout.disarm();
+    const resumed = hit.session.client.send("Debugger.resume");
+    expect(main.calls).toEqual(["Debugger.removeBreakpoint", "Debugger.resume"]);
+    expect(worker.calls).toEqual(["Debugger.removeBreakpoint"]);
+    await Promise.all([disarmed, resumed]);
+
+    const cleanup = await fanout.cleanup();
+    expect(cleanup).toMatchObject({ attempted: 2, cleared: 2 });
+    expect(main.calls.filter((method) => method === "Debugger.removeBreakpoint")).toHaveLength(1);
+    expect(worker.calls.filter((method) => method === "Debugger.removeBreakpoint")).toHaveLength(1);
+  });
+
+  it("still clears breakpoints that were registered after an earlier disarm", async () => {
+    const group = new FakeGroup();
+    const main = fakeSession({ kind: "main" }, "bp-main");
+    group.add(main.session);
+    const fanout = new BreakpointFanout(group, async (session) => ({
+      handles: [breakpoint(session.target.id)],
+    }));
+    await fanout.ready();
+    await fanout.disarm();
+    const late = fakeSession({ kind: "worker", workerId: "14" }, "bp-late");
+    group.add(late.session);
+    const cleanup = await fanout.cleanup();
+    expect(cleanup).toMatchObject({ attempted: 2, cleared: 2 });
+    expect(late.calls).toContain("Debugger.removeBreakpoint");
+  });
+
+  it("removes hit counters for breakpoints that used one", async () => {
+    const group = new FakeGroup();
+    const main = fakeSession({ kind: "main" }, "bp-main");
+    group.add(main.session);
+    const fanout = new BreakpointFanout(group, async () => ({
+      handles: [{ ...breakpoint("bp-main"), hitCountKey: "x.ts:5:abc" }],
+    }));
+    await fanout.ready();
+    await fanout.cleanup();
+    expect(main.calls).toEqual(["Debugger.removeBreakpoint", "Runtime.evaluate"]);
+  });
 });
 
 async function resumeForNextRace(session: InspectorSession): Promise<void> {

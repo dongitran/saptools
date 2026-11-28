@@ -10,6 +10,7 @@ import {
   validateExpression,
   waitForPause,
 } from "../../inspector/index.js";
+import type { SessionBreakpointOutcome } from "../../inspector/index.js";
 import type { InspectorSession, InspectorSessionGroup } from "../../inspector/types.js";
 import { parseBreakpointSpec, parseRemoteRoot } from "../../pathMapper.js";
 import { captureSnapshot } from "../../snapshot/capture.js";
@@ -117,17 +118,20 @@ async function runWatchGroup(
         trackHandle(handle);
         return handle;
       })));
-    warnOnUnboundBreakpoints(handles);
     return { handles };
   });
   let emitted = 0;
   let stoppedReason: WatchStopReason = "signal";
   const deadline = computeDeadline(command.durationMs);
+  const warnOnUnboundAcrossIsolates = (outcomes: readonly SessionBreakpointOutcome[]): void => {
+    warnOnUnboundBreakpoints(outcomes.flatMap((outcome) => outcome.setup.handles));
+  };
   try {
     await fanout.ready(opts.readyEvent === true
       ? {
         includeNewSessions: true,
         onReady: (outcomes) => {
+          warnOnUnboundAcrossIsolates(outcomes);
           if (
             signal.aborted ||
             remainingForLoop(deadline, command.perHitTimeoutMs) <= 0
@@ -148,7 +152,7 @@ async function runWatchGroup(
           });
         },
       }
-      : {});
+      : { onReady: warnOnUnboundAcrossIsolates });
     while (!signal.aborted) {
       const remainingMs = remainingForLoop(deadline, command.perHitTimeoutMs);
       if (remainingMs <= 0) {
@@ -177,6 +181,12 @@ async function runWatchGroup(
       const event = await captureWatchEvent(hit.session, command, hit.pause, emitted + 1, opts);
       emitted += 1;
       writeWatchEvent({ ...event, isolate: hit.session.isolate ?? { kind: "main" } }, opts.json);
+      const reachedMaxEvents = command.maxEvents !== undefined && emitted >= command.maxEvents;
+      if (reachedMaxEvents) {
+        // Last event: queue the removals ahead of the resume so the line cannot
+        // pause the target again before cleanup runs.
+        void fanout.disarm();
+      }
       try {
         await resume(hit.session);
         hit.session.debuggerState.paused = false;
@@ -185,7 +195,7 @@ async function runWatchGroup(
         stoppedReason = "transport-closed";
         break;
       }
-      if (command.maxEvents !== undefined && emitted >= command.maxEvents) {
+      if (reachedMaxEvents) {
         stoppedReason = "max-events";
         break;
       }
