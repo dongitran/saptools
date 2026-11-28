@@ -2,7 +2,7 @@
 
 <!-- cspell:words SMALLDECIMAL VARCHAR -->
 
-## Unreleased
+## 0.8.0
 
 Every item below was reproduced against a live SAP HANA Cloud 4.00 database before it was fixed.
 
