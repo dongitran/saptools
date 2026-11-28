@@ -1,5 +1,4 @@
-import type { ChildProcess } from "node:child_process";
-import { EventEmitter } from "node:events";
+import { ChildProcess } from "node:child_process";
 import { access, chmod, mkdir, mkdtemp, rm, stat } from "node:fs/promises";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
@@ -144,14 +143,12 @@ const key: SessionKey = {
 };
 
 function createChild(pid: number): ChildProcess {
-  const child = new EventEmitter() as ChildProcess;
-  Object.assign(child, {
+  return Object.assign(new ChildProcess(), {
     pid,
     exitCode: null,
     signalCode: null,
     kill: vi.fn(() => true),
   });
-  return child;
 }
 
 function createSession(tempDir: string, overrides: Partial<ActiveSession> = {}): ActiveSession {

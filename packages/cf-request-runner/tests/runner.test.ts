@@ -25,12 +25,15 @@ describe('runner utilities', () => {
   });
 
   it('executes a discovered endpoint with authorization, timeout, and JSON payload', async () => {
-    vi.mocked(global.fetch).mockResolvedValue({
-      status: 201,
-      statusText: 'Created',
-      headers: new Headers({ 'content-type': 'application/json' }),
-      text: async () => JSON.stringify({ ok: true }),
-    } as Response);
+    vi.mocked(global.fetch).mockImplementation(() =>
+      Promise.resolve(
+        new Response(JSON.stringify({ ok: true }), {
+          status: 201,
+          statusText: 'Created',
+          headers: { 'content-type': 'application/json' },
+        }),
+      ),
+    );
 
     const result = await runDiscoveredRequest({
       baseUrl: 'https://example.test',
@@ -58,12 +61,15 @@ describe('runner utilities', () => {
   });
 
   it('can drive interactive prompts through injected streams', async () => {
-    vi.mocked(global.fetch).mockResolvedValue({
-      status: 200,
-      statusText: 'OK',
-      headers: new Headers({ 'content-type': 'application/json' }),
-      text: async () => JSON.stringify({ value: [] }),
-    } as Response);
+    vi.mocked(global.fetch).mockImplementation(() =>
+      Promise.resolve(
+        new Response(JSON.stringify({ value: [] }), {
+          status: 200,
+          statusText: 'OK',
+          headers: { 'content-type': 'application/json' },
+        }),
+      ),
+    );
     const input = new PassThrough();
     const output = new PassThrough();
     let capturedOutput = '';

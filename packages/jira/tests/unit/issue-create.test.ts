@@ -43,14 +43,14 @@ function jsonResponse(value: unknown, status = 200): Response {
 
 function sequencedFetch(responses: readonly Response[]): typeof fetch {
   let call = 0;
-  return (async () => {
+  return async () => {
     const response = responses[call];
     call += 1;
     if (response === undefined) {
       throw new Error(`Unexpected extra fetch call (#${(call).toString()})`);
     }
     return await Promise.resolve(response);
-  }) as typeof fetch;
+  };
 }
 
 describe("Jira issue-type resolution", () => {

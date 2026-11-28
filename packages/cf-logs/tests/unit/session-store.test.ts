@@ -163,8 +163,6 @@ describe("compact session store", () => {
     const legacyRow = createRow(1, "legacy");
     // Simulate a session file written by <=0.7.0: the two fields simply are not there.
     const { correlationId, vcapRequestId, ...withoutSplitIds } = legacyRow;
-    void correlationId;
-    void vcapRequestId;
     const expiresAt = new Date(Date.now() + 60 * 60_000).toISOString();
     await writeFile(
       join(sessionsDir, "legacy01.json"),

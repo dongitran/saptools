@@ -27,7 +27,7 @@ function createFakeStreamHandle(): FakeStreamHandle {
     stderr,
     on(event: string, listener: (...args: never[]) => void): LogStreamProcess {
       emitter.on(event, listener as (...args: unknown[]) => void);
-      return process as unknown as LogStreamProcess;
+      return process;
     },
   } as unknown as LogStreamProcess;
   return {

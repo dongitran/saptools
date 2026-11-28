@@ -149,7 +149,7 @@ describe("walkStack", () => {
     expect(stack[0]?.captures?.[0]).toMatchObject({
       blocked: true,
       mutationRisk: true,
-      error: expect.stringContaining("MUTATION_NOT_ALLOWED") as unknown as string,
+      error: expect.stringContaining("MUTATION_NOT_ALLOWED"),
     });
     expect(stack[1]?.captures?.[0]?.error).toContain("--allow-mutation");
   });

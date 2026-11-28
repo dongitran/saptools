@@ -278,7 +278,7 @@ describe("a key that names a place in the document rather than a value", () => {
     // reporting the type without this check removed the only warning there was.
     const notices: string[] = [];
     const resolved = await resolveAndValidateAttrFilters(
-      clientWith(properties as Record<string, unknown>),
+      clientWith(properties),
       "otel-v1-apm-span-*",
       [{ key, operator: "=", value: "x" }],
       (message) => notices.push(message),

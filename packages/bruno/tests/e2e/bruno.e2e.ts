@@ -442,7 +442,7 @@ test("User can run without PATH bru by using the bundled CLI fallback", async ()
   await rm(ctx.bruDir, { recursive: true, force: true });
   const emptyPathDir = await mkdtemp(join(tmpdir(), "saptools-bruno-empty-path-"));
   try {
-    const { stdout, stderr, code } = await new Promise<{ stdout: string; stderr: string; code: number }>(
+    const { stderr } = await new Promise<{ stdout: string; stderr: string; code: number }>(
       (resolvePromise) => {
         execFile(
           process.execPath,
@@ -470,8 +470,6 @@ test("User can run without PATH bru by using the bundled CLI fallback", async ()
     // We don't assert bruno actually succeeds end-to-end — only that the CLI
     // resolved the bundled bru (no "Unable to find Bruno CLI" error) and spawned it.
     expect(stderr).not.toMatch(/Unable to find Bruno CLI/);
-    void stdout;
-    void code;
   } finally {
     await rm(ctx.home, { recursive: true, force: true });
     await rm(emptyPathDir, { recursive: true, force: true });

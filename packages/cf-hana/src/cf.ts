@@ -552,14 +552,14 @@ export function extractHanaBindingsFromCfEnv(stdout: string): readonly HanaBindi
   if (hana === undefined) {return [];}
   if (!Array.isArray(hana)) {throw new Error("VCAP_SERVICES.hana must be an array when present");}
 
-  return hana.map((b: unknown) => {
+  return hana.map((b: unknown): HanaBinding => {
     if (!isRecord(b)) {throw new Error("HANA binding must be an object");}
     const credsRaw = assertCreds(b["credentials"]);
     const name = typeof b["name"] === "string" ? b["name"] : undefined;
     return {
       ...(name ? { name } : {}),
       credentials: mapCreds(credsRaw),
-    } as HanaBinding;
+    };
   });
 }
 

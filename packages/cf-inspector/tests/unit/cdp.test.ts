@@ -38,7 +38,7 @@ async function connect(): Promise<{ client: CdpClient; transport: MockTransport 
   const transport = new MockTransport();
   const client = await CdpClient.connect({
     url: "ws://test",
-    transportFactory: async (): Promise<CdpTransport> => transport as unknown as CdpTransport,
+    transportFactory: async (): Promise<CdpTransport> => transport,
     requestTimeoutMs: 200,
   });
   return { client, transport };
@@ -80,7 +80,7 @@ describe("CdpClient", () => {
     const timeoutSpy = vi.spyOn(globalThis, "setTimeout");
     const client = await CdpClient.connect({
       url: "ws://test",
-      transportFactory: async (): Promise<CdpTransport> => transport as unknown as CdpTransport,
+      transportFactory: async (): Promise<CdpTransport> => transport,
     });
 
     try {
@@ -194,7 +194,7 @@ describe("CdpClient", () => {
     const transport = new MockTransport();
     const client = await CdpClient.connect({
       url: "ws://test",
-      transportFactory: async () => transport as unknown as CdpTransport,
+      transportFactory: async () => transport,
       requestTimeoutMs: 200,
     });
     transport.send = (): void => {
@@ -238,7 +238,7 @@ describe("CdpClient", () => {
       url: "ws://test",
       transportFactory: async (url, options): Promise<CdpTransport> => {
         factoryArgs.push({ url, options });
-        return transport as unknown as CdpTransport;
+        return transport;
       },
       connectTimeoutMs: 1234,
     });
@@ -253,7 +253,7 @@ describe("CdpClient", () => {
       url: "ws://test",
       transportFactory: async (url, options): Promise<CdpTransport> => {
         factoryArgs.push({ url, options });
-        return transport as unknown as CdpTransport;
+        return transport;
       },
     });
     expect(factoryArgs[0]?.options).toEqual({});

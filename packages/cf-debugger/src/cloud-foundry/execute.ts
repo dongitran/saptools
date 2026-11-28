@@ -1,8 +1,5 @@
 import { execFile } from "node:child_process";
-import type {
-  ChildProcess,
-  ExecFileException,
-} from "node:child_process";
+import type { ChildProcess } from "node:child_process";
 import nodeProcess from "node:process";
 
 import { CfDebuggerError } from "../types.js";
@@ -298,7 +295,7 @@ function handleBoundedCompletion(
   resolve: (value: { readonly stderr: string; readonly stdout: string }) => void,
   reject: (reason?: unknown) => void,
   signal: AbortSignal | undefined,
-  error: ExecFileException | null,
+  error: Error | null,
   stdout: string,
   stderr: string,
 ): void {
@@ -352,7 +349,7 @@ export async function executeFileBounded(
       env: options.env,
       maxBuffer: options.maxBuffer ?? MAX_BUFFER,
       encoding: "utf8",
-    }, (error: ExecFileException | null, stdout: string, stderr: string) => {
+    }, (error: Error | null, stdout: string, stderr: string) => {
       handleBoundedCompletion(
         settlement,
         cleanup,

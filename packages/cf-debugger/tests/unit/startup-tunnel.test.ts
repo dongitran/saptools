@@ -1,5 +1,4 @@
-import type { ChildProcess } from "node:child_process";
-import { EventEmitter } from "node:events";
+import { ChildProcess } from "node:child_process";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -36,13 +35,12 @@ vi.mock("../../src/state.js", () => ({
 const { openReadyTunnel } = await import("../../src/debug-session/startup-tunnel.js");
 
 function createChild(pid: number): ChildProcess {
-  const child = new EventEmitter() as ChildProcess;
-  Object.assign(child, {
+  return Object.assign(new ChildProcess(), {
     exitCode: null,
+    kill: vi.fn(() => true),
     pid,
     signalCode: null,
   });
-  return child;
 }
 
 const options: StartDebuggerOptions = {

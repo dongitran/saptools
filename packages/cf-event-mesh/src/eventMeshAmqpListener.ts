@@ -294,7 +294,7 @@ export class EventMeshAmqpListener {
     if (this.startupTimer === null) {
       return;
     }
-    clearTimeout(this.startupTimer as unknown as number);
+    clearTimeout(this.startupTimer);
     this.startupTimer = null;
   }
 

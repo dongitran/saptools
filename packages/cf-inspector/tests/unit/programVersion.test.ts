@@ -17,10 +17,10 @@ const packageVersion = packageMetadata.version;
 async function captureStdout(fn: () => Promise<void>): Promise<string> {
   const previousWrite = process.stdout.write.bind(process.stdout);
   let stdout = "";
-  process.stdout.write = ((chunk: string | Uint8Array): boolean => {
+  process.stdout.write = (chunk: string | Uint8Array): boolean => {
     stdout += chunk.toString();
     return true;
-  }) as typeof process.stdout.write;
+  };
   try {
     await fn();
   } finally {

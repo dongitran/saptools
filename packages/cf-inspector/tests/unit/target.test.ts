@@ -244,10 +244,10 @@ describe("Cloud Foundry target timeout", () => {
   it("documents --api-endpoint in command help", async () => {
     const previousWrite = process.stdout.write.bind(process.stdout);
     let stdout = "";
-    process.stdout.write = ((chunk: string | Uint8Array): boolean => {
+    process.stdout.write = (chunk: string | Uint8Array): boolean => {
       stdout += chunk.toString();
       return true;
-    }) as typeof process.stdout.write;
+    };
     try {
       await expect(main(["node", "cf-inspector", "eval", "--help"])).rejects.toThrow(
         /process\.exit unexpectedly called/,

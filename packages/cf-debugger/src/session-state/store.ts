@@ -561,7 +561,6 @@ export async function registerNewSession(
 
 function withoutMessage(session: ActiveSession): ActiveSession {
   const { message, ...clone } = session;
-  void message;
   return clone;
 }
 
@@ -623,7 +622,6 @@ export async function updateSessionPid(
       return target;
     }
     const { tunnelProcessIdentity: previousIdentity, ...base } = target;
-    void previousIdentity;
     const next: ActiveSession = {
       ...base,
       pid,

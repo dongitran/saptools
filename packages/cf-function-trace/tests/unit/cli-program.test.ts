@@ -1,10 +1,15 @@
 import { readFileSync } from "node:fs";
 
 import { describe, expect, it, vi } from "vitest";
+import type { Mock } from "vitest";
 
 import { createProgram, type CliCommandHandlers } from "../../src/cli/program.js";
 
-function handlers(): CliCommandHandlers {
+type CliCommandHandlerMocks = {
+  readonly [K in keyof CliCommandHandlers]: Mock<CliCommandHandlers[K]>;
+};
+
+function handlers(): CliCommandHandlerMocks {
   return {
     plan: vi.fn(async (): Promise<void> => undefined),
     record: vi.fn(async (): Promise<void> => undefined),

@@ -41,11 +41,11 @@ export async function wsTransportFactory(
     },
     on(event, listener): void {
       const wrapped = wrapListener(event, listener);
-      wrappersFor(event).set(listener as object, wrapped);
+      wrappersFor(event).set(listener, wrapped);
       socket.on(event, wrapped);
     },
     off(event, listener): void {
-      const wrapped = wrappersFor(event).get(listener as object);
+      const wrapped = wrappersFor(event).get(listener);
       if (!wrapped) {
         return;
       }
@@ -128,7 +128,7 @@ function wrapListener<E extends keyof CdpTransportEventMap>(
     const wrapped = (): void => {
       (listener as CdpTransportEventMap["close"])();
     };
-    return wrapped as (...args: unknown[]) => void;
+    return wrapped;
   }
   const wrapped = (err: Error): void => {
     (listener as CdpTransportEventMap["error"])(err);

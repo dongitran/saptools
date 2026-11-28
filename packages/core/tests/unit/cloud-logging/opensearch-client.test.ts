@@ -54,7 +54,7 @@ describe("createOpenSearchClient", () => {
       await new Promise((resolve) => setTimeout(resolve, 5));
       return new Response(JSON.stringify({ "idx-000001": { mappings: { properties: {} } } }), { status: 200 });
     });
-    const client = createOpenSearchClient({ dashboardsEndpoint: "https://dash.example.com", username: "u", password: "p", fetchImpl: fetchImpl as unknown as typeof fetch });
+    const client = createOpenSearchClient({ dashboardsEndpoint: "https://dash.example.com", username: "u", password: "p", fetchImpl });
 
     const [a, b] = await Promise.all([client.getMapping("logs-cfsyslog-*"), client.getMapping("logs-cfsyslog-*")]);
 
@@ -68,7 +68,7 @@ describe("createOpenSearchClient", () => {
       calls += 1;
       return calls === 1 ? new Response("boom", { status: 500 }) : new Response(JSON.stringify({ ok: true }), { status: 200 });
     });
-    const client = createOpenSearchClient({ dashboardsEndpoint: "https://dash.example.com", username: "u", password: "p", fetchImpl: fetchImpl as unknown as typeof fetch });
+    const client = createOpenSearchClient({ dashboardsEndpoint: "https://dash.example.com", username: "u", password: "p", fetchImpl });
 
     await expect(client.getMapping("idx")).rejects.toThrow();
     await expect(client.getMapping("idx")).resolves.toEqual({ ok: true });
@@ -94,7 +94,7 @@ describe("createOpenSearchClient", () => {
 
   it("carries the HTTP status on the error, recognizable as an auth rejection at 401/403", async () => {
     const fetchImpl = vi.fn(async () => new Response("Unauthorized", { status: 401 }));
-    const client = createOpenSearchClient({ dashboardsEndpoint: "https://dash.example.com", username: "u", password: "p", fetchImpl: fetchImpl as unknown as typeof fetch });
+    const client = createOpenSearchClient({ dashboardsEndpoint: "https://dash.example.com", username: "u", password: "p", fetchImpl });
 
     const error: unknown = await client.search("idx", {}).catch((caught: unknown) => caught);
 
@@ -113,7 +113,7 @@ describe("createOpenSearchClient", () => {
           { status: 200 },
         ),
     );
-    const client = createOpenSearchClient({ dashboardsEndpoint: "https://dash.example.com", username: "u", password: "p", fetchImpl: fetchImpl as unknown as typeof fetch });
+    const client = createOpenSearchClient({ dashboardsEndpoint: "https://dash.example.com", username: "u", password: "p", fetchImpl });
 
     await expect(client.search("idx", {})).rejects.toThrow(/only some shards: 4 of 104 failed/);
   });
@@ -131,13 +131,13 @@ describe("createOpenSearchClient", () => {
 
   it.each([1.5, -1, 0, Number.NaN])("falls back to the default timeout rather than passing %j to AbortSignal.timeout", async (timeoutMs) => {
     const fetchImpl = vi.fn(async () => new Response(JSON.stringify({ count: 3 }), { status: 200 }));
-    const client = createOpenSearchClient({ dashboardsEndpoint: "https://dash.example.com", username: "u", password: "p", fetchImpl: fetchImpl as unknown as typeof fetch, timeoutMs });
+    const client = createOpenSearchClient({ dashboardsEndpoint: "https://dash.example.com", username: "u", password: "p", fetchImpl, timeoutMs });
     await expect(client.count("idx", {})).resolves.toBe(3);
   });
 
   it.each([2_147_483_648, 4_294_967_296])("clamps an over-large timeoutMs of %j instead of Node's silent 1ms collapse", async (timeoutMs) => {
     const fetchImpl = vi.fn(async () => new Response(JSON.stringify({ count: 9 }), { status: 200 }));
-    const client = createOpenSearchClient({ dashboardsEndpoint: "https://dash.example.com", username: "u", password: "p", fetchImpl: fetchImpl as unknown as typeof fetch, timeoutMs });
+    const client = createOpenSearchClient({ dashboardsEndpoint: "https://dash.example.com", username: "u", password: "p", fetchImpl, timeoutMs });
     await expect(client.count("idx", {})).resolves.toBe(9);
   });
 });
@@ -256,7 +256,7 @@ describe("error handling edge cases", () => {
     const fetchImpl = vi.fn(async () => {
       throw new Error("Network error");
     });
-    const client = createOpenSearchClient({ dashboardsEndpoint: "https://dash.example.com", username: "u", password: "p", fetchImpl: fetchImpl as unknown as typeof fetch });
+    const client = createOpenSearchClient({ dashboardsEndpoint: "https://dash.example.com", username: "u", password: "p", fetchImpl });
 
     await expect(client.search("idx", {})).rejects.toThrow(/Network error/);
   });
@@ -267,7 +267,7 @@ describe("error handling edge cases", () => {
       err.name = "TimeoutError";
       throw err;
     });
-    const client = createOpenSearchClient({ dashboardsEndpoint: "https://dash.example.com", username: "u", password: "p", fetchImpl: fetchImpl as unknown as typeof fetch });
+    const client = createOpenSearchClient({ dashboardsEndpoint: "https://dash.example.com", username: "u", password: "p", fetchImpl });
 
     const error: unknown = await client.search("idx", {}).catch((e: unknown) => e);
     expect((error as Error).message).toContain("timed out after");
@@ -283,21 +283,21 @@ describe("error handling edge cases", () => {
         },
       } as unknown as Response;
     });
-    const client = createOpenSearchClient({ dashboardsEndpoint: "https://dash.example.com", username: "u", password: "p", fetchImpl: fetchImpl as unknown as typeof fetch });
+    const client = createOpenSearchClient({ dashboardsEndpoint: "https://dash.example.com", username: "u", password: "p", fetchImpl });
 
     await expect(client.search("idx", {})).rejects.toThrow(/Text parse error/);
   });
 
   it("handles invalid JSON in response", async () => {
     const fetchImpl = vi.fn(async () => new Response("not json", { status: 200 }));
-    const client = createOpenSearchClient({ dashboardsEndpoint: "https://dash.example.com", username: "u", password: "p", fetchImpl: fetchImpl as unknown as typeof fetch });
+    const client = createOpenSearchClient({ dashboardsEndpoint: "https://dash.example.com", username: "u", password: "p", fetchImpl });
 
     await expect(client.search("idx", {})).rejects.toThrow(/not valid JSON/);
   });
 
   it("handles timed_out flag in response", async () => {
     const fetchImpl = vi.fn(async () => new Response(JSON.stringify({ timed_out: true, hits: { total: { value: 0 }, hits: [] } }), { status: 200 }));
-    const client = createOpenSearchClient({ dashboardsEndpoint: "https://dash.example.com", username: "u", password: "p", fetchImpl: fetchImpl as unknown as typeof fetch });
+    const client = createOpenSearchClient({ dashboardsEndpoint: "https://dash.example.com", username: "u", password: "p", fetchImpl });
 
     await expect(client.search("idx", {})).rejects.toThrow(/timed out serving/);
   });
@@ -313,7 +313,7 @@ describe("error handling edge cases", () => {
           { status: 200 },
         ),
     );
-    const client = createOpenSearchClient({ dashboardsEndpoint: "https://dash.example.com", username: "u", password: "p", fetchImpl: fetchImpl as unknown as typeof fetch });
+    const client = createOpenSearchClient({ dashboardsEndpoint: "https://dash.example.com", username: "u", password: "p", fetchImpl });
 
     await expect(client.search("idx", {})).rejects.toThrow(/only some shards: 4 of 104 failed/);
   });
@@ -332,7 +332,7 @@ describe("error handling edge cases", () => {
             { status: 200 },
           ),
       );
-      const client = createOpenSearchClient({ dashboardsEndpoint: "https://dash.example.com", username: "u", password: "p", fetchImpl: fetchImpl as unknown as typeof fetch });
+      const client = createOpenSearchClient({ dashboardsEndpoint: "https://dash.example.com", username: "u", password: "p", fetchImpl });
 
       const result = await client.search("idx", {});
       expect(result.totalHits).toBe(3);
@@ -347,7 +347,7 @@ describe("error handling edge cases", () => {
 
   it("handles count response with missing count field", async () => {
     const fetchImpl = vi.fn(async () => new Response(JSON.stringify({ other: "field" }), { status: 200 }));
-    const client = createOpenSearchClient({ dashboardsEndpoint: "https://dash.example.com", username: "u", password: "p", fetchImpl: fetchImpl as unknown as typeof fetch });
+    const client = createOpenSearchClient({ dashboardsEndpoint: "https://dash.example.com", username: "u", password: "p", fetchImpl });
 
     const result = await client.count("idx", {});
     expect(result).toBe(0);
@@ -355,7 +355,7 @@ describe("error handling edge cases", () => {
 
   it("handles empty response body", async () => {
     const fetchImpl = vi.fn(async () => new Response("", { status: 200 }));
-    const client = createOpenSearchClient({ dashboardsEndpoint: "https://dash.example.com", username: "u", password: "p", fetchImpl: fetchImpl as unknown as typeof fetch });
+    const client = createOpenSearchClient({ dashboardsEndpoint: "https://dash.example.com", username: "u", password: "p", fetchImpl });
 
     const result = await client.search("idx", {});
     expect(result.totalHits).toBe(0);
@@ -364,7 +364,7 @@ describe("error handling edge cases", () => {
 
   it("handles invalid hit without _id", async () => {
     const fetchImpl = vi.fn(async () => new Response(JSON.stringify({ hits: { total: { value: 1 }, hits: [{ _source: {} }] } }), { status: 200 }));
-    const client = createOpenSearchClient({ dashboardsEndpoint: "https://dash.example.com", username: "u", password: "p", fetchImpl: fetchImpl as unknown as typeof fetch });
+    const client = createOpenSearchClient({ dashboardsEndpoint: "https://dash.example.com", username: "u", password: "p", fetchImpl });
 
     const result = await client.search("idx", {});
     expect(result.hits.length).toBe(0);
@@ -372,7 +372,7 @@ describe("error handling edge cases", () => {
 
   it("handles invalid hit without _source", async () => {
     const fetchImpl = vi.fn(async () => new Response(JSON.stringify({ hits: { total: { value: 1 }, hits: [{ _id: "1" }] } }), { status: 200 }));
-    const client = createOpenSearchClient({ dashboardsEndpoint: "https://dash.example.com", username: "u", password: "p", fetchImpl: fetchImpl as unknown as typeof fetch });
+    const client = createOpenSearchClient({ dashboardsEndpoint: "https://dash.example.com", username: "u", password: "p", fetchImpl });
 
     const result = await client.search("idx", {});
     expect(result.hits.length).toBe(0);
@@ -389,7 +389,7 @@ describe("error handling edge cases", () => {
           { status: 200 },
         ),
     );
-    const client = createOpenSearchClient({ dashboardsEndpoint: "https://dash.example.com", username: "u", password: "p", fetchImpl: fetchImpl as unknown as typeof fetch });
+    const client = createOpenSearchClient({ dashboardsEndpoint: "https://dash.example.com", username: "u", password: "p", fetchImpl });
 
     const result = await client.search("idx", {});
     expect(result.aggregations).toEqual({ my_agg: { buckets: [] } });

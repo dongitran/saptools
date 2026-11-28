@@ -336,7 +336,7 @@ describe("captureSnapshot", () => {
         expression,
         blocked: true,
         mutationRisk: true,
-        error: expect.stringContaining("MUTATION_NOT_ALLOWED") as unknown as string,
+        error: expect.stringContaining("MUTATION_NOT_ALLOWED"),
       });
       expect(snapshot.captures[0]?.error).toContain("--allow-mutation");
     },
@@ -479,7 +479,7 @@ describe("captureSnapshot", () => {
       maxValueLength: 20,
     });
     expect(snapshot.captures[0]).toMatchObject({
-      value: expect.any(String) as unknown as string,
+      value: expect.any(String),
       truncated: true,
       originalLength: 26,
     });
