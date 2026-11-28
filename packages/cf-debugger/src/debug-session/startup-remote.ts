@@ -31,7 +31,7 @@ export interface RemoteSignalInputs {
   readonly options: StartDebuggerOptions;
   readonly target: ResolvedNodeTarget;
   readonly context: CfExecContext;
-  /** The CF API endpoint of this session, named next to copy-paste remediation commands. */
+  /** The CF API endpoint of this session, selected by copy-paste remediation commands. */
   readonly apiEndpoint: string;
   readonly transition: Transition;
   readonly emit: StatusEmitter;
@@ -99,10 +99,11 @@ async function executeRemoteSignal(inputs: RemoteSignalInputs): Promise<SignalRe
 }
 
 function inTarget(inputs: RemoteSignalInputs, command: string): string {
-  // cf-debugger uses its own CF_HOME, so the user's shell may target another org, space, or API.
+  // cf-debugger uses its own CF_HOME, so the user's shell may be on another API, org, or space.
+  // `cf api` alone logs the CLI out, so `cf login -a` selects all three before the command runs.
   const { org, space } = inputs.options;
-  return `\`cf target -o ${shellWord(org)} -s ${shellWord(space)} && ${command}\` ` +
-    `(API endpoint ${inputs.apiEndpoint})`;
+  return `\`cf login -a ${shellWord(inputs.apiEndpoint)} -o ${shellWord(org)} -s ${shellWord(space)} ` +
+    `&& ${command}\``;
 }
 
 function enableAndRestartCommand(inputs: RemoteSignalInputs): string {

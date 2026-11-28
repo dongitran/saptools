@@ -150,11 +150,11 @@ cf-inspector snapshot \
 ### `SSH is disabled for <app>` (`SSH_NOT_ENABLED`)
 
 The tunnel needs SSH. It is usually off per app while the space still allows it, and you may
-enable it yourself, so enable it and restart in the app's own org and space (the message prints
-this command with the right target):
+enable it yourself, so enable it and restart on the app's own API, org, and space (the message
+prints this command with the right target):
 
 ```bash
-cf target -o <org> -s <space> && cf enable-ssh <app> && cf restart <app>
+cf login -a <api> -o <org> -s <space> && cf enable-ssh <app> && cf restart <app>
 ```
 
 If the error is `SSH_POLICY_DISABLED` instead, a space or platform policy blocks SSH: do not

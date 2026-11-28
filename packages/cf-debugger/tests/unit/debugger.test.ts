@@ -920,8 +920,8 @@ describe("startDebugger orchestration", () => {
       await expect(startDebugger(withCredentials())).rejects.toMatchObject({
         code: "SSH_NOT_ENABLED",
         message: expect.stringContaining(
-          "`cf target -o org-a -s dev && cf enable-ssh demo-app && cf restart demo-app` " +
-            "(API endpoint https://api.example.com)",
+          "`cf login -a https://api.example.com -o org-a -s dev && cf enable-ssh demo-app && " +
+            "cf restart demo-app`",
         ),
       });
 
@@ -929,7 +929,7 @@ describe("startDebugger orchestration", () => {
       await expect(startDebugger(withCredentials())).rejects.toMatchObject({
         code: "SSH_STATE_UNKNOWN",
         message: expect.stringContaining(
-          "`cf target -o org-a -s dev && cf space-ssh-allowed dev` (API endpoint https://api.example.com)",
+          "`cf login -a https://api.example.com -o org-a -s dev && cf space-ssh-allowed dev`",
         ),
       });
     });
@@ -946,7 +946,7 @@ describe("startDebugger orchestration", () => {
       await expect(startDebugger(withCredentials({ space: "team space" }))).rejects.toMatchObject({
         code: "SSH_POLICY_DISABLED",
         message: expect.stringContaining(
-          "`cf target -o org-a -s 'team space' && cf allow-space-ssh 'team space'`",
+          "`cf login -a https://api.example.com -o org-a -s 'team space' && cf allow-space-ssh 'team space'`",
         ),
       });
     });

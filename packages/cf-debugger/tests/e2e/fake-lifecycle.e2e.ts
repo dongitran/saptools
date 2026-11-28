@@ -747,8 +747,9 @@ test("User must explicitly permit SSH enable and restart, and sees disabled app 
     expect(result.stderr).toContain("SSH_NOT_ENABLED");
     expect(result.stderr).not.toContain("SSH_PERMISSION_DENIED");
     expect(result.stderr).toContain("--allow-ssh-enable-restart");
+    expect(result.stderr).toContain("`cf login -a https://");
     expect(result.stderr).toContain(
-      "cf target -o org-a -s dev && cf enable-ssh demo-app && cf restart demo-app",
+      " -o org-a -s dev && cf enable-ssh demo-app && cf restart demo-app`",
     );
     const commands = await readFakeCommands(homeDir);
     expect(commands).toContain("ssh-enabled demo-app");

@@ -153,9 +153,10 @@ then checks the restart permission:
 | Disabled for the app itself | `SSH_NOT_ENABLED` with the opt-in hint, or the guarded enable and restart |
 
 Copy-paste commands in these messages start with
-`cf target -o <org> -s <space> &&` and name the session's API endpoint,
-because cf-debugger uses its own `CF_HOME` and your shell may target another
-landscape. Only Space Developers and admins may change an app's SSH feature
+`cf login -a <api> -o <org> -s <space> &&` for the session's API endpoint,
+because cf-debugger uses its own `CF_HOME` and your shell may be logged in to
+another landscape (`cf api` alone would log the CLI out, so one `cf login`
+selects the API, org, and space before the command runs). Only Space Developers and admins may change an app's SSH feature
 (Space Supporters may restart apps but not enable SSH), so a user without SSH
 access is stopped at `cf enable-ssh` before any restart. If the confirming
 probe fails after `cf enable-ssh`, startup fails with `SSH_STATE_UNKNOWN`

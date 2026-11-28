@@ -22,10 +22,10 @@
   now run only when `cf ssh-enabled` names the app itself as the disabling layer, which CF CLI v7+
   does. A probe that names no layer, such as CF CLI v6 output, now fails as `SSH_STATE_UNKNOWN` with
   the manual commands instead of enabling SSH, because it cannot rule out a space or platform policy.
-- **Copy-paste remediation commands name their target.** They start with
-  `cf target -o <org> -s <space> &&`, name the session's API endpoint, and shell-quote names that
-  need it, because cf-debugger works in its own `CF_HOME` and the user's shell may target a
-  different landscape. Refusals no longer suggest `--allow-ssh-enable-restart` when
+- **Copy-paste remediation commands select their target.** They start with
+  `cf login -a <api> -o <org> -s <space> &&` for the session's API endpoint and shell-quote names
+  that need it, because cf-debugger works in its own `CF_HOME` and the user's shell may be logged
+  in to a different landscape. Refusals no longer suggest `--allow-ssh-enable-restart` when
   `CF_DEBUGGER_ALLOW_RESTART=0` or `--node-pid` would block it anyway.
 - **Faster startup.** The app existence check runs `cf app <app> --guid`, one lookup instead of the
   full health summary; in one measurement against a remote landscape this saved about 2.4 seconds
