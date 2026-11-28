@@ -35,6 +35,8 @@
   this inspector stays open until the instance restarts, and suggests `--inspect-port`.
 - Startup timeouts during remote signalling and tunnel startup now name the configured duration,
   like CF command timeouts.
+- `TUNNEL_NOT_READY` names the local-bind budget it actually waited for. A short `--timeout` leaves
+  a sub-second share for the bind (250 ms with `--timeout 1`), which was previously rounded to `0s`.
 - Live E2E discovery passes `cf auth` credentials through the environment instead of argv. Pinned
   `CF_DEBUGGER_E2E_REGION`/`ORG`/`SPACE`/`APPS` targets no longer fall back to scanning other
   regions, orgs, and spaces; setting only some of them, or failing to log in with them, fails

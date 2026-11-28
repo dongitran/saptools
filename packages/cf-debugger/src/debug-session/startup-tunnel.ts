@@ -151,6 +151,14 @@ function createReadyWindow(timeoutMs: number): ReadyWindow {
   };
 }
 
+// A short --timeout leaves the local bind a sub-second share of the window; rounding that to whole
+// seconds would report "0s".
+function bindBudgetLabel(timeoutMs: number): string {
+  return timeoutMs < 1_000
+    ? `${timeoutMs.toString()}ms`
+    : `${Math.round(timeoutMs / 1_000).toString()}s`;
+}
+
 function remainingWindowMs(window: ReadyWindow): number {
   return Math.max(0, window.deadlineAt - Date.now());
 }
@@ -226,7 +234,7 @@ async function waitForLocalTunnel(
   throw new CfDebuggerError(
     "TUNNEL_NOT_READY",
     `SSH tunnel on local port ${inputs.session.localPort.toString()} did not bind within ` +
-      `${Math.round(timeoutMs / 1000).toString()}s.`,
+      `${bindBudgetLabel(timeoutMs)}.`,
     diagnosticsStderr(child),
   );
 }
