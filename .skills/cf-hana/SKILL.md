@@ -34,7 +34,7 @@ cf-hana ping app-demo --read-only
 For user-provided SQL:
 
 - Run `SELECT` or `WITH` with `--read-only`; add `--save` for a reusable ref or
-  choose `--format <value>` for lossless stdout, but do not combine them.
+  choose `--format <value>` for full values on stdout, but do not combine them.
 - Pass values with repeated `--param <value>` for `?` placeholders. Each value is
   checked against its placeholder's type: integer placeholders need whole numbers,
   and a `BOOLEAN` placeholder takes `true`/`false`.
@@ -115,7 +115,7 @@ Key options:
 - `--limit <n>`: request more than the default 100 rows for bare reads.
 - `--cell-limit <n>`: change visible cell length for compact CSV.
 - `--no-auto-save`: do not retain exact rows when compact output truncates cells.
-- `--format table|json|json-compact|csv`: request lossless query output or catalog formats.
+- `--format table|json|json-compact|csv`: request full-value query output or catalog formats (only `json` keeps `NULL` apart from empty text).
 - `--result-ttl-minutes <n>`: change explicit or automatic saved-result expiry.
 - `--read-only`: block every write, and reads that change state (`FOR UPDATE`,
   `FOR SHARE LOCK`, `NEXTVAL`, `SELECT ... INTO`). A read must start with `SELECT` or `WITH`.

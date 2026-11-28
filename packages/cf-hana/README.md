@@ -35,8 +35,9 @@ password re-authentication.
   `DELETE` statements preserve pre-image rows before the write runs.
 - **Compact CLI results** — CLI `SELECT`/`WITH` output is compact CSV with
   bounded cells; truncated exact values are retained automatically for follow-up inspection.
-- **Lossless CLI formats** — `query --format table|json|json-compact|csv`
-  provides exact cell values without changing the compact-CSV default.
+- **Full-value CLI formats** — `query --format table|json|json-compact|csv`
+  prints every cell in full without changing the compact-CSV default; `json` is the
+  lossless one.
 - **Safety guard** — opt-in read-only mode and a destructive-statement guard
   (blocks destructive DDL, unscoped `UPDATE`/`DELETE`, and unconditional matched deletes).
 - **Typed results** — `query<TRow>()` returns typed rows.
@@ -153,7 +154,8 @@ and the note says so.
 Statements that `--read-only`, the destructive-statement guard, the `?` parameter
 count, or the write-backup planner would refuse are rejected before any Cloud Foundry
 lookup or database session, in that order, so a write under `--read-only` is refused
-as a write whatever its parameters. Empty SQL, a blank schema argument, and
+as a write whatever its parameters; a statement the guard cannot classify gets the
+write-backup planner's more specific reason. Empty SQL, a blank schema argument, and
 `--binding ""` are refused the same way. SQL that starts with a `--` comment must come
 after a `--` argument (`cf-hana query app-demo --read-only -- "-- note ..."`), because
 the argument parser reads a leading `--` as an option.
@@ -347,8 +349,9 @@ programmatic checks: `selectorSource`, `regionConfirmed`,
 and `availableBindings` (`{ index, name?, schema }` for every binding). Library
 connections remain silent; only the CLI writes the resolved-target notice to stderr.
 Parameter values are checked against their placeholder types the same way as for the
-CLI; a `Date` is bound as UTC text (the date for `DATE`, the time for `TIME`, the ISO
-timestamp otherwise). A column renamed because its name repeats carries the reported
+CLI; for `DATE`, `TIME`, `TIMESTAMP` and text placeholders a `Date` is bound as UTC
+text (the date, the time, or the ISO timestamp), so pass `YYYY-MM-DD` text for a
+calendar date: a local-midnight `Date` can fall on the previous day in UTC. A column renamed because its name repeats carries the reported
 name in `QueryResultColumn.sourceName`. `CLOB`/`NCLOB` values arrive as UTF-8 `Buffer`s.
 In `selectFrom`, `count`, `update` and `deleteFrom` filters, a `null` value matches
 with `IS NULL`; `limit` and `offset` must be non-negative whole numbers, and `offset`
@@ -378,7 +381,7 @@ snapshots or `~/.saptools/cf-db-bindings.json`.
   authenticates with `SAP_EMAIL` / `SAP_PASSWORD` (or the programmatic `email` /
   `password` options), targets the current org/space, and reads `cf env`. That
   temporary `CF_HOME` is removed when the command ends, also when it is stopped
-  with SIGINT, SIGTERM or SIGHUP.
+  with SIGINT, SIGTERM or SIGHUP or exits early.
 - Explicit `region/org/space/app` selectors always use isolated live
   authentication. Region keys support current SAP CF technical keys, including
   indexed regions such as `eu10-005`, `eu20-001`, `us10-002`, and China
@@ -465,8 +468,9 @@ mode `0600`.
 - **Destructive guard** blocks `DROP` / `TRUNCATE` / `ALTER` and `UPDATE` / `DELETE`
   without a top-level `WHERE`, plus unconditional matched `MERGE DELETE`, unless
   `allowDestructive` / `--allow-destructive` is set. It also blocks statements whose
-  writes it cannot see or back up: `CALL`, an anonymous `DO BEGIN ... END` block, and
-  an ODBC escape such as `{call P()}`.
+  writes it cannot see or back up: `CALL`, an anonymous `DO BEGIN ... END` block (also
+  inside a chain of routine definitions), an ODBC escape such as `{call P()}`, and a
+  statement without a leading keyword, apart from a parenthesized `SELECT`/`WITH`.
 - **Single statement per call** is an enforced, guarded property: a SQL
   argument containing more than one genuine top-level statement (separated
   by a real, non-quoted, non-commented `;`) is refused unconditionally — not
@@ -545,10 +549,12 @@ an AI agent running several queries back to back) — instead of re-negotiating
 SSH on every single command. State lives at `~/.saptools/cf-hana/tunnel/`
 (mode `0700`/`0600`, no credentials); the tunnel process carries neither
 `SAP_EMAIL` nor `SAP_PASSWORD`. Before a recorded tunnel process is stopped, its
-command line must still be that `cf ssh ... -L <port>:` forward, so a pid reused
-after a reboot is never signalled. A tunnel whose record is dropped because it
-expired, stopped answering, or failed a connection is stopped with it, and an
-unreadable record is taken over after a two-second grace period. A cached tunnel is closed immediately,
+command line (from `/proc`, `ps`, or Win32_Process on Windows) must still be that
+`cf ssh ... -L <port>:` forward, so a pid reused after a reboot is never signalled.
+A tunnel whose record is dropped because it expired, stopped answering, or failed a
+connection is stopped with it, except when only a caller-shortened timeout ran out
+through it; a record file that is not JSON at all is taken over after a two-second
+grace period. A cached tunnel is closed immediately,
 regardless of its remaining lifetime, the moment a later invocation targets a
 different Cloud Foundry org — a different client's landscape never keeps an
 unattended live SSH path open just because its keepalive has not lapsed.

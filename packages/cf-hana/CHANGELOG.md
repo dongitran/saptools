@@ -4,8 +4,22 @@
 
 ## 0.9.0
 
-Every item below was found by testing the published 0.8.0 package against a live SAP HANA Cloud 4.00
-database, read-only, and was reproduced before it was fixed.
+Every item below was found by testing the published 0.8.0 package, most of them against a live SAP
+HANA Cloud 4.00 database (read-only), and was reproduced before it was fixed.
+
+### Upgrade notes
+
+- With same-named result columns, `row.ID` now holds the first column's value (it held the last
+  one); later columns are `ID_2`, `ID_3`, ...
+- `CLOB`/`NCLOB` buffers are now UTF-8. Code that decoded them as CESU-8 itself should decode them
+  as UTF-8.
+- `selectFrom`, `count`, `update` and `deleteFrom` with a `null` filter value now match the rows where
+  that column is NULL; they matched none.
+- Integer parameters must be whole-number text: `""`, `"0x10"`, `"1e3"` and `"5.0"` are refused.
+- `--read-only` refuses `FOR UPDATE`, `FOR SHARE LOCK`, `NEXTVAL` and `SELECT ... INTO`. `DO` blocks,
+  ODBC escapes and statements without a leading keyword need `--allow-destructive`.
+- When the reader of its output goes away, a command now carries on without its output and exits with
+  its real code; it exited 0 at the first failed write.
 
 ### Security
 
@@ -18,16 +32,19 @@ database, read-only, and was reproduced before it was fixed.
   `FOR SHARE LOCK`, which take row locks, `<sequence>.NEXTVAL`, which advances a sequence, and
   `SELECT ... INTO`, which writes its result.
 - The destructive-statement guard covers statements whose writes it cannot see. An anonymous
-  `DO BEGIN ... END` block ran whatever it contained without the guard or a pre-write backup, and an
-  ODBC escape such as `{call P()}` avoided the rule for `CALL`; both now need `--allow-destructive`,
-  like `CALL`.
+  `DO BEGIN ... END` block ran whatever it contained without the guard or a pre-write backup, an ODBC
+  escape such as `{call P()}` avoided the rule for `CALL`, and a statement without a leading keyword
+  (a leading `;`, a character the scanner does not read as whitespace) passed as harmless. These, and
+  a routine-definition chain that also runs a `DO` block, now need `--allow-destructive`, like `CALL`.
 - An interrupted run (Ctrl-C, a tool timeout) no longer leaves a temporary CF_HOME holding live CF
-  access and refresh tokens, a tunnel log directory, or a `cf ssh` forward that was still starting.
-  They are removed or stopped on SIGINT, SIGTERM or SIGHUP, and the signal is then raised again.
+  access and refresh tokens, a tunnel log directory, or a `cf ssh` forward that was not yet recorded.
+  They are removed or stopped when the process exits, and on SIGINT, SIGTERM or SIGHUP unless the host
+  program handles that signal itself, in which case the signal is then raised again.
 - The SSH tunnel process no longer inherits `SAP_EMAIL` and `SAP_PASSWORD`.
-- A recorded tunnel pid is signalled only while its command line still is that tunnel's
-  `cf ssh ... -L <port>:...`. Tunnel records survive reboots, and the pid of an expired record could
-  belong to an unrelated process, which was sent SIGTERM.
+- A recorded tunnel pid is signalled only while its command line (from `/proc`, `ps`, or
+  Win32_Process on Windows) still is that tunnel's `cf ssh ... -L <port>:...`. Tunnel records survive
+  reboots, and the pid of an expired record could belong to an unrelated process, which was sent
+  SIGTERM.
 
 ### Fixed
 
@@ -45,21 +62,22 @@ database, read-only, and was reproduced before it was fixed.
   and `false`, which failed with `Wrong input for TINYINT type`.
 - A connection lost during a statement (a refreshed or expired tunnel, a network drop) crashed the
   CLI with a stack trace from inside hdb, or left it hanging until Node exited with code 13 and no
-  message. Running statements now fail with a connection error, later ones fail at once, and anything
-  hdb still throws is reported in one line with exit code 1.
+  message. Running statements now fail with a `CONNECTION` error (also when hdb reports the socket
+  failure itself), later ones fail at once, and anything hdb still throws is reported in one line with
+  exit code 1.
 - `result show --length` and `result search --length` cut every printed field, so the type, length,
   offset and path came out truncated, and a binary window lost bytes. Only the value is limited now,
   in characters for text and in bytes for binary cells.
 - Piping output into a reader that stops early (`cf-hana query ... | head`) crashed with an EPIPE
-  stack trace; the CLI now exits quietly with code 0.
+  stack trace; the command now carries on without its output and exits with its real code.
 - The insufficient-privilege hint suggested the first other binding of the app whether or not it
   could read the schema. It now names the binding that uses the schema (or says that none does), and
   explains that `--role hdi` connects as the HDI design-time user, which usually cannot read the
   container's objects; empty `tables`/`columns` listings under `--role hdi` say the same.
-- An unreadable tunnel record (an interrupted write, a full disk, an unknown record format) blocked the
-  SSH tunnel for that host for good; it is now taken over after a 2-second grace period. A cached
-  tunnel whose record is dropped (expired, unanswered, or failing to connect) is now stopped instead
-  of running on untracked.
+- A tunnel record file that is not JSON at all (an interrupted write, a full disk) blocked the SSH
+  tunnel for that host for good; it is now taken over after a 2-second grace period. A cached tunnel
+  whose record is dropped (expired, unanswered, or failing to connect) is now stopped instead of
+  running on untracked, but one is kept when only a caller-shortened timeout ran out through it.
 - `result search` stopped at its default of 20 matches without saying so; it now notes on stderr when
   `--limit` hid matches. `result show` notes when it printed only part of a value, and the compaction
   hint points at `result export` for exact values rather than presenting `result show` as exact.
@@ -67,19 +85,22 @@ database, read-only, and was reproduced before it was fixed.
   statement timeout; it is now refused.
 - The automatic row cap appended its `LIMIT` after a trailing `WITH PARAMETERS (...)` clause, which
   HANA rejects; the `LIMIT` now goes before it, as before `WITH HINT(...)`.
-- A connect timeout left the HANA login running in the background: it completed, stayed open as an
-  idle session, and kept a library process alive. A login that finishes after the timeout is now
-  closed at once.
+- A connect timeout left the connection attempt running in the background: a pending TCP connect
+  kept the process alive until the operating system gave up (the CLI hung after a tunnel fallback had
+  already printed its result), and a login that completed stayed open as an idle session. The pending
+  attempt is now dropped, and a login that still finishes after the timeout is closed at once.
 - A statement timeout waited for the statement before closing the connection, so the statement kept
   running on the server. The connection is now dropped at once through the new optional
-  `DriverConnection.destroy()`, which the hdb driver implements.
+  `DriverConnection.destroy()`, which the hdb driver implements and which fails the running
+  statement.
 - `selectFrom`, `count`, `update` and `deleteFrom` filtered a `null` value with `= NULL`, which never
   matches; they now use `IS NULL`. `buildSelect` (and `selectFrom`) wrote `limit` and `offset` into the
   SQL text unchecked, so a string `limit` went in verbatim; both now take non-negative whole numbers
   only, and `offset` needs a `limit`, as in HANA.
-- `Date` parameters, although a declared `SqlParam`, always failed with `Wrong input for TIMESTAMP
-  type`. They are bound as UTC text: the date for a `DATE` placeholder, the time for `TIME`, and the
-  full ISO timestamp otherwise.
+- `Date` parameters, although a declared `SqlParam`, failed on a `TIMESTAMP` placeholder with `Wrong
+  input for TIMESTAMP type`. For `DATE`, `TIME`, `TIMESTAMP` and text placeholders they are now bound
+  as UTC text (the date, the time, or the full ISO timestamp), for the years 0001 to 9999; a numeric
+  placeholder still gets the `Date` itself.
 - One HANA binding without a field another binding does not need (`hdi_user` on a plain schema
   binding, for example) made every binding of the app unusable. Only the selected binding is checked
   now, for what its role needs, and the error names the missing field.
@@ -88,8 +109,8 @@ database, read-only, and was reproduced before it was fixed.
 
 ### Changed
 
-- Under `--read-only` a write is refused as a write before its parameter count is checked, and `CALL`
-  is refused as a non-read. The parameter count of a `WITH`-prefixed write counts the `WITH` clause's
+- The CLI refuses a write under `--read-only` as a write before it checks the parameter count, and
+  `CALL` as a non-read. The parameter count of a `WITH`-prefixed write counts the `WITH` clause's
   placeholders too. A statement the guard cannot classify still gets the write-backup planner's reason.
 - Empty or comment-only SQL, a blank schema argument to `tables`, and `--binding ""` fail locally.
 - The ambiguous-binding error and `info` list every binding as `index name (schema S)`. The client
