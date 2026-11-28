@@ -330,7 +330,8 @@ export class CdpClient {
     };
   }
 
-  public dispose(): void {
+  /** Closes the connection; pending requests and waits fail with `reason`. */
+  public dispose(reason?: CfInspectorError): void {
     if (this.closed) {
       return;
     }
@@ -342,7 +343,7 @@ export class CdpClient {
     } catch {
       // best-effort
     }
-    this.markClosed(new CfInspectorError("INSPECTOR_CONNECTION_FAILED", "Connection disposed"));
+    this.markClosed(reason ?? new CfInspectorError("INSPECTOR_CONNECTION_FAILED", "Connection disposed"));
   }
 
   public get isClosed(): boolean {

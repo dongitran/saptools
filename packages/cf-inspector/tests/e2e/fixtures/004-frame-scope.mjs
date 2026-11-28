@@ -6,6 +6,8 @@
 // again immediately after a resume unless its breakpoint is already gone.
 // FRAME_SCOPE_THROW makes every call throw and catch an error.
 // `shadowedGlobal` runs once per tick, in a frame with a local `globalThis`.
+// A stdin line containing "exit-now" makes the process exit, as an app does on
+// a restart; Node then waits for attached debugger clients to disconnect.
 
 class Responder {
   constructor() {
@@ -53,6 +55,9 @@ setInterval(() => {
 }, 100);
 
 process.stdin.on('data', (chunk) => {
+  if (chunk.toString().includes('exit-now')) {
+    process.exit(0);
+  }
   process.stdout.write(chunk);
 });
 

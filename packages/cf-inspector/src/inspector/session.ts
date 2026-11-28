@@ -4,7 +4,7 @@ import { CdpClient, createNodeWorkerClient } from "../cdp/client.js";
 import { CfInspectorError } from "../types.js";
 import type { InspectorConnectOptions, PauseEvent, ScriptInfo } from "../types.js";
 
-import { asString, toPauseEvent, toScriptInfo } from "./conversions.js";
+import { asString, isRecord, toPauseEvent, toScriptInfo } from "./conversions.js";
 import { discoverInspectorTargets } from "./discovery.js";
 import type { InspectorTarget } from "./discovery.js";
 import type {
@@ -595,6 +595,7 @@ async function initSession(
   if (enableDomains) {
     registerScriptTracking(client, scripts);
     registerPauseTracking(client, scripts, pauseBuffer, pauseWaitGate, debuggerState);
+    registerExitTracking(client);
     // Independent domains: sent together to save a round trip. Debugger.enable
     // answers after one scriptParsed per loaded script; a large app sends many
     // megabytes, so the request times out only once that stream stalls.
@@ -613,6 +614,36 @@ async function initSession(
     { scripts, pauseBuffer, pauseWaitGate, debuggerState },
     enableDomains,
   );
+}
+
+/**
+ * Closes the connection once the isolate's default context is destroyed,
+ * which is the process or worker exiting. Node then waits for every attached
+ * client to disconnect before it lets the process end, so staying connected
+ * would hold a stopping app, such as one being restarted, until the command
+ * itself ended.
+ */
+function registerExitTracking(client: CdpClient): void {
+  const defaultContexts = new Set<number>();
+  client.on("Runtime.executionContextCreated", (raw) => {
+    const context = isRecord(raw) ? raw["context"] : undefined;
+    if (!isRecord(context) || typeof context["id"] !== "number") {
+      return;
+    }
+    const auxData = context["auxData"];
+    if (isRecord(auxData) && auxData["isDefault"] === true) {
+      defaultContexts.add(context["id"]);
+    }
+  });
+  client.on("Runtime.executionContextDestroyed", (raw) => {
+    const contextId = isRecord(raw) ? raw["executionContextId"] : undefined;
+    if (typeof contextId === "number" && defaultContexts.has(contextId)) {
+      client.dispose(new CfInspectorError(
+        "INSPECTOR_CONNECTION_FAILED",
+        "The target is exiting; the inspector connection was closed so that it can",
+      ));
+    }
+  });
 }
 
 function registerScriptTracking(client: CdpClient, scripts: Map<string, ScriptInfo>): void {

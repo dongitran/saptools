@@ -528,6 +528,31 @@ describe("CdpClient progress events", () => {
     }
   });
 
+  it("closes the connection when the target's default context goes away, and not for a vm context", async () => {
+    const { client, transport } = await connect();
+    const target = {
+      description: "node.js instance",
+      id: "target-1",
+      type: "node",
+      title: "fixture",
+      url: "file:///app.js",
+      webSocketDebuggerUrl: "ws://test",
+    };
+    const setup = sessionInternals.initSession(client, target, { kind: "main" });
+    for (const message of transport.sent.map((raw) => JSON.parse(raw) as { id: number })) {
+      transport.receive({ id: message.id, result: {} });
+    }
+    await setup;
+    transport.receive({ method: "Runtime.executionContextCreated", params: { context: { id: 1, auxData: { isDefault: true } } } });
+    transport.receive({ method: "Runtime.executionContextCreated", params: { context: { id: 2, auxData: { isDefault: false } } } });
+    transport.receive({ method: "Runtime.executionContextDestroyed", params: { executionContextId: 2 } });
+    expect(client.isClosed).toBe(false);
+    const pending = client.send("Debugger.resume");
+    transport.receive({ method: "Runtime.executionContextDestroyed", params: { executionContextId: 1 } });
+    expect(client.isClosed).toBe(true);
+    await expect(pending).rejects.toThrow("The target is exiting");
+  });
+
   it("asks V8 to skip all pauses before it enables the Debugger domain", async () => {
     const { client, transport } = await connect();
     const target = {
