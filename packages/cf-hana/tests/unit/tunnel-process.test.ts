@@ -10,6 +10,7 @@ import * as cf from "../../src/cf.js";
 import { CfHanaError, CredentialsNotFoundError } from "../../src/errors.js";
 import {
   allocateLocalPort,
+  isRecordedTunnelProcess,
   killTunnelProcess,
   probeLocalPort,
   spawnTunnel,
@@ -34,6 +35,7 @@ class FakeChild extends EventEmitter implements TunnelChildProcess {
 interface FakeSpawnCall {
   readonly command: string;
   readonly args: readonly string[];
+  readonly env: NodeJS.ProcessEnv;
 }
 
 function fakeSpawnProcess(child: TunnelChildProcess): {
@@ -41,8 +43,8 @@ function fakeSpawnProcess(child: TunnelChildProcess): {
   readonly calls: FakeSpawnCall[];
 } {
   const calls: FakeSpawnCall[] = [];
-  const spawnProcess: SpawnTunnelProcessFn = (command, args) => {
-    calls.push({ command, args: [...args] });
+  const spawnProcess: SpawnTunnelProcessFn = (command, args, options) => {
+    calls.push({ command, args: [...args], env: options.env });
     return child;
   };
   return { spawnProcess, calls };
@@ -62,6 +64,26 @@ describe("allocateLocalPort", () => {
     const port = await allocateLocalPort();
     expect(Number.isInteger(port)).toBe(true);
     expect(port).toBeGreaterThan(0);
+  });
+});
+
+describe("isRecordedTunnelProcess", () => {
+  it("recognizes a running cf ssh forward by its local port and rejects anything else", async () => {
+    const { spawn } = await import("node:child_process");
+    const child = spawn(
+      process.execPath,
+      ["-e", "setTimeout(() => undefined, 10000)", "ssh", "target-app", "-L", "45678:hana.example.internal:443"],
+      { stdio: "ignore" },
+    );
+    try {
+      const pid = child.pid ?? -1;
+      expect(isRecordedTunnelProcess(pid, 45_678)).toBe(true);
+      expect(isRecordedTunnelProcess(pid, 45_679)).toBe(false);
+      expect(isRecordedTunnelProcess(process.pid, 45_678)).toBe(false);
+      expect(isRecordedTunnelProcess(2_147_483_646, 45_678)).toBe(false);
+    } finally {
+      child.kill();
+    }
   });
 });
 
@@ -99,6 +121,26 @@ describe("spawnTunnel", () => {
     expect(calls[0]?.args[2]).toBe("-L");
     expect(calls[0]?.args[3]).toMatch(/^\d+:hana\.example\.internal:443$/);
     expect(calls[0]?.args.slice(4)).toEqual(["-c", "sleep 1200"]);
+  });
+
+  it("keeps the SAP credentials out of the long-lived tunnel process environment", async () => {
+    vi.stubEnv("SAP_EMAIL", "user@example.com");
+    vi.stubEnv("SAP_PASSWORD", "secret-value");
+    try {
+      const child = new FakeChild(4242);
+      const { spawnProcess, calls } = fakeSpawnProcess(child);
+
+      await spawnTunnel(
+        { ...BASE_PARAMS, cfHome: "/tmp/scoped-cf-home", deadline: Date.now() + 10_000 },
+        { spawnProcess, probePort: () => Promise.resolve(true) },
+      );
+
+      expect(calls[0]?.env).not.toHaveProperty("SAP_EMAIL");
+      expect(calls[0]?.env).not.toHaveProperty("SAP_PASSWORD");
+      expect(calls[0]?.env["CF_HOME"]).toBe("/tmp/scoped-cf-home");
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("unrefs the child once the tunnel is confirmed ready", async () => {

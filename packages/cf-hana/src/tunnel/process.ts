@@ -1,4 +1,5 @@
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { mkdtemp, open, readFile, rm } from "node:fs/promises";
 import { connect as netConnect, createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -123,6 +124,36 @@ export function probeLocalPort(
       finish(false);
     });
   });
+}
+
+function processCommandLine(pid: number): string | undefined {
+  try {
+    return readFileSync(`/proc/${String(pid)}/cmdline`, "utf8").split("\0").join(" ");
+  } catch {
+    // No procfs here (macOS) or no such process: ask ps instead.
+  }
+  try {
+    return execFileSync("ps", ["-p", String(pid), "-o", "command="], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Whether `pid` is still the `cf ssh ... -L <localPort>:...` forward that a
+ * tunnel record names. Records outlive reboots, so before a recorded pid is
+ * signalled its command line must match; an unreadable one never does.
+ */
+export function isRecordedTunnelProcess(pid: number, localPort: number): boolean {
+  const commandLine = processCommandLine(pid);
+  return (
+    commandLine !== undefined &&
+    ` ${commandLine} `.includes(" ssh ") &&
+    commandLine.includes(`-L ${String(localPort)}:`)
+  );
 }
 
 /** Best-effort termination of an abandoned candidate's tunnel process. */
@@ -311,6 +342,10 @@ export async function spawnTunnel(
   ];
   const env: NodeJS.ProcessEnv =
     params.cfHome === undefined ? { ...process.env } : { ...process.env, CF_HOME: params.cfHome };
+  // The forward outlives this invocation by up to the keepalive. It runs on
+  // the CF session alone, so it must not carry the SAP login with it.
+  delete env["SAP_EMAIL"];
+  delete env["SAP_PASSWORD"];
   const openCapture = deps.openStderrCapture ?? openStderrCapture;
   const capture = await openCapture();
   const stdio: SpawnTunnelStdio = capture === undefined ? "ignore" : ["ignore", "ignore", capture.fd];

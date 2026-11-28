@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, readdir } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -36,6 +36,20 @@ function portOpen(): Promise<boolean> {
 }
 function portClosed(): Promise<boolean> {
   return Promise.resolve(false);
+}
+function isOurTunnel(): boolean {
+  return true;
+}
+
+/** An unreadable record, as an interrupted write or an unknown format leaves it. */
+async function writeUnreadableRecord(root: string, ageMs: number): Promise<string> {
+  const directory = join(root, "cf-hana", "tunnel");
+  await mkdir(directory, { recursive: true });
+  const path = join(directory, `${tunnelCacheKey(HOST)}.json`);
+  await writeFile(path, "");
+  const at = new Date(Date.now() - ageMs);
+  await utimes(path, at, at);
+  return path;
 }
 
 describe("tunnel cache: write/read round-trip", () => {
@@ -176,6 +190,30 @@ describe("claimEstablishing concurrency", () => {
   });
 });
 
+describe("claimEstablishing with an unreadable record", () => {
+  it("takes over a record that an interrupted write or an unknown format left unreadable", async () => {
+    const root = await tempRoot();
+    await writeUnreadableRecord(root, 60_000);
+
+    await expect(claimEstablishing(HOST, 222, ORG_A, { saptoolsRoot: root })).resolves.toEqual({
+      outcome: "claimed",
+    });
+    await expect(readTunnelCacheEntry(HOST, { saptoolsRoot: root })).resolves.toMatchObject({
+      status: "establishing",
+      ownerPid: 222,
+    });
+  });
+
+  it("waits on an unreadable record that another process may still be writing", async () => {
+    const root = await tempRoot();
+    await writeUnreadableRecord(root, 0);
+
+    await expect(claimEstablishing(HOST, 222, ORG_A, { saptoolsRoot: root })).resolves.toEqual({
+      outcome: "wait",
+    });
+  });
+});
+
 describe("claimEstablishing staleness (pid-liveness checked before age)", () => {
   it("takes over a marker immediately when its owner pid is dead, even if it is not yet age-stale", async () => {
     const root = await tempRoot();
@@ -301,6 +339,7 @@ describe("reapStaleAndCrossOrgTunnels", () => {
     await reapStaleAndCrossOrgTunnels(ORG_B, {
       saptoolsRoot: root,
       isProcessAlive: alwaysAlive,
+      isTunnelProcess: isOurTunnel,
       probePort: portOpen,
       killProcess,
     });
@@ -325,10 +364,62 @@ describe("reapStaleAndCrossOrgTunnels", () => {
     );
     const killProcess = vi.fn();
 
-    await reapStaleAndCrossOrgTunnels(ORG_A, { saptoolsRoot: root, isProcessAlive: alwaysAlive, killProcess });
+    await reapStaleAndCrossOrgTunnels(ORG_A, {
+      saptoolsRoot: root,
+      isProcessAlive: alwaysAlive,
+      isTunnelProcess: isOurTunnel,
+      killProcess,
+    });
 
     await expect(readTunnelCacheEntry(HOST, { saptoolsRoot: root })).resolves.toBeUndefined();
     expect(killProcess).toHaveBeenCalledWith(111);
+  });
+
+  it("removes an expired record but leaves its pid alone once that pid is no longer the tunnel", async () => {
+    const root = await tempRoot();
+    await claimEstablishing(HOST, 111, ORG_A, { saptoolsRoot: root });
+    await finalizeEstablishingReady(
+      HOST,
+      {
+        localPort: 39001,
+        pid: 111,
+        app: "target-app",
+        orgKey: ORG_A,
+        expiresAt: new Date(Date.now() - 1_000).toISOString(),
+      },
+      { saptoolsRoot: root },
+    );
+    const killProcess = vi.fn();
+    const isTunnelProcess = vi.fn(() => false);
+
+    await reapStaleAndCrossOrgTunnels(ORG_A, {
+      saptoolsRoot: root,
+      isProcessAlive: alwaysAlive,
+      isTunnelProcess,
+      killProcess,
+    });
+
+    await expect(readTunnelCacheEntry(HOST, { saptoolsRoot: root })).resolves.toBeUndefined();
+    expect(isTunnelProcess).toHaveBeenCalledWith(111, 39001);
+    expect(killProcess).not.toHaveBeenCalled();
+  });
+
+  it("removes an unreadable record once it is older than the grace period", async () => {
+    const root = await tempRoot();
+    const path = await writeUnreadableRecord(root, 60_000);
+
+    await reapStaleAndCrossOrgTunnels(ORG_A, { saptoolsRoot: root, killProcess: vi.fn() });
+
+    await expect(readdir(join(root, "cf-hana", "tunnel"))).resolves.not.toContain(path.split("/").pop());
+  });
+
+  it("leaves an unreadable record alone while it may still be being written", async () => {
+    const root = await tempRoot();
+    await writeUnreadableRecord(root, 0);
+
+    await reapStaleAndCrossOrgTunnels(ORG_A, { saptoolsRoot: root, killProcess: vi.fn() });
+
+    await expect(readdir(join(root, "cf-hana", "tunnel"))).resolves.toHaveLength(1);
   });
 
   it("leaves a live, non-stale establishing marker for a different org completely alone", async () => {
