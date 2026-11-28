@@ -113,20 +113,34 @@ function scalarFromVariable(variable: VariableSnapshot): unknown {
   return value === "null" ? null : value;
 }
 
-function isArrayLikeChildren(children: readonly VariableSnapshot[]): boolean {
-  let hasNumeric = false;
-  for (const child of children) {
-    // V8 includes `length` as an own property on arrays; ignore it when
-    // deciding whether the children look array-shaped.
-    if (child.name === "length") {
-      continue;
-    }
-    if (parseNumericIndex(child.name) === undefined) {
-      return false;
-    }
-    hasNumeric = true;
+/** V8's description of an array or typed array, such as `Array(3)`. */
+const ARRAY_DESCRIPTION =
+  /^(?:Array|Buffer|(?:Int8|Uint8|Uint8Clamped|Int16|Uint16|Int32|Uint32|Float16|Float32|Float64|BigInt64|BigUint64)Array)\(\d+\)$/u;
+
+/**
+ * The elements of an array as a JSON array, or `undefined` when a JSON array
+ * would lose something: named properties besides `length` (such as `index`
+ * and `input` on a match result), or elements too sparse for one. Holes are
+ * filled with `null`, so an element at a huge index would otherwise allocate
+ * that many entries.
+ */
+function denseElements(children: readonly VariableSnapshot[]): unknown[] | undefined {
+  if (children.some((child) => child.name !== "length" && parseNumericIndex(child.name) === undefined)) {
+    return undefined;
   }
-  return hasNumeric;
+  const indexed = children.flatMap((child): readonly [number, unknown][] => {
+    const index = parseNumericIndex(child.name);
+    return index === undefined ? [] : [[index, toStructuredValue(child)]];
+  });
+  const size = indexed.reduce((max, [index]) => Math.max(max, index + 1), 0);
+  if (size > 2 * indexed.length + 16) {
+    return undefined;
+  }
+  const out: unknown[] = Array.from({ length: size }, () => null);
+  for (const [index, entry] of indexed) {
+    out[index] = entry;
+  }
+  return out;
 }
 
 export function toStructuredValue(variable: VariableSnapshot): unknown {
@@ -134,24 +148,14 @@ export function toStructuredValue(variable: VariableSnapshot): unknown {
   if (children === undefined || children.length === 0) {
     return scalarFromVariable(variable);
   }
-  if (isArrayLikeChildren(children)) {
-    const indexed = children.flatMap((child): readonly [number, unknown][] => {
-      const index = parseNumericIndex(child.name);
-      if (index === undefined) {
-        // length entry; not part of the array body
-        return [];
-      }
-      return [[index, toStructuredValue(child)]];
-    });
-    const maxIndex = Math.max(...indexed.map(([index]) => index));
-    const out: unknown[] = Array.from({ length: maxIndex + 1 }, () => null);
-    for (const [index, entry] of indexed) {
-      out[index] = entry;
+  if (ARRAY_DESCRIPTION.test(variable.value)) {
+    const elements = denseElements(children);
+    if (elements !== undefined) {
+      return elements;
     }
-    return out;
   }
-  // Mixed numeric + string keys, or pure string keys: keep all children as
-  // an object so non-indexed properties are not silently dropped.
+  // Objects, including those keyed by numbers, and sparse arrays keep every
+  // child under its own name, so no property is silently dropped.
   const out: Record<string, unknown> = {};
   for (const child of children) {
     out[child.name] = toStructuredValue(child);

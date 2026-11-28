@@ -2,6 +2,7 @@ import type { CdpEvalResult, InspectorSession } from "../inspector/types.js";
 import type { CapturedExpression } from "../types.js";
 
 import {
+  arrayLengthOf,
   captureProperties,
   countPropertyOmissions,
   MAX_SCOPE_VARIABLES,
@@ -13,9 +14,15 @@ import {
   toStructuredValue,
 } from "./values.js";
 
+/**
+ * Subtypes whose own properties say little about them: a RegExp has only
+ * `lastIndex`. Their description is the better rendering.
+ */
+const DESCRIPTION_ONLY_SUBTYPES: ReadonlySet<unknown> = new Set(["regexp"]);
+
 function objectIdFromEvalResult(result: CdpEvalResult): string | undefined {
   const inner = result.result;
-  if (inner?.type !== "object") {
+  if (inner?.type !== "object" || DESCRIPTION_ONLY_SUBTYPES.has(inner.subtype)) {
     return undefined;
   }
   const objectId = inner.objectId;
@@ -33,6 +40,8 @@ interface RenderedObjectCapture {
 async function renderObjectCapture(
   session: InspectorSession,
   objectId: string,
+  evalResult: CdpEvalResult,
+  description: string,
 ): Promise<RenderedObjectCapture | undefined> {
   try {
     const captured = await captureProperties(
@@ -41,11 +50,13 @@ async function renderObjectCapture(
       MAX_SCOPE_VARIABLES,
       MAX_VARIABLE_DEPTH,
       Number.MAX_SAFE_INTEGER,
+      arrayLengthOf(evalResult.result),
     );
-    const structured: Record<string, unknown> = {};
-    for (const variable of captured.variables) {
-      structured[variable.name] = toStructuredValue(variable);
-    }
+    // Structured like a nested value, so a top-level array renders as an
+    // array instead of an object keyed by index.
+    const structured = captured.variables.length === 0
+      ? {}
+      : toStructuredValue({ name: "", value: description, children: captured.variables });
     return {
       value: JSON.stringify(structured),
       omittedCount: countPropertyOmissions(captured),
@@ -58,9 +69,6 @@ async function renderObjectCapture(
 function normalizeRenderedObjectCapture(rendered: string, original: string): string | undefined {
   if (rendered === "{}" && original !== "Object") {
     return undefined;
-  }
-  if (original.startsWith("Array(") && rendered === "{\"length\":0}") {
-    return "[]";
   }
   return rendered;
 }
@@ -79,7 +87,7 @@ export async function withSerializedObjectCapture(
   if (objectId === undefined) {
     return captured;
   }
-  const rendered = await renderObjectCapture(session, objectId);
+  const rendered = await renderObjectCapture(session, objectId, evalResult, captured.value);
   if (rendered === undefined) {
     return captured;
   }

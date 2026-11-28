@@ -13,7 +13,7 @@ import {
 } from "../../inspector/index.js";
 import type { SessionBreakpointOutcome } from "../../inspector/index.js";
 import type { InspectorSession, InspectorSessionGroup } from "../../inspector/types.js";
-import { parseBreakpointSpec, parseRemoteRoot } from "../../pathMapper.js";
+import { parseBreakpointSpec } from "../../pathMapper.js";
 import { captureSnapshot } from "../../snapshot/capture.js";
 import { DEFAULT_STREAM_MAX_VALUE_LENGTH } from "../../snapshot/values.js";
 import { CfInspectorError } from "../../types.js";
@@ -22,10 +22,11 @@ import { parseCaptureList } from "../captureParser.js";
 import { DEFAULT_BREAKPOINT_TIMEOUT_SEC } from "../commandTypes.js";
 import type { Target, WatchCommandOptions } from "../commandTypes.js";
 import { writeArmedEvent, writeJson, writeWatchEvent } from "../output.js";
-import { withTerminationSignal } from "../signals.js";
+import { isAbortedBy, withTerminationSignal } from "../signals.js";
 import { parsePositiveInt, resolveTargetWithCurrentCfTarget, withSessions } from "../target.js";
 import {
   enforceNativeConditionMutationPolicy,
+  parseRemoteRootOption,
   warnOnBoundBreakpointWithoutHit,
   warnOnCaptureMutationRisk,
   warnOnMutationRisk,
@@ -94,7 +95,13 @@ export async function handleWatch(opts: WatchCommandOptions): Promise<void> {
         keepalive.cancel();
         signal.removeEventListener("abort", onSignal);
       }
-    }, undefined, signal);
+    }, undefined, signal).catch((error: unknown) => {
+      // A signal while the tunnel or the connection was still being set up:
+      // a normal stop, reported with stoppedReason "signal".
+      if (!isAbortedBy(signal, error)) {
+        throw error;
+      }
+    });
   });
   writeWatchSummary(stoppedReason, emitted, opts.json);
 }
@@ -248,7 +255,7 @@ function prepareWatchCommand(opts: WatchCommandOptions, target: Target): Prepare
     setupEvals,
     breakpoints: opts.bp.map((spec) => parseBreakpointSpec(spec)),
     captures: parseCaptureList(opts.capture),
-    remoteRoot: parseRemoteRoot(opts.remoteRoot),
+    remoteRoot: parseRemoteRootOption(opts.remoteRoot),
     perHitTimeoutMs: perHitTimeoutSec * 1000,
     ...(durationSec === undefined ? {} : { durationMs: durationSec * 1000 }),
     ...(maxEvents === undefined ? {} : { maxEvents }),

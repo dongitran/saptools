@@ -2,11 +2,13 @@ import process from "node:process";
 
 import { getPossibleBreakpoints } from "../../inspector/breakpoints.js";
 import type { InspectorSession } from "../../inspector/types.js";
-import { buildBreakpointUrlRegex, parseBreakpointSpec, parseRemoteRoot } from "../../pathMapper.js";
+import { buildBreakpointUrlRegex, compileUrlRegex, parseBreakpointSpec } from "../../pathMapper.js";
 import type { BreakLocation, InspectorIsolate } from "../../types.js";
 import type { CheckBreakpointCommandOptions } from "../commandTypes.js";
 import { writeJson } from "../output.js";
+import { withTerminationSignal } from "../signals.js";
 import { resolveTargetWithCurrentCfTarget, withSessions } from "../target.js";
+import { parseRemoteRootOption } from "../warnings.js";
 
 interface ScriptBreakpointCheck {
   readonly isolate: InspectorIsolate;
@@ -27,24 +29,23 @@ export async function handleCheckBreakpoint(
 ): Promise<void> {
   const target = await resolveTargetWithCurrentCfTarget(opts);
   const location = parseBreakpointSpec(opts.bp);
-  const remoteRoot = parseRemoteRoot(opts.remoteRoot);
+  const remoteRoot = parseRemoteRootOption(opts.remoteRoot);
   const urlRegex = buildBreakpointUrlRegex({ file: location.file, remoteRoot });
-  // --remote-root's regex mode is an intentional, documented escape hatch (see pathMapper.ts's
-  // parseRemoteRoot/toRegex): every other input path here already runs through escapeRegExp, and
-  // assertSafeRemoteRootPattern rejects patterns over 200 chars or the classic nested-quantifier
-  // ReDoS shape before urlRegex is ever built. Escaping this input — the only sanitizer shape
-  // CodeQL's js/regex-injection query recognizes — would defeat the feature's purpose.
-  // codeql[js/regex-injection]
-  const matcher = new RegExp(urlRegex, "u");
-  const result = await withSessions(target, async (group): Promise<BreakpointCheckResult> => {
-    const checks = (await Promise.all(group.list().map(async (session) =>
-      await checkSession(session, matcher, location.line))))
-      .flat();
-    const status = checks.length === 0
-      ? "script-not-loaded"
-      : (checks.some((check) => check.locations.length > 0) ? "breakable" : "unbreakable");
-    return { file: location.file, line: location.line, status, scripts: checks };
-  });
+  const matcher = compileScriptMatcher(urlRegex);
+  const result = await withTerminationSignal(async (signal) => await withSessions(
+    target,
+    async (group): Promise<BreakpointCheckResult> => {
+      const checks = (await Promise.all(group.list().map(async (session) =>
+        await checkSession(session, matcher, location.line))))
+        .flat();
+      const status = checks.length === 0
+        ? "script-not-loaded"
+        : (checks.some((check) => check.locations.length > 0) ? "breakable" : "unbreakable");
+      return { file: location.file, line: location.line, status, scripts: checks };
+    },
+    undefined,
+    signal,
+  ));
   if (opts.json) {
     writeJson(result);
     return;
@@ -99,4 +100,13 @@ function writeHumanCheck(result: BreakpointCheckResult): void {
   }
 }
 
-export const internalsForTesting = { checkSession };
+/**
+ * Compiles a breakpoint urlRegex the way V8 does for `setBreakpointByUrl`:
+ * without flags. With the unicode flag, patterns V8 accepts, such as `\-`,
+ * would fail here and the two would disagree on which scripts match.
+ */
+function compileScriptMatcher(urlRegex: string): RegExp {
+  return compileUrlRegex(urlRegex);
+}
+
+export const internalsForTesting = { checkSession, compileScriptMatcher };

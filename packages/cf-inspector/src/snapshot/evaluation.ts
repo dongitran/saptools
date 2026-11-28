@@ -40,6 +40,15 @@ export interface EvaluateCaptureOptions {
  * serializing objects to JSON where possible. Previews are not requested
  * because rendering never reads them.
  */
+/**
+ * The text sent to V8 for a capture. A leading `{` would start a block, so an
+ * object literal is wrapped in parentheses, on lines of their own so that a
+ * trailing `//` comment cannot swallow the closing one.
+ */
+function captureSource(expression: string): string {
+  return expression.trimStart().startsWith("{") ? `(\n${expression}\n)` : expression;
+}
+
 export async function evaluateCapture(
   session: InspectorSession,
   callFrameId: string,
@@ -49,7 +58,7 @@ export async function evaluateCapture(
   const { maxValueLength, throwOnSideEffect } = options;
   const mutationRisk = throwOnSideEffect === false && looksLikeMutation(expression);
   try {
-    const result = await evaluateOnFrame(session, callFrameId, expression, {
+    const result = await evaluateOnFrame(session, callFrameId, captureSource(expression), {
       ...(throwOnSideEffect === undefined ? {} : { throwOnSideEffect }),
       objectGroup: options.objectGroup ?? CAPTURE_OBJECT_GROUP,
       generatePreview: false,
@@ -111,6 +120,9 @@ export function evalResultToCaptured(
   }
   if ((type === "number" || type === "boolean" || type === "bigint") && isPrimitive(inner.value)) {
     return buildCaptured(formatPrimitive(inner.value));
+  }
+  if (inner.subtype === "null" || inner.value === null) {
+    return buildCaptured("null");
   }
   if (typeof inner.description === "string") {
     return buildCaptured(inner.description);

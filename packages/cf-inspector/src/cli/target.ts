@@ -47,8 +47,21 @@ export interface TargetResolveOptions {
   readonly useTimeoutForTunnel?: boolean;
 }
 
+const MAX_TCP_PORT = 65_535;
+
+function parsePort(raw: string | undefined): number | undefined {
+  const port = parsePositiveInt(raw, "--port");
+  if (port !== undefined && port > MAX_TCP_PORT) {
+    throw new CfInspectorError(
+      "INVALID_ARGUMENT",
+      `Invalid --port: "${String(raw)}" — expected a TCP port between 1 and ${MAX_TCP_PORT.toString()}`,
+    );
+  }
+  return port;
+}
+
 export function resolveTarget(opts: SharedTargetOptions, options: TargetResolveOptions = {}): Target {
-  const port = parsePositiveInt(opts.port, "--port");
+  const port = parsePort(opts.port);
   const targetIndex = parseTargetIndex(opts.target);
   const workerIndex = parseSelectionIndex(opts.worker, "--worker");
   const workerId = parseWorkerId(opts.workerId);
@@ -239,6 +252,7 @@ export async function withSession<T>(
         ...selectionOptions(target.targetIndex, target.workerIndex),
         ...(target.workerId === undefined ? {} : { workerId: target.workerId }),
         ...(options.enableDomains === undefined ? {} : { enableDomains: options.enableDomains }),
+        ...(signal === undefined ? {} : { signal }),
       });
       warnOnImplicitInspectorSelection(
         session,
@@ -260,11 +274,17 @@ export async function withSession<T>(
   }
 }
 
+export interface SessionConnectOptions {
+  /** See `InspectorConnectOptions.skipAllPauses`. */
+  readonly skipAllPauses?: boolean;
+}
+
 export async function withSessions<T>(
   target: Target,
   fn: (group: InspectorSessionGroup, port: number) => Promise<T>,
   reportProgress?: ProgressReporter,
   signal?: AbortSignal,
+  connectOptions: SessionConnectOptions = {},
 ): Promise<T> {
   const lock = await acquireDebugSessionLock(target);
   try {
@@ -276,13 +296,17 @@ export async function withSessions<T>(
       );
       const autoAttach = target.targetIndex === undefined && target.workerIndex === undefined &&
         target.workerId === undefined && target.mainOnly !== true;
+      const abort = signal === undefined ? {} : { signal };
+      const pauses = connectOptions.skipAllPauses === true ? { skipAllPauses: true } : {};
       if (autoAttach) {
-        group = await connectInspectorGroup({ port: tunnel.port, host: tunnel.host });
+        group = await connectInspectorGroup({ port: tunnel.port, host: tunnel.host, ...abort, ...pauses });
       } else {
         const session = await connectInspector({
           port: tunnel.port,
           host: tunnel.host,
           ...selectionOptions(target.targetIndex, target.workerIndex, target.workerId),
+          ...abort,
+          ...pauses,
         });
         group = singleSessionGroup(session);
       }

@@ -293,6 +293,66 @@ test("log --hit-count leaves no counter behind in the inspectee", async () => {
   }
 });
 
+test("snapshot captures an object literal, as log accepts one", async () => {
+  ensureCliBuilt();
+  const fixture = await spawnFrameFixture();
+  try {
+    const result = await runCli([
+      "snapshot",
+      "--port", fixture.port.toString(),
+      "--bp", FRAME_AT,
+      "--capture", "{ a: m, b: s }",
+      "--timeout", "15",
+      "--quiet",
+    ], 30_000);
+    expect(result.exitCode, `stderr: ${result.stderr}`).toBe(0);
+    const snapshot = JSON.parse(result.stdout) as SnapshotResult;
+    expect(JSON.parse(captureValue(snapshot, "{ a: m, b: s }") ?? "null")).toEqual({ a: 7, b: "local-s" });
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("log reports values exactly, with their type, cut to the limit by the inspectee", async () => {
+  ensureCliBuilt();
+  const fixture = await spawnFrameFixture();
+  try {
+    const logOnce = async (expression: string, extra: readonly string[] = []): Promise<LogpointEvent> => {
+      const result = await runCli([
+        "log",
+        "--port", fixture.port.toString(),
+        "--at", FRAME_AT,
+        "--expr", expression,
+        ...extra,
+        "--max-events", "1",
+        "--duration", "20",
+      ], 30_000);
+      expect(result.exitCode, `stderr: ${result.stderr}`).toBe(0);
+      const [event] = logEvents(result.stdout);
+      if (event === undefined) {
+        throw new Error(`No log event for ${expression}`);
+      }
+      return event;
+    };
+    expect(await logOnce("\"9007199254740993\"")).toMatchObject({
+      value: "9007199254740993",
+      raw: "9007199254740993",
+      type: "string",
+    });
+    const missing = await logOnce("undefined");
+    expect(missing).toMatchObject({ value: "undefined", type: "undefined" });
+    expect(missing.raw).toBeUndefined();
+    expect(await logOnce("s", ["--max-value-length", "3"])).toMatchObject({
+      value: "loc",
+      type: "string",
+      truncated: true,
+      originalLength: 7,
+    });
+  } finally {
+    await fixture.close();
+  }
+});
+
 test("log and snapshot --hit-count keep working in a frame with a local named globalThis", async () => {
   ensureCliBuilt();
   const fixture = await spawnFrameFixture();

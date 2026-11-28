@@ -6,6 +6,7 @@ import {
   GLOBAL_OBJECT,
   LOGPOINT_HIT_COUNTERS,
 } from "../inspector/conditionCode.js";
+import { CfInspectorError } from "../types.js";
 
 const SENTINEL_PREFIX = "__CFI_LOG_";
 const SENTINEL_SUFFIX = "__";
@@ -23,6 +24,11 @@ export interface LogpointConditionOptions {
   readonly counterKey?: string;
   /** Binding that receives the payloads (default: `__cfiLogpoint`). */
   readonly bindingName?: string;
+  /**
+   * Longest value text sent (default: unlimited). Longer text is cut inside
+   * the inspectee, and the payload carries its full length as `n`.
+   */
+  readonly maxValueLength?: number;
 }
 
 /**
@@ -32,11 +38,21 @@ export interface LogpointConditionOptions {
  * never in scope for user code. The binding and the built-ins are read from
  * the global object (`GLOBAL_OBJECT`) because the reporter's own names still
  * resolve through the frame, which may declare a `JSON`, `Date`, `String`, or
- * `globalThis` of its own. The payload is JSON:
- * `{ s: sentinel, t: inspectee epoch ms, v?: value text, e?: error message }`.
+ * `globalThis` of its own. The payload is JSON: `{ s: sentinel, t: inspectee
+ * epoch ms, k: typeof value, v: value text, n?: full length of a cut v }`, or
+ * `{ s, t, e: error message }`. `v` is a string value itself, the JSON text of
+ * any other value, or `String(value)` when it has no JSON form.
  */
-function buildReporter(sentinel: string, bindingName: string): string {
+function buildReporter(sentinel: string, bindingName: string, maxValueLength: number | undefined): string {
   const sentinelLiteral = JSON.stringify(sentinel);
+  const cut = maxValueLength === undefined
+    ? []
+    : [
+      `if (rendered.length > ${maxValueLength.toString()}) {`,
+      `payload.v = rendered.slice(0, ${maxValueLength.toString()});`,
+      "payload.n = rendered.length;",
+      "}",
+    ];
   return [
     "((read) => {",
     `const globalObject = ${GLOBAL_OBJECT};`,
@@ -44,7 +60,10 @@ function buildReporter(sentinel: string, bindingName: string): string {
     "let payload;",
     "try {",
     "const value = read();",
-    `payload = { s: ${sentinelLiteral}, t: date.now(), v: typeof value === "string" ? value : json.stringify(value) };`,
+    "const kind = typeof value;",
+    "const rendered = kind === \"string\" ? value : (kind === \"bigint\" ? text(value) + \"n\" : (json.stringify(value) ?? text(value)));",
+    `payload = { s: ${sentinelLiteral}, t: date.now(), k: kind, v: rendered };`,
+    ...cut,
     "} catch (error) {",
     "let message;",
     "try { message = error && error.message ? text(error.message) : text(error); } catch { message = \"logpoint expression threw\"; }",
@@ -80,7 +99,14 @@ export function buildLogpointCondition(
   if (userPredicate !== undefined && userPredicate.length > 0) {
     guards.push(embedUserCode(userPredicate));
   }
-  const reporter = buildReporter(sentinel, options.bindingName ?? LOGPOINT_BINDING_NAME);
+  const limit = options.maxValueLength;
+  if (limit !== undefined && (!Number.isInteger(limit) || limit <= 0)) {
+    throw new CfInspectorError(
+      "INVALID_ARGUMENT",
+      `Invalid maxValueLength: ${String(limit)} — expected a positive integer`,
+    );
+  }
+  const reporter = buildReporter(sentinel, options.bindingName ?? LOGPOINT_BINDING_NAME, limit);
   const report = `${reporter}(() => ${embedUserCode(expression)})`;
   return guards.length === 0 ? report : `${guards.join(" && ")} ? ${report} : false`;
 }

@@ -8,11 +8,19 @@ export interface WsTransportOptions {
   readonly connectTimeoutMs?: number;
 }
 
+/**
+ * Largest CDP message accepted, about the longest string V8 can decode. `ws`
+ * closes the connection on anything above its 100 MiB default, and a closed
+ * connection leaves a paused worker thread paused for good, so a capture of a
+ * very large string must be received rather than refused.
+ */
+export const MAX_CDP_MESSAGE_BYTES = 512 * 1024 * 1024;
+
 export async function wsTransportFactory(
   url: string,
   options: WsTransportOptions = {},
 ): Promise<CdpTransport> {
-  const socket = new WebSocket(url, { perMessageDeflate: false });
+  const socket = new WebSocket(url, { perMessageDeflate: false, maxPayload: MAX_CDP_MESSAGE_BYTES });
   await waitForOpen(socket, url, options.connectTimeoutMs);
   // Keyed by `(event, listener)` — registering the same listener function for
   // two different events must produce two distinct wrappers; otherwise `off`

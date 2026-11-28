@@ -467,7 +467,8 @@ describe("worker diagnostics", () => {
       }]);
     });
     expect(output).toContain("no hit was observed");
-    expect(output).toContain("No selected isolate");
+    expect(output).toContain("no selected isolate executed the location");
+    expect(output).toContain("a condition or hit count held every hit back");
     expect(output).toContain("check-breakpoint");
   });
 
@@ -517,5 +518,25 @@ describe("worker diagnostics", () => {
     expect(output.match(/src\/missing\.ts:9 did not bind/g)).toHaveLength(1);
     expect(output.match(/src\/other\.js:4 did not bind/g)).toHaveLength(1);
     expect(output).toContain("target the compiled .js file");
+  });
+
+  it("warns once when V8 moved a breakpoint to another line in every isolate", () => {
+    const output = captureStderr(() => {
+      warnOnUnboundBreakpoints([
+        { breakpointId: "main-1", file: "src/router.js", line: 140, urlRegex: "router", resolvedLocations: [{ scriptId: "s-1", lineNumber: 140 }] },
+        { breakpointId: "worker-1", file: "src/router.js", line: 140, urlRegex: "router", resolvedLocations: [{ scriptId: "s-2", lineNumber: 140 }] },
+      ]);
+    });
+    expect(output.match(/src\/router\.js:140 resolved to line 141/g)).toHaveLength(1);
+  });
+
+  it("does not warn about a move when any isolate bound the exact line", () => {
+    const output = captureStderr(() => {
+      warnOnUnboundBreakpoints([
+        { breakpointId: "main-1", file: "src/router.js", line: 140, urlRegex: "router", resolvedLocations: [{ scriptId: "s-1", lineNumber: 140 }] },
+        { breakpointId: "worker-1", file: "src/router.js", line: 140, urlRegex: "router", resolvedLocations: [{ scriptId: "s-2", lineNumber: 139 }] },
+      ]);
+    });
+    expect(output).toBe("");
   });
 });

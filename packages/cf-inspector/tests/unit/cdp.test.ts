@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import { CdpClient, createNodeWorkerClient } from "../../src/cdp/client.js";
 import type { CdpTransport } from "../../src/cdp/client.js";
+import { internalsForTesting as sessionInternals } from "../../src/inspector/session.js";
 import { CfInspectorError } from "../../src/types.js";
 
 class MockTransport extends EventEmitter {
@@ -425,5 +426,155 @@ describe("CdpClient", () => {
     expect(parent.isClosed).toBe(false);
     second.dispose();
     parent.dispose();
+  });
+});
+
+describe("CdpClient progress events", () => {
+  function settledState(promise: Promise<unknown>): { readonly current: () => string } {
+    let state = "pending";
+    promise.then(() => {
+      state = "resolved";
+    }, (error: unknown) => {
+      state = error instanceof CfInspectorError ? `rejected:${error.code}` : "rejected";
+    });
+    return { current: (): string => state };
+  }
+
+  it("restarts a request's timeout on each of its progress events", async () => {
+    vi.useFakeTimers();
+    try {
+      const { client, transport } = await connect();
+      const enabling = client.send("Debugger.enable", {}, { progressEvents: ["Debugger.scriptParsed"] });
+      const { id } = JSON.parse(transport.sent[0] ?? "{}") as { id: number };
+      for (let index = 0; index < 5; index += 1) {
+        await vi.advanceTimersByTimeAsync(150);
+        transport.receive({ method: "Debugger.scriptParsed", params: { scriptId: index.toString(), url: "" } });
+      }
+      await vi.advanceTimersByTimeAsync(150);
+      transport.receive({ id, result: {} });
+      await expect(enabling).resolves.toEqual({});
+      transport.receive({ method: "Debugger.scriptParsed", params: { scriptId: "late", url: "" } });
+      expect(vi.getTimerCount()).toBe(0);
+      client.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("still times out a request once its progress events stop", async () => {
+    vi.useFakeTimers();
+    try {
+      const { client, transport } = await connect();
+      const enabling = settledState(
+        client.send("Debugger.enable", {}, { progressEvents: ["Debugger.scriptParsed"] }),
+      );
+      await vi.advanceTimersByTimeAsync(150);
+      transport.receive({ method: "Debugger.scriptParsed", params: { scriptId: "1", url: "" } });
+      await vi.advanceTimersByTimeAsync(199);
+      expect(enabling.current()).toBe("pending");
+      await vi.advanceTimersByTimeAsync(1);
+      expect(enabling.current()).toBe("rejected:CDP_REQUEST_FAILED");
+      client.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not extend a request that named no progress events", async () => {
+    vi.useFakeTimers();
+    try {
+      const { client, transport } = await connect();
+      const evaluation = settledState(client.send("Runtime.evaluate", { expression: "1" }));
+      await vi.advanceTimersByTimeAsync(150);
+      transport.receive({ method: "Debugger.scriptParsed", params: { scriptId: "1", url: "" } });
+      await vi.advanceTimersByTimeAsync(50);
+      expect(evaluation.current()).toBe("rejected:CDP_REQUEST_FAILED");
+      client.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps session setup alive while Debugger.enable streams scripts for longer than the request timeout", async () => {
+    vi.useFakeTimers();
+    try {
+      const { client, transport } = await connect();
+      const target = {
+        description: "node.js instance",
+        id: "target-1",
+        type: "node",
+        title: "fixture",
+        url: "file:///app.js",
+        webSocketDebuggerUrl: "ws://test",
+      };
+      const setup = sessionInternals.initSession(client, target, { kind: "main" });
+      const sent = transport.sent.map((raw) => JSON.parse(raw) as { id: number; method: string });
+      const runtimeEnable = sent.find((message) => message.method === "Runtime.enable");
+      const debuggerEnable = sent.find((message) => message.method === "Debugger.enable");
+      transport.receive({ id: runtimeEnable?.id, result: {} });
+      for (let index = 0; index < 4; index += 1) {
+        await vi.advanceTimersByTimeAsync(150);
+        transport.receive({
+          method: "Debugger.scriptParsed",
+          params: { scriptId: index.toString(), url: `file:///app/${index.toString()}.js` },
+        });
+      }
+      transport.receive({ id: debuggerEnable?.id, result: { debuggerId: "d-1" } });
+      const session = await setup;
+      expect([...session.scripts.keys()]).toEqual(["0", "1", "2", "3"]);
+      client.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("closes the connection when the target's default context goes away, and not for a vm context", async () => {
+    const { client, transport } = await connect();
+    const target = {
+      description: "node.js instance",
+      id: "target-1",
+      type: "node",
+      title: "fixture",
+      url: "file:///app.js",
+      webSocketDebuggerUrl: "ws://test",
+    };
+    const setup = sessionInternals.initSession(client, target, { kind: "main" });
+    for (const message of transport.sent.map((raw) => JSON.parse(raw) as { id: number })) {
+      transport.receive({ id: message.id, result: {} });
+    }
+    await setup;
+    transport.receive({ method: "Runtime.executionContextCreated", params: { context: { id: 1, auxData: { isDefault: true } } } });
+    transport.receive({ method: "Runtime.executionContextCreated", params: { context: { id: 2, auxData: { isDefault: false } } } });
+    transport.receive({ method: "Runtime.executionContextDestroyed", params: { executionContextId: 2 } });
+    expect(client.isClosed).toBe(false);
+    const pending = client.send("Debugger.resume");
+    transport.receive({ method: "Runtime.executionContextDestroyed", params: { executionContextId: 1 } });
+    expect(client.isClosed).toBe(true);
+    await expect(pending).rejects.toThrow("The target is exiting");
+  });
+
+  it("asks V8 to skip all pauses before it enables the Debugger domain", async () => {
+    const { client, transport } = await connect();
+    const target = {
+      description: "node.js instance",
+      id: "target-1",
+      type: "node",
+      title: "fixture",
+      url: "file:///app.js",
+      webSocketDebuggerUrl: "ws://test",
+    };
+    const setup = sessionInternals.initSession(client, target, { kind: "main" }, true, true);
+    const sent = transport.sent.map((raw) => JSON.parse(raw) as { id: number; method: string; params: unknown });
+    expect(sent.map((message) => message.method)).toEqual([
+      "Runtime.enable",
+      "Debugger.setSkipAllPauses",
+      "Debugger.enable",
+    ]);
+    expect(sent[1]?.params).toEqual({ skip: true });
+    for (const message of sent) {
+      transport.receive({ id: message.id, result: {} });
+    }
+    await setup;
+    client.dispose();
   });
 });

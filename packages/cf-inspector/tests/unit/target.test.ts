@@ -175,6 +175,12 @@ describe("Cloud Foundry target timeout", () => {
     });
   });
 
+  it("rejects a --port outside the TCP port range before connecting", () => {
+    expect(() => resolveTarget({ port: "70000" })).toThrow(expect.objectContaining({ code: "INVALID_ARGUMENT" }));
+    expect(() => resolveTarget({ port: "65536" })).toThrow(/between 1 and 65535/u);
+    expect(resolveTarget({ port: "65535" })).toMatchObject({ kind: "port", port: 65535 });
+  });
+
   it("preserves an explicit NodeWorker sub-session selector", () => {
     expect(resolveTarget({ port: "9229", worker: "0" })).toEqual({
       kind: "port",

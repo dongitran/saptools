@@ -13,10 +13,22 @@ export const MAX_SCOPE_VARIABLES = 20;
 export const MAX_CHILD_VARIABLES = 8;
 export const MAX_VARIABLE_DEPTH = 2;
 
+/**
+ * Arrays and typed arrays longer than this are not read in full. V8 answers
+ * with one property per element, so the target stays paused while it
+ * serializes them all, and past 100 MiB the WebSocket closes the connection.
+ * Only the elements that are shown are read instead.
+ */
+export const LARGE_ARRAY_LENGTH = 1_000;
+
+const ARRAY_LIKE_DESCRIPTION = /^[A-Za-z_$][\w$]*\((\d+)\)$/u;
+
 interface DescribedProperty {
   value: string;
   type?: string;
   objectId?: string;
+  /** Element count of an array or typed array. */
+  arrayLength?: number;
 }
 
 export interface CapturedProperties {
@@ -24,7 +36,28 @@ export interface CapturedProperties {
   readonly omittedCount?: number;
 }
 
-function buildDescribed(value: string, type: string | undefined, objectId?: string): DescribedProperty {
+interface RemoteObjectShape {
+  readonly subtype?: unknown;
+  readonly description?: unknown;
+}
+
+/** The element count of an array or typed array, read from its description. */
+export function arrayLengthOf(remote: RemoteObjectShape | undefined): number | undefined {
+  if (remote?.subtype !== "array" && remote?.subtype !== "typedarray") {
+    return undefined;
+  }
+  const match = typeof remote.description === "string"
+    ? ARRAY_LIKE_DESCRIPTION.exec(remote.description)
+    : null;
+  return match?.[1] === undefined ? undefined : Number(match[1]);
+}
+
+function buildDescribed(
+  value: string,
+  type: string | undefined,
+  objectId?: string,
+  arrayLength?: number,
+): DescribedProperty {
   const base: DescribedProperty = { value };
   if (type !== undefined) {
     base.type = type;
@@ -32,18 +65,40 @@ function buildDescribed(value: string, type: string | undefined, objectId?: stri
   if (objectId !== undefined) {
     base.objectId = objectId;
   }
+  if (arrayLength !== undefined) {
+    base.arrayLength = arrayLength;
+  }
   return base;
+}
+
+function isFunctionRemote(remote: unknown): boolean {
+  return typeof remote === "object" && remote !== null && Reflect.get(remote, "type") === "function";
+}
+
+function describeAccessor(prop: CdpProperty): string {
+  const getter = isFunctionRemote(prop.get);
+  const setter = isFunctionRemote(prop.set);
+  if (getter && setter) {
+    return "[getter/setter]";
+  }
+  if (getter) {
+    return "[getter]";
+  }
+  return setter ? "[setter]" : "undefined";
 }
 
 export function describeProperty(prop: CdpProperty): DescribedProperty {
   const value = prop.value;
   if (value === undefined) {
-    return { value: "undefined" };
+    return { value: describeAccessor(prop) };
   }
   const type = typeof value.type === "string" ? value.type : undefined;
   const objectId = typeof value.objectId === "string" ? value.objectId : undefined;
   if (type === "undefined") {
     return buildDescribed("undefined", type);
+  }
+  if (value.subtype === "null" || value.value === null) {
+    return buildDescribed("null", type);
   }
   if (type === "string" && typeof value.value === "string") {
     return buildDescribed(JSON.stringify(value.value), type);
@@ -55,7 +110,7 @@ export function describeProperty(prop: CdpProperty): DescribedProperty {
     return buildDescribed(formatPrimitive(value.value), type);
   }
   if (typeof value.description === "string") {
-    return buildDescribed(value.description, type, objectId);
+    return buildDescribed(value.description, type, objectId, arrayLengthOf(value));
   }
   if (isPrimitive(value.value)) {
     return buildDescribed(formatPrimitive(value.value), type);
@@ -78,15 +133,75 @@ export async function readOwnProperties(
   return await getProperties(session, objectId, { generatePreview: false });
 }
 
+interface PropertyRead {
+  readonly properties: readonly CdpProperty[];
+  /** How many own properties the object has, including those not read. */
+  readonly total: number;
+}
+
+function isIndexName(name: unknown): boolean {
+  return typeof name === "string" && /^(?:0|[1-9]\d*)$/u.test(name);
+}
+
+/**
+ * The first `count` elements of a large array, read through a short slice of
+ * it; holes are left out. The slice inherits the object group of the array,
+ * so it is released with the capture.
+ */
+async function readArrayHead(
+  session: InspectorSession,
+  objectId: string,
+  count: number,
+): Promise<readonly CdpProperty[]> {
+  try {
+    const sliced = await session.client.send<{ readonly result?: { readonly objectId?: unknown } }>(
+      "Runtime.callFunctionOn",
+      {
+        objectId,
+        functionDeclaration: "function (count) { return Array.prototype.slice.call(this, 0, count); }",
+        arguments: [{ value: count }],
+        silent: true,
+        generatePreview: false,
+        throwOnSideEffect: true,
+      },
+    );
+    const headId = sliced.result?.objectId;
+    if (typeof headId !== "string") {
+      return [];
+    }
+    return (await readOwnProperties(session, headId)).filter((prop) => isIndexName(prop.name));
+  } catch {
+    return [];
+  }
+}
+
+async function readPropertiesWithin(
+  session: InspectorSession,
+  objectId: string,
+  limit: number,
+  arrayLength: number | undefined,
+): Promise<PropertyRead> {
+  if (arrayLength === undefined || arrayLength <= LARGE_ARRAY_LENGTH) {
+    const properties = await readOwnProperties(session, objectId);
+    return { properties, total: properties.length };
+  }
+  const [named, head] = await Promise.all([
+    getProperties(session, objectId, { generatePreview: false, nonIndexedPropertiesOnly: true }),
+    readArrayHead(session, objectId, limit),
+  ]);
+  return { properties: [...head, ...named], total: arrayLength + named.length };
+}
+
 export async function captureProperties(
   session: InspectorSession,
   objectId: string,
   limit: number,
   depth: number,
   maxValueLength: number,
+  arrayLength?: number,
 ): Promise<CapturedProperties> {
-  const properties = await readOwnProperties(session, objectId);
-  return await captureFetchedProperties(session, properties, limit, depth, maxValueLength);
+  const read = await readPropertiesWithin(session, objectId, limit, arrayLength);
+  return await captureFetchedProperties(session, read.properties, limit, depth, maxValueLength, read.total);
 }
 
 /** Like `captureProperties`, for properties the caller has already read. */
@@ -96,6 +211,7 @@ export async function captureFetchedProperties(
   limit: number,
   depth: number,
   maxValueLength: number,
+  total = properties.length,
 ): Promise<CapturedProperties> {
   const limited = properties.slice(0, limit);
   const variables = await Promise.all(
@@ -103,7 +219,7 @@ export async function captureFetchedProperties(
       return await captureProperty(session, prop, depth, maxValueLength);
     }),
   );
-  const omittedCount = Math.max(properties.length - limited.length, 0);
+  const omittedCount = Math.max(total - limited.length, 0);
   return omittedCount === 0 ? { variables } : { variables, omittedCount };
 }
 
@@ -148,7 +264,7 @@ async function capturePropertyChildren(
     return undefined;
   }
   if (depth <= 0) {
-    return await countDepthOmissions(session, described.objectId);
+    return await countDepthOmissions(session, described.objectId, described.arrayLength);
   }
   try {
     return await captureProperties(
@@ -157,6 +273,7 @@ async function capturePropertyChildren(
       MAX_CHILD_VARIABLES,
       depth - 1,
       maxValueLength,
+      described.arrayLength,
     );
   } catch {
     return undefined;
@@ -166,12 +283,16 @@ async function capturePropertyChildren(
 async function countDepthOmissions(
   session: InspectorSession,
   objectId: string,
+  arrayLength: number | undefined,
 ): Promise<CapturedProperties | undefined> {
   try {
-    const properties = await readOwnProperties(session, objectId);
-    return properties.length === 0
-      ? undefined
-      : { variables: [], omittedCount: properties.length };
+    const count = arrayLength === undefined || arrayLength <= LARGE_ARRAY_LENGTH
+      ? (await readOwnProperties(session, objectId)).length
+      : arrayLength + (await getProperties(session, objectId, {
+        generatePreview: false,
+        nonIndexedPropertiesOnly: true,
+      })).length;
+    return count === 0 ? undefined : { variables: [], omittedCount: count };
   } catch {
     return undefined;
   }

@@ -8,8 +8,12 @@ import type { BreakpointLocation, InspectorIsolate } from "../types.js";
 export interface LogpointEvent {
   readonly ts: string;
   readonly at: string;
+  /** A string value itself, the JSON text of any other value, or `String(value)`. */
   readonly value?: string;
+  /** `typeof` the value, such as `string`, `number`, or `undefined`. */
+  readonly type?: string;
   readonly error?: string;
+  /** Present, equal to `value`, when the expression returned a string. */
   readonly raw?: string;
   readonly truncated?: true;
   readonly originalLength?: number;
@@ -21,6 +25,8 @@ interface LogpointPayload {
   readonly t?: unknown;
   readonly v?: unknown;
   readonly e?: unknown;
+  readonly k?: unknown;
+  readonly n?: unknown;
 }
 
 function decodePayload(payload: unknown): LogpointPayload | undefined {
@@ -67,39 +73,22 @@ export function parseLogEvent(
       ...textTruncationFields(limited),
     };
   }
-  return parsePayload(ts, at, typeof decoded.v === "string" ? decoded.v : "", maxValueLength);
-}
-
-function parsePayload(
-  ts: string,
-  at: string,
-  payload: string,
-  maxValueLength: number,
-): LogpointEvent {
-  try {
-    const parsed: unknown = JSON.parse(payload);
-    if (typeof parsed === "string") {
-      return buildValueEvent(ts, at, parsed, maxValueLength);
-    }
-    return buildValueEvent(ts, at, JSON.stringify(parsed), maxValueLength);
-  } catch {
-    return buildValueEvent(ts, at, payload, maxValueLength, true);
-  }
-}
-
-function buildValueEvent(
-  ts: string,
-  at: string,
-  value: string,
-  maxValueLength: number,
-  includeRaw = false,
-): LogpointEvent {
-  const limited = limitValueLength(value, maxValueLength);
+  // The value text is used as sent: `k` says whether it is a string, so a
+  // string that looks like JSON (an ID such as "12345678901234567890") is
+  // never re-parsed into a number.
+  const text = typeof decoded.v === "string" ? decoded.v : "";
+  const kind = typeof decoded.k === "string" ? decoded.k : undefined;
+  const cutFrom = typeof decoded.n === "number" ? decoded.n : undefined;
+  const limited = limitValueLength(text, maxValueLength);
+  const truncation = cutFrom === undefined
+    ? textTruncationFields(limited)
+    : { truncated: true as const, originalLength: cutFrom };
   return {
     ts,
     at,
     value: limited.text,
-    ...(includeRaw ? { raw: limited.text } : {}),
-    ...textTruncationFields(limited),
+    ...(kind === undefined ? {} : { type: kind }),
+    ...(kind === undefined || kind === "string" ? { raw: limited.text } : {}),
+    ...truncation,
   };
 }

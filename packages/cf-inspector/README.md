@@ -208,7 +208,7 @@ cf-inspector snapshot --port 9229 \
 | `--allow-mutation` | Disable V8's capture side-effect guard and explicitly allow mutation-shaped native conditions. Heuristic matches are annotated with `mutationRisk: true` |
 | `--timeout <seconds>` | How long to wait for the breakpoint to hit (default: `30`) |
 | `--max-value-length <chars>` | Maximum characters per captured value before truncation (one-shot default: `131072`). Explicit values are honored exactly |
-| `--remote-root <value>` | Optional path-mapping anchor: literal path or `regex:<pattern>` / `/pattern/flags` |
+| `--remote-root <value>` | Optional path-mapping anchor: literal path or `regex:<pattern>` / `/pattern/flags`. Flags are ignored, because V8 matches script URLs case-sensitively; a path whose last segment looks like flags, such as `/app/node_modules/ms`, stays a path |
 | `--include-scopes` | Include expanded paused-frame scopes under `topFrame.scopes`. Omitted by default to keep targeted captures concise |
 | `--no-json` | Print a human-readable summary instead of JSON |
 | `--quiet` | Suppress snapshot progress messages on stderr |
@@ -298,6 +298,17 @@ inspectee. With the V8 side-effect guard on, captures, stack captures, scopes,
 and the exception value are read concurrently, which shortens the pause over a
 high-latency tunnel. With `--allow-mutation` they keep their sequential order.
 
+Arrays and typed arrays longer than 1000 elements are read only as far as they
+are shown, and their size is taken from their description, so a capture of a
+huge result set costs as much as a small one. Their `omittedCount` is therefore
+based on the array's `length`: the holes of a sparse array count as omitted,
+because counting only the present elements would mean walking all of them
+while the target is paused. Only real arrays render as JSON
+arrays, and only while they are dense enough: an object keyed by numbers, and a
+sparse array, keep their keys. A capture that starts with `{` is evaluated as an
+object literal. CDP messages up to 512 MiB are accepted, so even a very large
+string capture is received and truncated rather than closing the connection.
+
 `--hit-count` counts hits inside the inspectee, in `globalThis.__CFI_HITS` (or
 `globalThis.__CFI_LOG_HITS` for `log`), under a key that is new for every run,
 so an earlier run never satisfies a later run's count. The counting code finds
@@ -344,6 +355,21 @@ inspectee's console or stdout, so logpoint values never appear in the
 application's own log stream. The binding leaves a global function,
 `__cfiLogpoint`, in every execution context of each isolate that ran a
 logpoint. Once no session listens, calling it with a string does nothing.
+
+Each event's `value` is what the expression returned:
+- a string, exactly as returned, also repeated in `raw`;
+- the JSON text of any other value;
+- the `String()` text of a value with no JSON form, such as `"undefined"` or
+  `"Symbol(tag)"`, and a BigInt as `"<digits>n"`.
+
+`type` is the value's `typeof`. A value longer than `--max-value-length` is cut
+inside the inspectee, before it crosses the tunnel, and reported with
+`truncated: true` and its full `originalLength`.
+
+`log` also tells V8 to skip every pause on its sessions, before it enables the
+Debugger domain. A `debugger` statement or an exception in the application
+does not stop it while `log` is attached; breakpoint conditions still run, so
+logpoints report as usual. Another debugger client can still pause the target.
 
 ```bash
 # Stream user IDs hitting handler.ts:42 for 30 seconds
@@ -640,8 +666,18 @@ object previews, which keeps responses for arrays of objects two to three times 
 breakpoint, pass it to `clearHitCounters(session, [key])` to delete the counter from the inspectee.
 `buildLogpointCondition` reports through the binding named by `LOGPOINT_BINDING_NAME`: register it
 with `Runtime.addBinding` and read `Runtime.bindingCalled`, or let `streamLogpoint` do both. Its
-payload is JSON, `{ "s": tag, "t": epochMs, "v": text }`, where `v` is left out when the value has
-no JSON form (such as `undefined`), or `{ "s", "t", "e": message }` when the expression threw.
+payload is JSON, `{ "s": tag, "t": epochMs, "k": typeof value, "v": text }`, or
+`{ "s", "t", "e": message }` when the expression threw. `v` is a string value itself, the JSON text
+of another value, or its `String()` text when it has no JSON form. With the `maxValueLength`
+option, a longer `v` is cut inside the inspectee and `"n"` carries its full length.
+
+`connectInspector` and `connectInspectorGroup` accept an `AbortSignal` as `signal`. Aborting closes
+the connection while it is being set up, which over a slow tunnel is mostly the time
+`Debugger.enable` takes to list every loaded script, and rejects with `ABORTED`. `skipAllPauses:
+true` makes V8 skip every pause on the connection's sessions, set before the Debugger domain is
+enabled. A session closes its connection when its isolate's default context is destroyed, that is,
+when the process or worker exits, because Node waits for attached clients before it lets the
+process end.
 
 Programmatic Cloud Foundry tunnels can select the same process instance and Node PID used for both
 the remote signal and SSH forwarding:
@@ -698,6 +734,19 @@ If `--port` is omitted, all of `--region/--org/--space/--app` are required. The
 CLI does not read ambient `cf target` state. It calls `startDebugger(...)` from
 `@saptools/cf-debugger`, attaches over the SSH tunnel, and disposes the tunnel
 on exit. You get the same one-shot UX whether the target is local or in CF.
+
+Every command handles SIGINT, SIGTERM, and SIGHUP (a closed terminal). The
+first signal stops the command, including while it is still connecting. Later
+signals are ignored until the tunnel is closed and the target lock released.
+`log` and `watch` end with their `{"stopped":"signal"}` trailer and exit 0; the
+other commands report `ABORTED`.
+
+On a large app, `Debugger.enable` streams every loaded script before it
+answers, which over a slow tunnel can take well over a minute. The command
+waits as long as scripts keep arriving, and fails only after 60 seconds without
+one. If the target process exits while a command is attached, for example
+during a restart, the command disconnects so that the process can end; Node
+otherwise keeps it alive until every debugger client is gone.
 
 The tunnel forwards one inspector port. Nested NodeWorker sessions carried by
 that inspector connection are auto-attached by breakpoint-oriented commands and

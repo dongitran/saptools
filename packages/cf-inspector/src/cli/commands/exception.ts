@@ -11,7 +11,6 @@ import type {
   InspectorSessionGroup,
   PauseOnExceptionsState,
 } from "../../inspector/index.js";
-import { parseRemoteRoot } from "../../pathMapper.js";
 import { captureSnapshot } from "../../snapshot/capture.js";
 import { DEFAULT_MAX_VALUE_LENGTH } from "../../snapshot/values.js";
 import { CfInspectorError } from "../../types.js";
@@ -22,7 +21,13 @@ import type { ExceptionCommandOptions, Target } from "../commandTypes.js";
 import { writeArmedEvent, writeHumanSnapshot, writeJson } from "../output.js";
 import { withTerminationSignal } from "../signals.js";
 import { parsePositiveInt, resolveTargetWithCurrentCfTarget, withSessions } from "../target.js";
-import { pauseEndedAt, roundDurationMs, warnOnCaptureMutationRisk, withPausedDuration } from "../warnings.js";
+import {
+  parseRemoteRootOption,
+  pauseEndedAt,
+  roundDurationMs,
+  warnOnCaptureMutationRisk,
+  withPausedDuration,
+} from "../warnings.js";
 
 const VALID_PAUSE_TYPES: readonly PauseOnExceptionsState[] = ["uncaught", "caught", "all"];
 
@@ -70,7 +75,7 @@ function prepareExceptionCommand(opts: ExceptionCommandOptions, target: Target):
     target,
     state: stateRaw as PauseOnExceptionsState,
     captures: parseCaptureList(opts.capture),
-    remoteRoot: parseRemoteRoot(opts.remoteRoot),
+    remoteRoot: parseRemoteRootOption(opts.remoteRoot),
     timeoutMs: timeoutSec * 1000,
     maxValueLength,
     ...(stackDepth === undefined ? {} : { stackDepth }),

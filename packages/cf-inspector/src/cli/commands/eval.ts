@@ -3,6 +3,7 @@ import process from "node:process";
 import { evaluateGlobal } from "../../inspector/runtime.js";
 import type { EvalCommandOptions } from "../commandTypes.js";
 import { writeJson } from "../output.js";
+import { withTerminationSignal } from "../signals.js";
 import { resolveTargetWithCurrentCfTarget, withSession } from "../target.js";
 import { warnOnMutationRisk } from "../warnings.js";
 
@@ -12,9 +13,9 @@ export async function handleEval(opts: EvalCommandOptions): Promise<void> {
   // A global evaluation needs neither the Debugger nor the Runtime domain:
   // skipping them avoids streaming every loaded script and the console
   // history, and keeps a `debugger` statement from pausing the target.
-  const result = await withSession(target, async (session) => {
+  const result = await withTerminationSignal(async (signal) => await withSession(target, async (session) => {
     return await evaluateGlobal(session, opts.expr);
-  }, { enableDomains: false });
+  }, { enableDomains: false, signal }));
   if (opts.json) {
     writeJson(result);
     if (result.exceptionDetails !== undefined) {

@@ -76,9 +76,53 @@ export function parseRemoteRoot(value: string | undefined): RemoteRootSetting {
   return { kind: "literal", value: stripTrailingSlash(trimmed) };
 }
 
+/**
+ * Compiles a breakpoint URL pattern the way V8 compiles a `urlRegex`: without
+ * flags. This is the one place a pattern from `--remote-root` becomes a
+ * RegExp in this process. Its raw-regex mode is an intentional, documented
+ * escape hatch: every other input goes through `escapeRegExp`, and
+ * `assertSafeRemoteRootPattern` rejects patterns over 200 chars and the
+ * classic nested-quantifier ReDoS shape first. Escaping it, the only sanitizer
+ * CodeQL's js/regex-injection query recognizes, would defeat the feature.
+ */
+export function compileUrlRegex(source: string): RegExp {
+  // codeql[js/regex-injection]
+  return new RegExp(source);
+}
+
 function toRegex(pattern: string, flags: string): RemoteRootSetting {
   assertSafeRemoteRootPattern(pattern);
+  try {
+    compileUrlRegex(pattern);
+  } catch (error: unknown) {
+    throw new CfInspectorError(
+      "INVALID_REMOTE_ROOT",
+      `--remote-root regex does not compile: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
   return { kind: "regex", pattern, flags };
+}
+
+/**
+ * True when `pattern` holds a "/" that is neither escaped nor inside a
+ * character class. Such a slash would end a JavaScript regex literal, so a
+ * value containing one is a path, not `/pattern/flags`.
+ */
+function hasBareSlash(pattern: string): boolean {
+  let inClass = false;
+  for (let i = 0; i < pattern.length; i++) {
+    const char = pattern[i];
+    if (char === "\\") {
+      i++;
+    } else if (char === "[") {
+      inClass = true;
+    } else if (char === "]") {
+      inClass = false;
+    } else if (char === "/" && !inClass) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function parseSlashDelimited(value: string): { pattern: string; flags: string } | undefined {
@@ -90,13 +134,16 @@ function parseSlashDelimited(value: string): { pattern: string; flags: string } 
     return undefined;
   }
   const flags = value.slice(closing + 1);
+  const pattern = value.slice(1, closing);
   // Disambiguate with literal paths: a path like "/home/vcap/app/" would parse
-  // as `/<pattern>/` with empty flags. We require non-empty flags for the
-  // slash-delimited form; flagless regexes must use the explicit "regex:" prefix.
-  if (flags.length === 0 || !REGEX_FLAGS_PATTERN.test(flags)) {
+  // as `/<pattern>/` with empty flags, so the slash-delimited form needs
+  // flags; flagless regexes use the explicit "regex:" prefix. A path such as
+  // "/home/vcap/app/node_modules/ms" ends in what looks like flags, but its
+  // pattern part holds bare slashes, which no regex literal can.
+  if (flags.length === 0 || !REGEX_FLAGS_PATTERN.test(flags) || hasBareSlash(pattern)) {
     return undefined;
   }
-  return { pattern: value.slice(1, closing), flags };
+  return { pattern, flags };
 }
 
 function findLastUnescapedSlash(value: string): number {
@@ -148,8 +195,12 @@ function escapeRegExp(value: string): string {
   return value.replaceAll(/[.*+?^${}()|[\]\\]/g, String.raw`\$&`);
 }
 
+/**
+ * Drops a leading "./", "../", or slash, so the path matches as a suffix of
+ * the script URL. A dot that starts a name, as in ".next/server", is kept.
+ */
 function normalizeRelative(file: string): string {
-  return file.replaceAll(/^[./\\]+/g, "").replaceAll("\\", "/");
+  return file.replaceAll("\\", "/").replace(/^(?:\.{1,2}\/|\/)+/, "");
 }
 
 function dropExtension(file: string): { stem: string; matchedExt: boolean } {
