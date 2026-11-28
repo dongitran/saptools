@@ -54,13 +54,15 @@ function buildReporter(sentinel: string, bindingName: string, maxValueLength: nu
   return [
     "((read) => {",
     `const globalObject = ${GLOBAL_OBJECT};`,
-    "const { JSON: json, Date: date, String: text } = globalObject;",
+    "const { JSON: json, Date: date, String: text, Array: list, ArrayBuffer: buffers, Map: lookup } = globalObject;",
     "const render = (value) => {",
     "const kind = typeof value;",
     "if (kind === \"string\") { return value; }",
     "if (kind === \"bigint\") { return text(value) + \"n\"; }",
     "if (kind === \"number\") { return value === 0 && 1 / value < 0 ? \"-0\" : text(value); }",
     "const ancestors = [];",
+    // The head that stands in for a long array, mapped to that array.
+    "const heads = new lookup();",
     // `room` counts characters the rendering has at least produced: one per
     // value, and a string's length. Whatever comes after the budget would land
     // beyond the cut anyway, so it is left out, and a long string is cut to
@@ -77,10 +79,18 @@ function buildReporter(sentinel: string, bindingName: string, maxValueLength: nu
     "room -= 1;",
     "if (typeof item === \"bigint\") { return text(item) + \"n\"; }",
     "if (typeof item !== \"object\" || item === null) { return item; }",
-    "while (ancestors.length > 0 && ancestors[ancestors.length - 1] !== this) { ancestors.pop(); }",
+    "const holder = heads.get(this) ?? this;",
+    "while (ancestors.length > 0 && ancestors[ancestors.length - 1] !== holder) { ancestors.pop(); }",
     "if (ancestors.includes(item)) { return \"[Circular]\"; }",
     "ancestors.push(item);",
-    "return item;",
+    // JSON.stringify visits every slot of an array, writing null for each one
+    // left out, so an array longer than the budget is replaced by its head.
+    "const indexed = list.isArray(item) || (buffers.isView(item) && typeof item.length === \"number\");",
+    "if (!indexed || !(item.length > room)) { return item; }",
+    "const head = list.isArray(item) ? [] : {};",
+    "for (let i = 0; i < room; i += 1) { head[i] = item[i]; }",
+    "heads.set(head, item);",
+    "return head;",
     "}) ?? text(value);",
     "};",
     "let payload;",

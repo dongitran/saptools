@@ -129,6 +129,23 @@ describe("buildLogpointCondition", () => {
     expect(Number(event?.["n"])).toBeLessThan(1_000);
   });
 
+  it("renders only the head of a long or sparse array", () => {
+    const sparse = "(() => { const list = []; list[5_000_000] = 1; return { list }; })()";
+    const [event] = payloadsOf(buildLogpointCondition(sentinel, sparse, { maxValueLength: 100 }));
+    expect(String(event?.["v"])).toBe(`{"list":[${"null,".repeat(18)}n`);
+    expect(Number(event?.["n"])).toBeLessThan(1_000);
+    const typed = "({ bytes: new Uint8Array(5_000_000) })";
+    const [bytes] = payloadsOf(buildLogpointCondition(sentinel, typed, { maxValueLength: 40 }));
+    expect(String(bytes?.["v"])).toBe("{\"bytes\":{\"0\":0,\"1\":0,\"2\":0,\"3\":0,\"4\":0,");
+    expect(Number(bytes?.["n"])).toBeLessThan(1_000);
+  });
+
+  it("still marks a reference back to an array that was cut to its head", () => {
+    const loop = "(() => { const list = [1, 2, 3, 4, 5, 6, 7, 8, 9]; list[0] = list; return list; })()";
+    const [event] = payloadsOf(buildLogpointCondition(sentinel, loop, { maxValueLength: 12 }));
+    expect(String(event?.["v"])).toBe("[\"[Circular]");
+  });
+
   it("calls a getter of the value once", () => {
     const counted = "(() => { globalThis.__getterCalls = 0; return { get id() { globalThis.__getterCalls += 1; return 7n; } }; })()";
     const evaluation = evaluateInFrame(`${buildLogpointCondition(sentinel, counted)} || globalThis.__getterCalls`);
