@@ -166,6 +166,26 @@ describe("buildLogpointCondition", () => {
     expect(Number(event?.["n"])).toBeLessThan(1_000);
   });
 
+  it("does not run the getter of a property whose name alone uses up the budget", () => {
+    const named = [
+      "(() => {",
+      "globalThis.__reads = 0;",
+      "const o = { a: 1 };",
+      "Object.defineProperty(o, \"k\".repeat(200), { enumerable: true, get() { globalThis.__reads += 1; return 2; } });",
+      "return o;",
+      "})()",
+    ].join(" ");
+    const evaluation = evaluateInFrame(`${buildLogpointCondition(sentinel, named, { maxValueLength: 100 })} || globalThis.__reads`);
+    expect(evaluation.results).toEqual([0]);
+    const event = JSON.parse(evaluation.payloads[0] ?? "{}") as Record<string, unknown>;
+    expect(event["v"]).toBe(`{"a":1,"${"k".repeat(92)}`);
+  });
+
+  it("still leaves out a property with a long name whose value JSON leaves out", () => {
+    const skipped = "(() => { const o = {}; o[\"k\".repeat(200)] = undefined; o.b = 1; return o; })()";
+    expect(payloadsOf(buildLogpointCondition(sentinel, skipped, { maxValueLength: 100 }))[0]).toMatchObject({ v: "{\"b\":1}" });
+  });
+
   it("cuts a long string after a property name whose escaped form used up the budget", () => {
     const escaped = "(() => { const o = {}; o[\"\\u0001\".repeat(10)] = \"x\".repeat(1_000_000); return o; })()";
     const [event] = payloadsOf(buildLogpointCondition(sentinel, escaped, { maxValueLength: 20 }));

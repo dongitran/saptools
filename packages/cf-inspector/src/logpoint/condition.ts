@@ -206,12 +206,20 @@ function buildContainerWriters(): readonly string[] {
     "for (const name in object) {",
     "if (room <= 0) { break; }",
     "if (!owns.call(object, name) || skip(name)) { continue; }",
+    "const quoted = json.stringify(name.length > room ? name.slice(0, room) : name);",
+    // A name that uses up the budget leaves no room for its value, so the
+    // value is not read: the descriptor tells, without running a getter or
+    // toJSON, whether JSON.stringify would write the property at all.
+    "if ((first ? 0 : 1) + quoted.length + 1 >= room) {",
+    "const described = objects.getOwnPropertyDescriptor(object, name);",
+    "if (described !== undefined && \"value\" in described && !writable(described.value)) { continue; }",
+    "emit((first ? \"\" : \",\") + quoted);",
+    "break;",
+    "}",
     "const member = resolve(object[name], name);",
     "if (!writable(member)) { continue; }",
-    "if (!first) { emit(\",\"); }",
+    "emit((first ? \"\" : \",\") + quoted + \":\");",
     "first = false;",
-    "emitString(name);",
-    "emit(\":\");",
     "write(member);",
     "}",
     "};",
