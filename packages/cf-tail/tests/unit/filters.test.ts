@@ -1,5 +1,5 @@
 import type { ParsedLogRow } from "@saptools/cf-logs";
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   applyAppFilter,
@@ -53,6 +53,13 @@ describe("buildAppFilter", () => {
     expect(filter.includeRegex.length).toBe(1);
     expect(filter.includeRegex[0]?.test("demo-app")).toBe(true);
   });
+
+  it("skips blank regex patterns instead of compiling a match-everything regex", () => {
+    const filter = buildAppFilter({ includeRegex: ["", "   ", " ^api- "], excludeRegex: [" "] });
+    expect(filter.includeRegex.map((pattern) => pattern.source)).toEqual(["^api-"]);
+    expect(filter.excludeRegex).toEqual([]);
+    expect(matchesAppFilter("worker", filter)).toBe(false);
+  });
 });
 
 describe("matchesAppFilter", () => {
@@ -76,6 +83,13 @@ describe("matchesAppFilter", () => {
     const filter = buildAppFilter({ excludeRegex: ["-canary$"] });
     expect(matchesAppFilter("api-canary", filter)).toBe(false);
     expect(matchesAppFilter("api-prod", filter)).toBe(true);
+  });
+
+  it("keeps an app named in the include list even when no include regex matches it", () => {
+    const filter = buildAppFilter({ include: ["worker"], includeRegex: ["^api-"] });
+    expect(matchesAppFilter("worker", filter)).toBe(true);
+    expect(matchesAppFilter("api-orders", filter)).toBe(true);
+    expect(matchesAppFilter("batch", filter)).toBe(false);
   });
 });
 
@@ -105,6 +119,10 @@ describe("parseDurationMs", () => {
     expect(parseDurationMs("")).toBeUndefined();
     expect(parseDurationMs("abc")).toBeUndefined();
     expect(parseDurationMs("-1s")).toBeUndefined();
+  });
+
+  it("returns undefined for an amount too large to represent", () => {
+    expect(parseDurationMs(`1${"0".repeat(400)}s`)).toBeUndefined();
   });
 });
 
@@ -215,5 +233,33 @@ describe("filterTailRows", () => {
     ];
     const result = filterTailRows(rows, { maxRows: 2 });
     expect(result.map((row) => row.message)).toEqual(["b", "c"]);
+  });
+
+  it("drops rows without a three-digit HTTP status once a status filter is set", () => {
+    const rows = [
+      buildRow({ id: 1, status: "" }),
+      buildRow({ id: 2, status: "-" }),
+      buildRow({ id: 3, status: "503" }),
+    ];
+    expect(filterTailRows(rows, { statusMin: 500 }).map((row) => row.id)).toEqual([3]);
+  });
+});
+
+describe("filterTailRows time windows", () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-04-12T02:15:00.000Z"));
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("drops rows whose timestamp cannot be parsed", () => {
+    const rows = [
+      buildRow({ id: 1, timestampRaw: "N/A" }),
+      buildRow({ id: 2, timestampRaw: "2026-04-12T09:14:30.00+0700" }),
+    ];
+    expect(filterTailRows(rows, { sinceMs: 60_000 }).map((row) => row.id)).toEqual([2]);
   });
 });

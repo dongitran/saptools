@@ -1,8 +1,8 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   cfApp,
@@ -87,6 +87,46 @@ describe("CF command runner", () => {
       },
     );
     expect(prepared.context.credentials?.email).toBe("user@example.com");
+  });
+
+  it("prepares CF CLI sessions with the CF binary named in the runtime env and the caller's abort signal", async () => {
+    const cfBin = join(cfHomeDir, "logging-cf.mjs");
+    await writeFile(cfBin, [
+      "import { appendFileSync } from 'node:fs';",
+      "import { join } from 'node:path';",
+      "appendFileSync(join(process.env.CF_HOME, 'calls.log'), `${process.argv.slice(2).join(' ')}\\n`);",
+      "if (process.argv[2] === 'auth' && (!process.env.CF_USERNAME || !process.env.CF_PASSWORD)) process.exit(9);",
+      "process.stdout.write('OK\\n');",
+    ].join("\n"), "utf8");
+    const controller = new AbortController();
+
+    const prepared = await prepareCfCliSession(
+      { region: "custom", org: "org", space: "dev", app: "demo-app", apiEndpoint: "https://api.example.test" },
+      cfHomeDir,
+      {
+        env: { CF_EXPLORER_CF_BIN: cfBin },
+        credentials: { email: "user@example.com", password: "secret" },
+        signal: controller.signal,
+      },
+    );
+
+    expect(prepared.context).not.toHaveProperty("cfBin");
+    expect(prepared.context.env).toEqual({ CF_EXPLORER_CF_BIN: cfBin });
+    expect(prepared.context.signal).toBe(controller.signal);
+    await expect(readFile(join(cfHomeDir, "calls.log"), "utf8")).resolves.toBe(
+      "api https://api.example.test\nauth\ntarget -o org -s dev\n",
+    );
+  });
+
+  it("does not schedule retries when the CF CLI cannot be spawned", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      await expect(runCfCommand(["app", "demo-app"], { cfBin: join(cfHomeDir, "missing-cf"), cfHomeDir }))
+        .rejects.toMatchObject({ code: "REMOTE_COMMAND_FAILED", message: expect.stringContaining("ENOENT") });
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("wraps CF app, SSH, and lifecycle commands", async () => {

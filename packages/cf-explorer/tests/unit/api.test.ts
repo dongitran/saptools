@@ -109,6 +109,37 @@ describe("discovery API", () => {
       expect.objectContaining({ cfHomeDir: "/tmp/cf-home" }),
       undefined,
     );
+
+    await listInstances({ target, maxBytes: 4096 });
+    expect(mocks.cfApp).toHaveBeenLastCalledWith(
+      target,
+      expect.objectContaining({ cfHomeDir: "/tmp/cf-home" }),
+      { maxBytes: 4096 },
+    );
+  });
+
+  it("reports the requested line as the view window when the remote file yields no lines", async () => {
+    mocks.executeRemoteScript.mockResolvedValue({ stdout: "", durationMs: 3, truncated: false });
+
+    await expect(viewRemote({ target, file: "/workspace/app/src/short.js", line: 42 })).resolves.toMatchObject({
+      file: "/workspace/app/src/short.js",
+      startLine: 42,
+      endLine: 42,
+      lines: [],
+    });
+  });
+
+  it("drops truncated output that does not contain a single complete protocol row", async () => {
+    mocks.executeRemoteScript.mockResolvedValue({
+      stdout: "CFX\tROOT\t/workspace/partial-root-without-line-break",
+      durationMs: 4,
+      truncated: true,
+    });
+
+    await expect(roots({ target })).resolves.toMatchObject({
+      meta: { truncated: true },
+      roots: [],
+    });
   });
 
 

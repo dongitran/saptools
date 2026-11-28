@@ -91,6 +91,9 @@ describe("Jira URL builders", () => {
     expect(buildJiraIssueTransitionsUrl(baseUrl, "OPS-123")).toBe(
       "http://127.0.0.1:30129/ex/jira/cloud-1/rest/api/3/issue/OPS-123/transitions",
     );
+    expect(buildJiraIssueTransitionsUrl(baseUrl, "OPS-123", { expandFields: true })).toBe(
+      "http://127.0.0.1:30129/ex/jira/cloud-1/rest/api/3/issue/OPS-123/transitions?expand=transitions.fields",
+    );
     expect(buildJiraIssueWorklogUrl(baseUrl, "OPS-123")).toBe(
       "http://127.0.0.1:30129/ex/jira/cloud-1/rest/api/3/issue/OPS-123/worklog",
     );

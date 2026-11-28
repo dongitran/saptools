@@ -1,23 +1,32 @@
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+// cspell:words multicheckboxes
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import {
   customFieldSnapshotPath,
+  pinnedCustomFieldsPath,
   readCustomFieldSnapshot,
   readPinnedCustomFields,
   writeCustomFieldSnapshot,
   writePinnedCustomFields,
 } from "../../src/custom-field-store.js";
-import { buildIssueFieldUpdate, parseFieldAssignment, resolveAllowedFieldOptionValue } from "../../src/custom-field-values.js";
+import {
+  buildIssueFieldUpdate,
+  collectFieldValueInputs,
+  parseFieldAssignment,
+  parseFieldFileAssignment,
+  resolveAllowedFieldOptionValue,
+} from "../../src/custom-field-values.js";
 import {
   createCustomFieldSnapshot,
   customFieldTypeSuffix,
   normalizeFieldSchema,
   searchCustomFields,
 } from "../../src/custom-fields.js";
+import type { JiraIssueEditableField } from "../../src/custom-fields.js";
 
 const textareaField = {
   id: "customfield_10101",
@@ -240,6 +249,116 @@ describe("custom field helpers", () => {
     expect(normalizeFieldSchema(undefined)).toEqual({ custom: null, items: null, type: "any" });
     expect(customFieldTypeSuffix({ schema: { type: "array", items: "option", custom: null } })).toBe("option");
     expect(customFieldTypeSuffix({ schema: { type: "string", items: null, custom: "textfield" } })).toBe("textfield");
+  });
+});
+
+describe("custom field value inputs and conversion edge cases", () => {
+  it("rejects a field name that is only whitespace", () => {
+    expect(() => parseFieldAssignment("   =value", "--field")).toThrow("--field must include a non-empty field name.");
+  });
+
+  it("reads --field-file values from a trimmed path after inline values and requires a path", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "jira-field-file-"));
+    try {
+      const notesPath = join(dir, "notes.txt");
+      await writeFile(notesPath, "Line one\nLine two", "utf8");
+
+      await expect(collectFieldValueInputs(["Environment=prod"], [`Release Notes= ${notesPath} `])).resolves.toEqual([
+        { fieldName: "Environment", value: "prod" },
+        { fieldName: "Release Notes", value: "Line one\nLine two" },
+      ]);
+      await expect(collectFieldValueInputs()).resolves.toEqual([]);
+      await expect(parseFieldFileAssignment("Release Notes=   ", "--field-file")).rejects.toThrow(
+        "--field-file must include a non-empty file path.",
+      );
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("requires at least one value and refuses pinned display names that collide", () => {
+    const teamA = { id: "customfield_201", name: "Team", schema: { custom: null, items: null, type: "string" } };
+    const teamB = { ...teamA, id: "customfield_202", name: "team" };
+
+    expect(() => buildIssueFieldUpdate({
+      editableFields: new Map(),
+      issueKey: "OPS-123",
+      pinnedFields: [teamA],
+      values: [],
+    })).toThrow("At least one --field or --field-file value is required.");
+    expect(() => buildIssueFieldUpdate({
+      editableFields: new Map([
+        [teamA.id, editableField(teamA.id, teamA.name, teamA.schema)],
+        [teamB.id, editableField(teamB.id, teamB.name, teamB.schema)],
+      ]),
+      issueKey: "OPS-123",
+      pinnedFields: [teamA, teamB],
+      values: [{ fieldName: "Team", value: "Core" }],
+    })).toThrow('Pinned field name "Team" is ambiguous. Unpin duplicate display names before updating.');
+  });
+
+  it("uses the pinned schema when edit metadata has none and splits multi-checkbox values", () => {
+    const environment = pinnedField("customfield_301", "Environment", "string", null, "textfield");
+    const platforms = pinnedField("customfield_302", "Platforms", "array", "string", "multicheckboxes");
+
+    expect(buildIssueFieldUpdate({
+      editableFields: new Map<string, JiraIssueEditableField>([
+        [environment.id, { allowedValues: [], id: environment.id, name: environment.name, required: false, schema: null }],
+        [platforms.id, editableField(platforms.id, platforms.name, platforms.schema, [
+          { id: "1", value: "Web" },
+          { id: "2", value: "Mobile" },
+        ])],
+      ]),
+      issueKey: "OPS-123",
+      pinnedFields: [environment, platforms],
+      values: [
+        { fieldName: "Environment", value: "prod" },
+        { fieldName: "Platforms", value: "web, Mobile" },
+      ],
+    })).toEqual({
+      fields: { customfield_301: "prod", customfield_302: [{ id: "1" }, { id: "2" }] },
+      names: ["Environment", "Platforms"],
+    });
+  });
+
+  it("answers with the option value or name when the matching option has no string id", () => {
+    expect(resolveAllowedFieldOptionValue("gold", "Tier", [{ value: "Gold" }])).toEqual({ value: "Gold" });
+    expect(resolveAllowedFieldOptionValue("Gold", "Tier", [{ id: 7, name: "Gold" }])).toEqual({ value: "Gold" });
+    expect(resolveAllowedFieldOptionValue("Gold", "Tier", ["Gold", null, { id: "3", value: "Gold" }])).toEqual({ id: "3" });
+  });
+});
+
+describe("custom field snapshot store", () => {
+  it("stamps and sorts a snapshot, reads it back, and ignores files with an unexpected shape", async () => {
+    const homeDir = await mkdtemp(join(tmpdir(), "jira-snapshot-"));
+    vi.useFakeTimers({ now: new Date("2026-07-02T00:00:00.000Z"), toFake: ["Date"] });
+    try {
+      const snapshot = createCustomFieldSnapshot({
+        cloudId: "cloud-1",
+        cloudName: "Example",
+        fields: [
+          { ...textareaField, id: "customfield_9", key: "customfield_9", name: "Zeta" },
+          { ...textareaField, id: "customfield_2", key: "customfield_2", name: "Alpha" },
+          { ...textareaField, id: "customfield_1", key: "customfield_1", name: "Alpha", schema: { custom: null, items: null, type: "string" } },
+        ],
+        totalFromApi: 3,
+      });
+      vi.useRealTimers();
+
+      expect(snapshot.discoveredAt).toBe("2026-07-02T00:00:00.000Z");
+      expect(snapshot.fields.map((field) => field.id)).toEqual(["customfield_1", "customfield_2", "customfield_9"]);
+
+      await writeCustomFieldSnapshot(snapshot, { homeDir });
+      await expect(readCustomFieldSnapshot("cloud-1", { homeDir })).resolves.toEqual(snapshot);
+
+      await writeFile(customFieldSnapshotPath("cloud-1", { homeDir }), JSON.stringify({ ...snapshot, version: 2 }), "utf8");
+      await writeFile(pinnedCustomFieldsPath("cloud-1", { homeDir }), JSON.stringify({ version: 1, fields: "none" }), "utf8");
+      await expect(readCustomFieldSnapshot("cloud-1", { homeDir })).resolves.toBeNull();
+      await expect(readPinnedCustomFields("cloud-1", { homeDir })).resolves.toBeNull();
+    } finally {
+      vi.useRealTimers();
+      await rm(homeDir, { recursive: true, force: true });
+    }
   });
 });
 

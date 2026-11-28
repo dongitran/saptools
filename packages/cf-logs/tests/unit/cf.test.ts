@@ -334,3 +334,172 @@ describe("cf transport", () => {
     expect(apps).toEqual([{ name: "demo-api", runningInstances: 2 }]);
   });
 });
+
+type ExecFileCallback = (error: Error | null, stdout: string, stderr: string) => void;
+
+function respondWith(
+  error: Error | null,
+  stdout = "",
+  stderr = "",
+): (command: string, args: readonly string[], options: unknown, callback: ExecFileCallback) => void {
+  return (_command, _args, _options, callback) => {
+    callback(error, stdout, stderr);
+  };
+}
+
+describe("cf transport edge cases", () => {
+  beforeEach(() => {
+    execFileMock.mockReset();
+    spawnMock.mockReset();
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it("resolveApiEndpoint reports missing and blank regions and ignores an empty api endpoint", async () => {
+    const { resolveApiEndpoint } = await import("../../src/cf.js");
+
+    expect(() => resolveApiEndpoint({ apiEndpoint: "" })).toThrow(/^Unknown CF region: <missing>$/);
+    expect(() => resolveApiEndpoint({ region: "" })).toThrow(/^Unknown CF region: $/);
+  });
+
+  it("parseCfAppsOutput ignores output without a header and rows without a state", async () => {
+    const { parseCfAppsOutput } = await import("../../src/cf.js");
+
+    expect(parseCfAppsOutput("No apps found.")).toEqual([]);
+    expect(
+      parseCfAppsOutput(["name  requested state  processes  routes", "orphan-row", "demo-idle  stopped"].join("\n")),
+    ).toEqual([{ name: "demo-idle", requestedState: "stopped", runningInstances: 0 }]);
+  });
+
+  it("runs node script cf commands through the current node binary", async () => {
+    execFileMock.mockImplementation(respondWith(null, "log-output"));
+    spawnMock.mockReturnValue({ killed: false, kill: vi.fn() });
+    const { fetchRecentLogsFromTarget, spawnLogStreamFromTarget } = await import("../../src/cf.js");
+
+    await expect(fetchRecentLogsFromTarget({ appName: "demo-app", command: "/opt/fake/cf.mjs" })).resolves.toBe(
+      "log-output",
+    );
+    spawnLogStreamFromTarget({ appName: "demo-app", command: "fake-cf.JS" });
+
+    expect(execFileMock).toHaveBeenCalledWith(
+      process.execPath,
+      ["/opt/fake/cf.mjs", "logs", "demo-app", "--recent"],
+      expect.any(Object),
+      expect.any(Function),
+    );
+    expect(spawnMock).toHaveBeenCalledWith(
+      process.execPath,
+      ["fake-cf.JS", "logs", "demo-app"],
+      expect.objectContaining({ stdio: ["ignore", "pipe", "pipe"] }),
+    );
+  });
+
+  it("spawnLogStreamFromTarget stop() kills the child process only once", async () => {
+    const child = {
+      killed: false,
+      kill: vi.fn(() => {
+        child.killed = true;
+        return true;
+      }),
+    };
+    spawnMock.mockReturnValue(child);
+    const { spawnLogStreamFromTarget } = await import("../../src/cf.js");
+
+    const handle = spawnLogStreamFromTarget({ appName: "demo-app" });
+    handle.stop();
+    handle.stop();
+
+    expect(handle.process).toBe(child);
+    expect(child.kill).toHaveBeenCalledTimes(1);
+  });
+
+  it("reports only the failure summary when the cf CLI fails without stderr", async () => {
+    const failure = new Error("Command failed: cf logs demo-app --recent");
+    execFileMock.mockImplementation(respondWith(failure, "", "   "));
+    const { fetchRecentLogsFromTarget } = await import("../../src/cf.js");
+
+    const attempt = fetchRecentLogsFromTarget({ appName: "demo-app" });
+
+    await expect(attempt).rejects.toThrow(/^Failed to fetch recent logs for app "demo-app"\.$/);
+    await expect(attempt).rejects.toHaveProperty("cause", failure);
+    expect(execFileMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("collapses whitespace in stderr detail and bounds it to 180 characters", async () => {
+    execFileMock.mockImplementation(respondWith(new Error("Command failed"), "", `FAILED\n  ${"x".repeat(300)}`));
+    const { fetchRecentLogsFromTarget } = await import("../../src/cf.js");
+
+    await expect(fetchRecentLogsFromTarget({ appName: "demo-app" })).rejects.toThrow(
+      `Failed to fetch recent logs for app "demo-app". (cli: FAILED ${"x".repeat(173)})`,
+    );
+  });
+
+  it("keeps SAP credentials out of every recent-logs cf child env and hands them only to api and auth", async () => {
+    vi.stubEnv("SAP_EMAIL", "operator@example.test");
+    vi.stubEnv("SAP_PASSWORD", "credential-placeholder");
+    vi.stubEnv("CF_USERNAME", undefined);
+    vi.stubEnv("CF_PASSWORD", undefined);
+    const envs: NodeJS.ProcessEnv[] = [];
+    execFileMock.mockImplementation(
+      (
+        _command: string,
+        _args: readonly string[],
+        options: { readonly env: NodeJS.ProcessEnv },
+        callback: ExecFileCallback,
+      ) => {
+        envs.push(options.env);
+        callback(null, "", "");
+      },
+    );
+    const { fetchRecentLogs } = await import("../../src/cf.js");
+
+    await fetchRecentLogs({
+      region: "ap10",
+      email: "cli-user@example.test",
+      password: "cli-credential-placeholder",
+      org: "sample-org",
+      space: "sample",
+      app: "demo-app",
+    });
+
+    expect(envs).toHaveLength(4);
+    for (const env of envs) {
+      expect(env).not.toHaveProperty("SAP_EMAIL");
+      expect(env).not.toHaveProperty("SAP_PASSWORD");
+    }
+    expect(envs.map((env) => env["CF_USERNAME"])).toEqual([
+      "cli-user@example.test",
+      "cli-user@example.test",
+      undefined,
+      undefined,
+    ]);
+    expect(envs.map((env) => env["CF_PASSWORD"])).toEqual([
+      "cli-credential-placeholder",
+      "cli-credential-placeholder",
+      undefined,
+      undefined,
+    ]);
+  });
+
+  it("keeps SAP credentials out of the streaming cf child env", async () => {
+    vi.stubEnv("SAP_EMAIL", "operator@example.test");
+    vi.stubEnv("SAP_PASSWORD", "credential-placeholder");
+    const envs: NodeJS.ProcessEnv[] = [];
+    spawnMock.mockImplementation(
+      (_command: string, _args: readonly string[], options: { readonly env: NodeJS.ProcessEnv }) => {
+        envs.push(options.env);
+        return { killed: false, kill: vi.fn() };
+      },
+    );
+    const { spawnLogStreamFromTarget } = await import("../../src/cf.js");
+
+    spawnLogStreamFromTarget({ appName: "demo-app", cfHomeDir: "/tmp/cf-logs-stream-home" });
+
+    expect(envs).toHaveLength(1);
+    expect(envs[0]).not.toHaveProperty("SAP_EMAIL");
+    expect(envs[0]).not.toHaveProperty("SAP_PASSWORD");
+    expect(envs[0]?.["CF_HOME"]).toBe("/tmp/cf-logs-stream-home");
+  });
+});

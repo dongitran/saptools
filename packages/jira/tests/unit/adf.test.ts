@@ -143,4 +143,13 @@ describe("ADF helpers", () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  it("rejects a blank body file path before reading anything", async () => {
+    await expect(readJiraAdfBodyInput({ textFile: "   " })).rejects.toThrow(
+      "--text-file must include a non-empty file path.",
+    );
+    await expect(readJiraAdfBodyInput({ adfFile: "" })).rejects.toThrow(
+      "--adf-file must include a non-empty file path.",
+    );
+  });
 });

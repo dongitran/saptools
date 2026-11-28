@@ -232,4 +232,121 @@ describe("session storage", () => {
     expect(toSessionTarget(session)).toMatchObject({ app: "demo-app", process: "web", instance: 0 });
     await cleanupSessionFiles(session, homeDir);
   });
+
+  it("prunes sessions owned by another host without deleting that host's files", async () => {
+    const sessionId = "remote-owned";
+    const cfHome = sessionCfHomeDir(sessionId, homeDir);
+    await mkdir(cfHome, { recursive: true });
+    await writeFile(join(cfHome, "config.json"), "{}", "utf8");
+    await writeFile(
+      join(homeDir, "sessions.json"),
+      JSON.stringify({ version: 1, sessions: [validSessionRecord(sessionId, { hostname: `${hostname()}-other` })] }),
+      "utf8",
+    );
+
+    expect(await listExplorerSessions(homeDir)).toEqual([]);
+    const persisted = JSON.parse(await readFile(join(homeDir, "sessions.json"), "utf8")) as unknown;
+    expect(persisted).toEqual({ version: 1, sessions: [] });
+    expect(await pathExists(join(cfHome, "config.json"))).toBe(true);
+  });
+
+  it("drops non-object records and records whose target is not an object", async () => {
+    await writeFile(
+      join(homeDir, "sessions.json"),
+      JSON.stringify({
+        version: 1,
+        sessions: [
+          null,
+          "session-as-string",
+          { ...validSessionRecord("target-missing"), target: null },
+          validSessionRecord("valid"),
+        ],
+      }),
+      "utf8",
+    );
+
+    expect((await listExplorerSessions(homeDir)).map((session) => session.sessionId)).toEqual(["valid"]);
+  });
+
+  it("patches only the provided session fields and leaves other sessions untouched", async () => {
+    const target = { region: "ap10", org: "org", space: "dev", app: "demo-app" };
+    const first = await registerExplorerSession({
+      sessionId: "session-first",
+      brokerPid: process.pid,
+      target,
+      process: "web",
+      instance: 0,
+      homeDir,
+      status: "ready",
+    });
+    const second = await registerExplorerSession({
+      sessionId: "session-second",
+      brokerPid: process.pid,
+      target,
+      process: "worker",
+      instance: 1,
+      homeDir,
+    });
+
+    const updated = await updateExplorerSession(homeDir, first.sessionId, {
+      brokerPid: process.ppid,
+      message: "Broker restarted after an idle timeout.",
+    });
+
+    expect(updated).toEqual({
+      ...first,
+      brokerPid: process.ppid,
+      message: "Broker restarted after an idle timeout.",
+    });
+    expect(updated).not.toHaveProperty("sshPid");
+    await expect(readExplorerSession(homeDir, second.sessionId)).resolves.toEqual(second);
+  });
+
+  it("surfaces unreadable state files instead of silently resetting them", async () => {
+    await mkdir(join(homeDir, "sessions.json"));
+
+    await expect(listExplorerSessions(homeDir)).rejects.toMatchObject({ code: "EISDIR" });
+  });
+
+  it("propagates stat failures other than a missing path", async () => {
+    await writeFile(join(homeDir, "regular-file"), "x", "utf8");
+
+    await expect(pathExists(join(homeDir, "regular-file", "child"))).rejects.toMatchObject({ code: "ENOTDIR" });
+  });
+
+  it("treats socket and cf-home removal as best effort", async () => {
+    const session = await registerExplorerSession({
+      sessionId: "session-blocked",
+      brokerPid: process.pid,
+      target: { region: "ap10", org: "org", space: "dev", app: "demo-app" },
+      process: "web",
+      instance: 0,
+      homeDir,
+    });
+    await writeFile(join(homeDir, "sockets"), "not a directory", "utf8");
+    await writeFile(join(homeDir, "cf-homes"), "not a directory", "utf8");
+
+    await expect(cleanupSessionFiles(session, homeDir)).resolves.toBeUndefined();
+    await expect(readFile(join(homeDir, "sockets"), "utf8")).resolves.toBe("not a directory");
+    await expect(readFile(join(homeDir, "cf-homes"), "utf8")).resolves.toBe("not a directory");
+  });
+
+  function validSessionRecord(
+    sessionId: string,
+    overrides: { readonly hostname?: string } = {},
+  ): Record<string, unknown> {
+    return {
+      sessionId,
+      brokerPid: process.pid,
+      hostname: overrides.hostname ?? hostname(),
+      socketPath: sessionSocketPath(sessionId, homeDir),
+      target: { region: "ap10", org: "org", space: "dev", app: "demo-app" },
+      process: "web",
+      instance: 0,
+      cfHomeDir: sessionCfHomeDir(sessionId, homeDir),
+      startedAt: new Date().toISOString(),
+      lastUsedAt: new Date().toISOString(),
+      status: "ready",
+    };
+  }
 });

@@ -160,6 +160,12 @@ describe("db-targets", () => {
     );
   });
 
+  it("rejects explicit DB selectors with an empty segment", () => {
+    expect(() => parseDbTargetSelector("ap10/org-alpha//orders-srv")).toThrow(
+      /region\/org\/space\/app/,
+    );
+  });
+
   it("rejects DB selectors with too many segments", () => {
     expect(() => parseDbTargetSelector("ap10/org-alpha/dev/api-app/extra")).toThrow(
       /region\/org\/space\/app/,

@@ -1,10 +1,11 @@
-import { mkdtemp, rm, stat } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { executeRemoteScript, withPreparedCfSession } from "../../src/discovery/runner.js";
+import { listExplorerSessions, registerExplorerSession } from "../../src/session/storage.js";
 
 const mocks = vi.hoisted(() => ({
   cfSshOneShot: vi.fn<
@@ -47,10 +48,11 @@ describe("one-shot remote runner", () => {
     mocks.cfRestartApp.mockReset();
     mocks.cfSshEnabled.mockResolvedValue(true);
     mocks.prepareCfCliSession.mockReset();
-    mocks.prepareCfCliSession.mockImplementation(async (_target, cfHomeDir) => ({
-      context: { cfHomeDir },
-      target: _target,
-    }));
+    mocks.prepareCfCliSession.mockImplementation(async (target, cfHomeDir) => {
+      // Like the real session setup, create the CF home so the cleanup assertions have something to remove.
+      await mkdir(cfHomeDir, { recursive: true, mode: 0o700 });
+      return { context: { cfHomeDir }, target };
+    });
   });
 
   it("automatically enables SSH and restarts before SSH commands when disabled", async () => {
@@ -88,11 +90,12 @@ describe("one-shot remote runner", () => {
       { homeDir },
       async (context) => {
         observedCfHome = context.cfHomeDir;
+        expect((await stat(context.cfHomeDir)).isDirectory()).toBe(true);
         return "ok";
       },
     );
 
-    await expect(stat(join(homeDir, "tmp"))).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(readdir(join(homeDir, "tmp"))).resolves.toEqual([]);
     expect(result).toBe("ok");
     expect(observedCfHome).toContain(join(homeDir, "tmp"));
   });
@@ -169,5 +172,61 @@ describe("one-shot remote runner", () => {
       0,
       { timeoutMs: 9000, maxBytes: 4096 },
     );
+  });
+
+  it("places temporary CF homes under CF_EXPLORER_HOME when no homeDir is given and removes them afterwards", async () => {
+    const runtime = { env: { CF_EXPLORER_HOME: homeDir } };
+    let observedCfHome = "";
+
+    await withPreparedCfSession(
+      { region: "ap10", org: "org", space: "dev", app: "demo-app" },
+      runtime,
+      async (context) => {
+        observedCfHome = context.cfHomeDir;
+        expect((await stat(context.cfHomeDir)).isDirectory()).toBe(true);
+        return "ok";
+      },
+    );
+
+    expect(observedCfHome.startsWith(`${join(homeDir, "tmp")}${sep}`)).toBe(true);
+    expect(mocks.prepareCfCliSession).toHaveBeenCalledWith(
+      expect.objectContaining({ app: "demo-app" }),
+      observedCfHome,
+      runtime,
+    );
+    await expect(readdir(join(homeDir, "tmp"))).resolves.toEqual([]);
+  });
+
+  it("marks sessions under CF_EXPLORER_HOME stale after automatically enabling SSH", async () => {
+    const target = { region: "ap10", org: "org", space: "dev", app: "demo-app" };
+    await registerExplorerSession({
+      sessionId: "session-before-restart",
+      brokerPid: process.pid,
+      target,
+      process: "web",
+      instance: 0,
+      homeDir,
+      status: "ready",
+    });
+    mocks.cfSshEnabled.mockResolvedValue(false);
+    mocks.cfEnableSsh.mockResolvedValue();
+    mocks.cfRestartApp.mockResolvedValue();
+    mocks.cfSshOneShot.mockResolvedValue({ stdout: "ok\n", durationMs: 1, truncated: false });
+
+    await executeRemoteScript({
+      target,
+      processName: "web",
+      instance: 0,
+      script: "printf ok",
+      runtime: { env: { CF_EXPLORER_HOME: homeDir } },
+    });
+
+    await expect(listExplorerSessions(homeDir)).resolves.toEqual([
+      expect.objectContaining({
+        sessionId: "session-before-restart",
+        status: "stale",
+        message: "Automatic SSH preparation restarted the app.",
+      }),
+    ]);
   });
 });

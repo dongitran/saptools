@@ -1,3 +1,6 @@
+import { homedir } from "node:os";
+import { join } from "node:path";
+
 import { describe, expect, it } from "vitest";
 
 import { packageDataDir, profilesPath, fileSecretsPath } from "../../src/config/paths.js";
@@ -10,6 +13,14 @@ describe("path helpers", () => {
     expect(packageDataDir(env)).toBe("/tmp/sharepoint-excel");
     expect(profilesPath(env)).toBe("/tmp/sharepoint-excel/profiles.json");
     expect(fileSecretsPath(env)).toBe("/tmp/sharepoint-excel/secrets.json");
+  });
+
+  it("falls back to ~/.saptools/sharepoint-excel when the override is unset or empty", () => {
+    const defaultDir = join(homedir(), ".saptools", "sharepoint-excel");
+
+    expect(packageDataDir({})).toBe(defaultDir);
+    expect(packageDataDir({ SAPTOOLS_SHAREPOINT_EXCEL_HOME: "" })).toBe(defaultDir);
+    expect(profilesPath({})).toBe(join(defaultDir, "profiles.json"));
   });
 });
 

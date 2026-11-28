@@ -54,6 +54,31 @@ describe("trace compact output", () => {
     expect(compact.responseBodyPreviewRemainingChars).toBe(2);
     expect(record.event.url).toContain("raw-token");
   });
+
+  it("prefers the declared content type family over the payload shape", () => {
+    expect(detectBodyFormat("<p>hello</p>", { "Content-Type": "text/html; charset=utf-8" })).toBe("html");
+    expect(detectBodyFormat("{}", { "content-type": "application/soap+xml" })).toBe("xml");
+    expect(detectBodyFormat("{\"looks\":\"json\"}", { "content-type": "application/octet-stream" }))
+      .toBe("binary");
+    expect(detectBodyFormat("PK\u0003\u0004", { "content-type": "text/plain" })).toBe("text");
+  });
+
+  it("classifies undeclared payloads with control characters as binary", () => {
+    expect(detectBodyFormat("PK\u0003\u0004\u0014\u0000", {})).toBe("binary");
+    expect(detectBodyFormat("line one\r\nline\ttwo", {})).toBe("text");
+  });
+
+  it("redacts sensitive keys without values, encoded keys, and malformed encodings but keeps fragments", () => {
+    const record = createStoredEvent({
+      url: "/orders?token&flag&view=full#details",
+      normalizedUrl: "/orders?Access%5FToken=raw-token&pass%word=raw-password#frag",
+    });
+
+    const compact = compactTraceEvent(record);
+
+    expect(compact.url).toBe("/orders?token=redacted&flag&view=full#details");
+    expect(compact.normalizedUrl).toBe("/orders?Access%5FToken=redacted&pass%word=redacted#frag");
+  });
 });
 
 function createStoredEvent(overrides: Partial<LiveTraceEvent> = {}): StoredTraceEvent {

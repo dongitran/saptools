@@ -1,11 +1,12 @@
 import { execFile } from "node:child_process";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { GitLabHttpError } from "../../src/gitlab.js";
 import { maskGitportError, portGitLabMergeRequest } from "../../src/port.js";
 
 const execFileAsync = promisify(execFile);
@@ -235,6 +236,26 @@ function fetchUrl(input: Parameters<typeof fetch>[0]): URL {
   return new URL(input.url);
 }
 
+interface RecordedGitLabRequest {
+  readonly url: string;
+  readonly token: string | undefined;
+}
+
+function privateTokenHeader(init: RequestInit | undefined): string | undefined {
+  return new Headers(init?.headers).get("PRIVATE-TOKEN") ?? undefined;
+}
+
+function createRejectingFetch(
+  body: unknown,
+): { readonly fetchFn: typeof fetch; readonly requests: readonly RecordedGitLabRequest[] } {
+  const requests: RecordedGitLabRequest[] = [];
+  const fetchFn: typeof fetch = async (input, init) => {
+    requests.push({ url: fetchUrl(input).toString(), token: privateTokenHeader(init) });
+    return jsonResponse(body, { status: 404 });
+  };
+  return { fetchFn, requests };
+}
+
 function createFakeFetch(
   fixture: PortFixture,
 ): { readonly fetchFn: typeof fetch; readonly createdBodies: readonly CreatedMergeRequestBody[] } {
@@ -284,6 +305,10 @@ function createFakeFetch(
 }
 
 describe("portGitLabMergeRequest", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
   it("ports GitLab MR commits in source-history order and writes token-free metadata", async () => {
     const fixture = await createFixture();
     const fakeGitLab = createFakeFetch(fixture);
@@ -613,5 +638,107 @@ describe("portGitLabMergeRequest", () => {
 
   it("masks non-Error failures with the same redaction path", () => {
     expect(maskGitportError("failed super-token", ["super-token"])).toBe("failed [REDACTED]");
+  });
+
+  it("masks tokens and remote credentials in Error messages", () => {
+    const error = new Error("git clone https://oauth2:super-token@gitlab.example.com/repo-b.git failed: super-token");
+
+    expect(maskGitportError(error, ["super-token"])).toBe(
+      "git clone https://oauth2:[REDACTED]@gitlab.example.com/repo-b.git failed: [REDACTED]",
+    );
+  });
+
+  it("infers the GitLab API base from an HTTP source repo and stops before cloning when GitLab rejects", async () => {
+    vi.stubEnv("GITPORT_GITLAB_API_BASE", undefined);
+    const root = await mkdtemp(join(tmpdir(), "gitport-port-http-"));
+    const workRoot = join(root, "work");
+    const gitLab = createRejectingFetch({ message: "404 Project Not Found" });
+    try {
+      const port = portGitLabMergeRequest({
+        sourceRepo: "https://gitlab.example.com/group/repo-a.git",
+        destRepo: "https://gitlab.example.com/group/repo-b.git",
+        sourceMergeRequestIid: 123,
+        baseBranch: "main",
+        portBranch: "gitport/repo-a-mr-123",
+        title: "JIR-112 carry feature",
+        token: "super-token",
+        env: gitportTestEnv(),
+        workRoot,
+        fetchFn: gitLab.fetchFn,
+      });
+
+      await expect(port).rejects.toBeInstanceOf(GitLabHttpError);
+      await expect(port).rejects.toThrow("GitLab request failed (404)");
+      expect(gitLab.requests.map((request) => request.url).sort()).toEqual([
+        "https://gitlab.example.com/api/v4/projects/group%2Frepo-a/merge_requests/123",
+        "https://gitlab.example.com/api/v4/projects/group%2Frepo-a/merge_requests/123/commits?per_page=100&page=1",
+      ]);
+      expect(gitLab.requests.every((request) => request.token === "super-token")).toBe(true);
+      await expect(stat(workRoot)).rejects.toMatchObject({ code: "ENOENT" });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("falls back to process.env for the GitLab token and API base and masks the token in errors", async () => {
+    vi.stubEnv("GITPORT_GITLAB_TOKEN", "process-token");
+    vi.stubEnv("GITPORT_GITLAB_API_BASE", "https://gitlab.process.test/api/v4");
+    const root = await mkdtemp(join(tmpdir(), "gitport-port-process-env-"));
+    const workRoot = join(root, "work");
+    const gitLab = createRejectingFetch({ message: "token process-token is not allowed" });
+    try {
+      const port = portGitLabMergeRequest({
+        sourceRepo: "/tmp/repo-a.git",
+        destRepo: "/tmp/repo-b.git",
+        sourceMergeRequestIid: 123,
+        baseBranch: "main",
+        portBranch: "gitport/repo-a-mr-123",
+        title: "JIR-112",
+        env: gitportTestEnv(),
+        workRoot,
+        fetchFn: gitLab.fetchFn,
+      });
+
+      await expect(port).rejects.toThrow("GitLab request failed (404)");
+      await expect(port).rejects.not.toThrow(/process-token/);
+      expect(gitLab.requests.map((request) => request.url).sort()).toEqual([
+        "https://gitlab.process.test/api/v4/projects/repo-a/merge_requests/123",
+        "https://gitlab.process.test/api/v4/projects/repo-a/merge_requests/123/commits?per_page=100&page=1",
+      ]);
+      expect(gitLab.requests.every((request) => request.token === "process-token")).toBe(true);
+      await expect(stat(workRoot)).rejects.toMatchObject({ code: "ENOENT" });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("runs Git with the inherited process environment when no env override or credentials apply", async () => {
+    const fixture = await createFixture();
+    // Stub after the fixture so only the port's own Git processes, not the fixture commits, see this committer.
+    vi.stubEnv("GIT_COMMITTER_NAME", "Process Env Runner");
+    vi.stubEnv("GIT_COMMITTER_EMAIL", "process-env@example.com");
+    const fakeGitLab = createFakeFetch(fixture);
+    try {
+      const result = await portGitLabMergeRequest({
+        sourceRepo: fixture.sourceBare,
+        destRepo: fixture.destBare,
+        sourceMergeRequestIid: 123,
+        baseBranch: "main",
+        portBranch: "gitport/repo-a-mr-123",
+        title: "JIR-112 carry feature",
+        token: "super-token",
+        gitlabApiBase: "http://gitlab.test/api/v4",
+        workRoot: fixture.workRoot,
+        runId: "run-1",
+        fetchFn: fakeGitLab.fetchFn,
+      });
+
+      expect(result.commits.map((commit) => commit.status)).toEqual(["applied", "applied"]);
+      await expect(readBranchCommitter(fixture.destBare, "gitport/repo-a-mr-123")).resolves.toBe(
+        "Process Env Runner <process-env@example.com>",
+      );
+    } finally {
+      await rm(fixture.root, { recursive: true, force: true });
+    }
   });
 });

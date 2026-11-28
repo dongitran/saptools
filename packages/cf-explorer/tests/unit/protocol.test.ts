@@ -48,4 +48,16 @@ describe("persistent session protocol", () => {
       wrapped,
     )).toThrow(CfExplorerError);
   });
+
+  it("rejects end markers whose exit code is not a safe integer", () => {
+    const wrapped = wrapRemoteScript("printf ok", "abc123");
+
+    expect(() => parseProtocolFrame(
+      `${wrapped.startMarker}\nhello\n${wrapped.endMarkerPrefix}:99999999999999999999\n`,
+      wrapped,
+    )).toThrow(expect.objectContaining({
+      code: "SESSION_PROTOCOL_ERROR",
+      message: "Malformed remote session end marker.",
+    }));
+  });
 });

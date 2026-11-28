@@ -4,7 +4,11 @@ import {
   globalAgent,
   type Server as HttpServer,
 } from "node:http";
-import { createServer as createNetServer, type Server as NetServer } from "node:net";
+import {
+  createServer as createNetServer,
+  Socket,
+  type Server as NetServer,
+} from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -67,9 +71,12 @@ async function reserveFreePort(): Promise<number> {
   return port;
 }
 
-async function probeJsonBody(body: string): Promise<"ready" | "unreachable"> {
+async function probeJsonBody(
+  body: string,
+  statusCode = 200,
+): Promise<"ready" | "unreachable"> {
   const server = createHttpServer((_request, response) => {
-    response.writeHead(200, { "content-type": "application/json" });
+    response.writeHead(statusCode, { "content-type": "application/json" });
     response.end(body);
   });
   const port = await listenHttpServer(server);
@@ -162,6 +169,21 @@ describe("probeTunnelReady", () => {
     });
   });
 
+  it.each([
+    [2.9, 2],
+    [Number.NaN, 1],
+    [Number.POSITIVE_INFINITY, 1],
+  ])("never disables the probe socket timeout when given %s ms", async (timeoutMs, applied) => {
+    const setSocketTimeout = vi.spyOn(Socket.prototype, "setTimeout");
+    const port = await reserveFreePort();
+    try {
+      await expect(isPortListening(port, timeoutMs)).resolves.toBe(false);
+      expect(setSocketTimeout).toHaveBeenCalledWith(applied);
+    } finally {
+      setSocketTimeout.mockRestore();
+    }
+  });
+
   it("stops tunnel probing when the caller aborts an active wait", async () => {
     const controller = new AbortController();
     const port = await reserveFreePort();
@@ -232,8 +254,29 @@ describe("probeInspectorReady", () => {
     ["a target without a WebSocket URL", "[{}]"],
     ["a malformed WebSocket URL", '[{"webSocketDebuggerUrl":"not a URL"}]'],
     ["a non-WebSocket URL", '[{"webSocketDebuggerUrl":"http://127.0.0.1:9229/id"}]'],
+    ["a non-object target entry", "[null]"],
   ])("rejects %s", async (_description, body) => {
     await expect(probeJsonBody(body)).resolves.toBe("unreachable");
+  });
+
+  it("rejects an attachable target served with a non-200 status", async () => {
+    const attachable = JSON.stringify([
+      { webSocketDebuggerUrl: "ws://127.0.0.1:9229/target-id" },
+    ]);
+
+    await expect(probeJsonBody(attachable)).resolves.toBe("ready");
+    await expect(probeJsonBody(attachable, 404)).resolves.toBe("unreachable");
+  });
+
+  it("rejects an otherwise attachable /json/list response larger than 64 KiB", async () => {
+    const oversized = JSON.stringify([
+      {
+        description: "x".repeat(64 * 1_024),
+        webSocketDebuggerUrl: "ws://127.0.0.1:9229/target-id",
+      },
+    ]);
+
+    await expect(probeJsonBody(oversized)).resolves.toBe("unreachable");
   });
 
   it("bounds an inspector attempt when the HTTP server hangs", async () => {
@@ -336,6 +379,16 @@ describe("Windows netstat parsing", () => {
   it("matches the numeric local port instead of a substring", () => {
     expect(parseWindowsNetstatListeningPids(output, 2_000)).toEqual([30, 50]);
     expect(parseWindowsNetstatListeningPids(output, 20_000)).toEqual([90]);
+  });
+
+  it("ignores rows without a numeric local port or with a non-positive PID", () => {
+    const malformed = [
+      "  TCP    127.0.0.1              0.0.0.0:0              LISTENING       61",
+      "  TCP    127.0.0.1:http         0.0.0.0:0              LISTENING       62",
+      "  TCP    127.0.0.1:2000         0.0.0.0:0              LISTENING       0",
+    ].join("\r\n");
+
+    expect(parseWindowsNetstatListeningPids(`${output}\r\n${malformed}`, 2_000)).toEqual([30, 50]);
   });
 
   it("returns PIDs in deterministic order", () => {

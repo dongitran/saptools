@@ -96,4 +96,40 @@ describe("target reading (self-contained)", () => {
     const { readCurrentCfTarget } = await import("../../src/target.js");
     await expect(readCurrentCfTarget()).rejects.toThrow();
   });
+
+  it("readCurrentCfTarget runs a node script override through the current node binary", async () => {
+    execFileMock.mockImplementation(
+      (
+        _file: string,
+        _args: readonly string[],
+        _opts: unknown,
+        cb: (err: Error | null, stdout?: string, stderr?: string) => void,
+      ) => {
+        cb(null, "API endpoint: https://API.cf.eu10.hana.ondemand.com/\norg: myorg\nspace: dev\n");
+      },
+    );
+
+    const { readCurrentCfTarget } = await import("../../src/target.js");
+
+    await expect(readCurrentCfTarget({ command: "/opt/fake/cf.cjs" })).resolves.toEqual({
+      apiEndpoint: "https://API.cf.eu10.hana.ondemand.com/",
+      regionKey: "eu10",
+      orgName: "myorg",
+      spaceName: "dev",
+    });
+    expect(execFileMock).toHaveBeenCalledWith(
+      process.execPath,
+      ["/opt/fake/cf.cjs", "target"],
+      expect.any(Object),
+      expect.any(Function),
+    );
+  });
+
+  it("parseCfTargetOutput treats a field without a value as missing", async () => {
+    const { parseCfTargetOutput } = await import("../../src/target.js");
+
+    expect(
+      parseCfTargetOutput("API endpoint: https://api.cf.eu10.hana.ondemand.com\norg:\nspace: dev\n"),
+    ).toBeUndefined();
+  });
 });

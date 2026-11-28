@@ -552,4 +552,119 @@ describe("db-store", () => {
       completedTargets: ["ap10/org-alpha/dev/orders-srv"],
     });
   });
+
+  it("serves the stable DB snapshot view when no runtime state exists", async () => {
+    const { readDbSnapshotView, writeDbSnapshot } = await import("../../src/db-store.js");
+    const snapshot: CfDbSnapshot = {
+      version: 1,
+      syncedAt: "2026-04-24T00:00:03.000Z",
+      entries: [createEntry({ bindings: [createBinding()] })],
+    };
+    await writeDbSnapshot(snapshot);
+
+    await expect(readDbSnapshotView()).resolves.toEqual({
+      source: "stable",
+      snapshot,
+      metadata: undefined,
+    });
+  });
+
+  it("returns no app view when neither runtime state nor a DB snapshot exists", async () => {
+    const { readDbAppView } = await import("../../src/db-store.js");
+    await expect(readDbAppView("orders-srv")).resolves.toBeUndefined();
+  });
+
+  it("keeps DB entries for targets outside the requested list after the requested ones", async () => {
+    const { initializeDbRuntimeState, mergeDbRuntimeEntry, readDbSnapshotView } = await import(
+      "../../src/db-store.js"
+    );
+    const requested = createEntry();
+    const billing = createEntry({
+      selector: "eu10/org-beta/prod/billing-srv",
+      regionKey: "eu10",
+      orgName: "org-beta",
+      spaceName: "prod",
+      appName: "billing-srv",
+    });
+    const worker = createEntry({
+      selector: "eu10/org-beta/prod/worker-srv",
+      regionKey: "eu10",
+      orgName: "org-beta",
+      spaceName: "prod",
+      appName: "worker-srv",
+    });
+    const expectedOrder = [requested.selector, billing.selector, worker.selector];
+
+    await initializeDbRuntimeState("ad-hoc-db-sync", [requested.selector]);
+    await mergeDbRuntimeEntry("ad-hoc-db-sync", [requested.selector], requested);
+    await mergeDbRuntimeEntry("ad-hoc-db-sync", [requested.selector], billing);
+    const merged = await mergeDbRuntimeEntry("ad-hoc-db-sync", [requested.selector], worker);
+
+    expect(merged?.completedTargets).toEqual(expectedOrder);
+    expect(merged?.snapshot.entries.map((entry) => entry.selector)).toEqual(expectedOrder);
+    await expect(readDbSnapshotView()).resolves.toMatchObject({
+      source: "runtime",
+      metadata: { completedTargets: expectedOrder, pendingTargets: [] },
+    });
+  });
+
+  it("refuses to complete a DB runtime state that does not exist", async () => {
+    const { completeDbRuntimeState, readDbRuntimeState } = await import("../../src/db-store.js");
+
+    await expect(completeDbRuntimeState("ghost-db-sync")).rejects.toThrow(
+      "Missing DB runtime state for sync ghost-db-sync",
+    );
+    await expect(readDbRuntimeState()).resolves.toBeUndefined();
+  });
+
+  it("records the failure of the DB sync that owns the runtime state", async () => {
+    const { failDbRuntimeState, initializeDbRuntimeState, readDbRuntimeState, readDbSnapshotView } = await import(
+      "../../src/db-store.js"
+    );
+    await initializeDbRuntimeState("doomed-db-sync", [createEntry().selector]);
+
+    await failDbRuntimeState("doomed-db-sync", "cf env crashed");
+
+    const failed = await readDbRuntimeState();
+    expect(failed).toMatchObject({
+      syncId: "doomed-db-sync",
+      status: "failed",
+      error: "cf env crashed",
+      finishedAt: expect.any(String),
+    });
+    expect(failed?.finishedAt).toBe(failed?.updatedAt);
+    await expect(readDbSnapshotView()).resolves.toMatchObject({
+      source: "runtime",
+      metadata: {
+        status: "failed",
+        error: "cf env crashed",
+        pendingTargets: [createEntry().selector],
+      },
+    });
+  });
+
+  it("rejects a corrupt DB snapshot instead of treating it as missing", async () => {
+    const { cfDbSnapshotPath } = await import("../../src/paths.js");
+    const { readDbSnapshot } = await import("../../src/db-store.js");
+    await mkdir(dirname(cfDbSnapshotPath()), { recursive: true });
+    await writeFile(cfDbSnapshotPath(), '{"version":1,', "utf8");
+
+    await expect(readDbSnapshot()).rejects.toThrow(SyntaxError);
+  });
+
+  it("rejects a DB sync history file that contains a corrupt line", async () => {
+    const { cfDbSyncHistoryPath } = await import("../../src/paths.js");
+    const { readDbSyncHistory } = await import("../../src/db-store.js");
+    const validEntry = JSON.stringify({
+      at: "2026-04-24T00:00:00.000Z",
+      syncId: "db-history",
+      pid: 1,
+      hostname: "host",
+      event: "db_sync_requested",
+    });
+    await mkdir(dirname(cfDbSyncHistoryPath()), { recursive: true });
+    await writeFile(cfDbSyncHistoryPath(), `${validEntry}\n{"event":\n`, "utf8");
+
+    await expect(readDbSyncHistory()).rejects.toThrow(SyntaxError);
+  });
 });

@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   normalizeTarget,
@@ -15,6 +15,10 @@ import { MAX_TIMER_SECONDS, secondsToTimerMs } from "../../src/core/limits.js";
 import { buildRedactionRules, redactText } from "../../src/core/redaction.js";
 
 describe("redaction and target helpers", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
   it("redacts credentials and extra values", () => {
     const rules = buildRedactionRules(
       { email: "user@example.com", password: "secret" },
@@ -133,5 +137,26 @@ describe("redaction and target helpers", () => {
     expect(() => resolveInstance(-1)).toThrow(/non-negative/);
     expect(() => resolveCredentials({ env: { SAP_PASSWORD: "pw" } })).toThrow(/SAP email/);
     expect(() => resolveCredentials({ env: { SAP_EMAIL: "e2e@example.com" } })).toThrow(/SAP password/);
+  });
+
+  it("treats a missing text value as a required-field error", () => {
+    expect(() => requireNonEmptyText(undefined, "org")).toThrow(expect.objectContaining({
+      code: "UNSAFE_INPUT",
+      message: "org is required.",
+    }));
+  });
+
+  it("rejects blank explicit passwords", () => {
+    expect(() => resolveCredentials({
+      credentials: { email: "direct@example.com", password: "   " },
+    })).toThrow(expect.objectContaining({ code: "UNSAFE_INPUT", message: "password is required." }));
+  });
+
+  it("reads SAP credentials from process.env when no env override is given", () => {
+    vi.stubEnv("SAP_EMAIL", " process-user@example.com ");
+    vi.stubEnv("SAP_PASSWORD", "process-secret");
+
+    expect(resolveCredentials({})).toEqual({ email: "process-user@example.com", password: "process-secret" });
+    expect(() => resolveCredentials({ env: {} })).toThrow(/SAP email is required/);
   });
 });

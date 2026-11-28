@@ -75,6 +75,12 @@ describe("GitLab response parsing", () => {
     });
   });
 
+  it("rejects current user responses that are not objects", () => {
+    for (const value of [null, [], "gitport-bot"]) {
+      expect(() => parseCurrentUser(value)).toThrow("Current user response is not an object");
+    }
+  });
+
   it("parses commits and falls back to the title when message is absent", () => {
     expect(parseCommit({ id: "abc123", title: "port change" })).toEqual({
       sha: "abc123",
@@ -135,5 +141,25 @@ describe("GitLab response parsing", () => {
     });
     expect(nextPageFromHeaders(linkHeaders)).toBe("3");
     expect(nextPageFromHeaders(new Headers())).toBeUndefined();
+  });
+
+  it("stops paginating on the last page, where the Link header has no next relation", () => {
+    const lastPageHeaders = new Headers({
+      link: [
+        '<https://gitlab.example.com/api/v4/projects/repo/commits?page=1&per_page=100>; rel="first"',
+        '<https://gitlab.example.com/api/v4/projects/repo/commits?page=3&per_page=100>; rel="last"',
+      ].join(", "),
+      "x-next-page": "",
+    });
+
+    expect(nextPageFromHeaders(lastPageHeaders)).toBeUndefined();
+  });
+
+  it("does not follow a next link without a page number, since MR commits use offset pagination", () => {
+    const keysetHeaders = new Headers({
+      link: '<https://gitlab.example.com/api/v4/projects/repo/commits?id_after=42&per_page=100>; rel="next"',
+    });
+
+    expect(nextPageFromHeaders(keysetHeaders)).toBeUndefined();
   });
 });

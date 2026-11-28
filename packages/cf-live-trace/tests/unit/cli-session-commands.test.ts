@@ -236,6 +236,155 @@ describe("CLI session commands", () => {
     await expect(runSessionCommand(["session", "search", "s12345678", "alpha", "--body", "nope"])).rejects.toThrow("Invalid --body");
     await expect(runSessionCommand(["session", "body", "s12345678", "r12345678", "--body", "both"])).rejects.toThrow("Invalid --body");
   });
+
+  it.each([
+    [["session", "events", "s12345678", "--limit", "ten"], "Expected an integer but received \"ten\""],
+    [
+      ["session", "events", "s12345678", "--limit", "99999999999999999999"],
+      "Expected a safe integer but received \"99999999999999999999\"",
+    ],
+    [["session", "events", "s12345678", "--limit", "0"], "--limit must be a positive safe integer"],
+    [["session", "events", "s12345678", "--status", "99"], "--status must be an integer from 100 through 599"],
+    [["session", "events", "s12345678", "--status", "600"], "--status must be an integer from 100 through 599"],
+    [["session", "search", "s12345678", "alpha", "--length", "-5"], "--length must be a positive safe integer"],
+  ])("rejects %j before reading saved events", async (args, message) => {
+    await expect(runSessionCommand(args)).rejects.toThrow(message);
+    expect(storeMocks.visitTraceEvents).not.toHaveBeenCalled();
+  });
+
+  it("rejects a non-positive structure row limit for body inspection", async () => {
+    storeMocks.readTraceEvent.mockResolvedValue(createStoredEvent());
+
+    await expect(runSessionCommand(["session", "body", "s12345678", "r12345678", "--rows", "0"]))
+      .rejects.toThrow("--rows must be a positive safe integer");
+  });
+
+  it("matches the --method filter case-insensitively", async () => {
+    storeMocks.listTraceEvents.mockResolvedValue([
+      createStoredEvent({ requestId: "r22222222", method: "GET" }),
+      createStoredEvent({ method: "POST" }),
+    ]);
+
+    const output = await runSessionCommand(["session", "events", "s12345678", "--method", " post "]);
+    const parsed = JSON.parse(output) as { readonly events: readonly Record<string, unknown>[] };
+
+    expect(parsed.events).toEqual([
+      expect.objectContaining({ requestId: "r12345678", method: "POST" }),
+    ]);
+  });
+
+  it("searches saved request bodies when --body request is chosen", async () => {
+    storeMocks.listTraceEvents.mockResolvedValue([createStoredEvent()]);
+
+    const output = await runSessionCommand(["session", "search", "s12345678", "alpha", "--body", "request"]);
+    const parsed = JSON.parse(output) as { readonly matches: readonly Record<string, unknown>[] };
+
+    expect(parsed.matches).toEqual([
+      expect.objectContaining({ requestId: "r12345678", body: "request", path: "/filter", preview: "alpha" }),
+    ]);
+  });
+
+  it("inspects the whole saved request body and reports the request body format", async () => {
+    storeMocks.readTraceEvent.mockResolvedValue({ ...createStoredEvent(), responseBodyFormat: "xml" });
+
+    const output = await runSessionCommand(["session", "body", "s12345678", "r12345678", "--body", "request"]);
+
+    expect(JSON.parse(output)).toEqual({
+      sessionId: "s12345678",
+      requestId: "r12345678",
+      body: "request",
+      format: "json",
+      rows: [{ path: "/filter", type: "string", value: "alpha" }],
+      totalRows: 1,
+      rowsTruncated: false,
+    });
+  });
+
+  it("rebuilds a plain-http URL from the Host header and leaves GET bodies out of curl", async () => {
+    storeMocks.readTraceEvent.mockResolvedValue(createStoredEvent({
+      method: "GET",
+      url: "",
+      normalizedUrl: "/orders?$top=1",
+      requestHeaders: { Host: "orders.internal:8080", accept: "application/json" },
+      requestBodyPreview: "unexpected-get-body",
+    }));
+
+    const output = await runSessionCommand(["session", "curl", "s12345678", "r12345678"]);
+
+    expect(output).toBe(
+      "curl -i -X 'GET' 'http://orders.internal:8080/orders?$top=1' -H 'accept: application/json'\n",
+    );
+  });
+
+  it("asks for --target when curl finds only a blank forwarded host and no Host header", async () => {
+    storeMocks.readTraceEvent.mockResolvedValue(createStoredEvent({
+      url: "/orders",
+      requestHeaders: { "x-forwarded-host": " , proxy.internal" },
+    }));
+
+    await expect(runSessionCommand(["session", "curl", "s12345678", "r12345678"])).rejects.toThrow(
+      "Cannot reconstruct absolute request URL because the trace has no host or x-forwarded-host header. Use --target <baseUrl>.",
+    );
+  });
+
+  it("keeps absolute captured URLs and resolves a relative URL under a target that already ends with a slash", async () => {
+    storeMocks.readTraceEvent.mockResolvedValueOnce(createStoredEvent({
+      url: "https://orders.example.com/api/orders",
+      requestHeaders: {},
+    }));
+    storeMocks.readTraceEvent.mockResolvedValueOnce(createStoredEvent({
+      url: "api/orders",
+      requestHeaders: {},
+    }));
+
+    const absolute = await runSessionCommand(["session", "curl", "s12345678", "r12345678"]);
+    const targeted = await runSessionCommand([
+      "session",
+      "curl",
+      "s12345678",
+      "r12345678",
+      "--target",
+      "http://localhost:4004/base/",
+    ]);
+
+    expect(absolute).toContain("'https://orders.example.com/api/orders'");
+    expect(targeted).toContain("'http://localhost:4004/base/api/orders'");
+  });
+
+  it("replays a GET request without sending its captured request body", async () => {
+    const fetchMock = vi.fn(
+      async (_input: string, _init: RequestInit): Promise<Response> =>
+        new Response("{\"ok\":true}", { status: 200, statusText: "OK" }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    storeMocks.readTraceEvent.mockResolvedValue(createStoredEvent({
+      method: "GET",
+      url: "https://orders.example.com/api/orders",
+      requestHeaders: { accept: "application/json", connection: "keep-alive" },
+      requestBodyPreview: "unexpected-get-body",
+    }));
+
+    try {
+      const output = await runSessionCommand(["session", "replay", "s12345678", "r12345678"]);
+
+      expect(fetchMock).toHaveBeenCalledWith("https://orders.example.com/api/orders", {
+        method: "GET",
+        headers: { accept: "application/json" },
+      });
+      expect(fetchMock.mock.calls[0]?.[1]).not.toHaveProperty("body");
+      expect(JSON.parse(output)).toEqual({
+        sessionId: "s12345678",
+        requestId: "r12345678",
+        url: "https://orders.example.com/api/orders",
+        status: 200,
+        statusText: "OK",
+        body: "{\"ok\":true}",
+        bodyTruncatedForDisplay: false,
+      });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });
 
 async function runSessionCommand(args: readonly string[]): Promise<string> {

@@ -72,4 +72,9 @@ describe("Jira assignee resolution", () => {
     expect(() => resolveAssignableUserByAccountId("OPS-1", "a", [active("b", "Other")], "account-id")).toThrow("not active or assignable");
     expect(() => resolveAssignableUserByAccountId("OPS-1", "a", [inactive("a", "User")], "me")).toThrow("not active or assignable");
   });
+
+  it("refuses to pick between duplicate active records for one account ID", () => {
+    expect(() => resolveAssignableUserByAccountId("OPS-1", "a", [active("a", "User"), active("a", "User (copy)")], "account-id"))
+      .toThrow("Jira returned duplicate active assignable records for account a.");
+  });
 });

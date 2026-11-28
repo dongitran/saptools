@@ -6,7 +6,17 @@ import {
   fetchAuditEvents,
   fetchSshEnabled,
   fetchWebProcessStats,
+  resolveOrganizationGuid,
+  resolveSpaceGuid,
 } from "../../src/api.js";
+import type { FetchAuditEventsInput } from "../../src/types.js";
+
+const APP_EVENTS_INPUT: FetchAuditEventsInput = {
+  scope: { kind: "app", appGuid: "app-1" },
+  types: undefined,
+  createdAfter: undefined,
+  limit: 5,
+};
 
 describe("buildAuditEventsPath", () => {
   it("includes target_guids, ordering, and per_page", () => {
@@ -147,6 +157,80 @@ describe("fetchAuditEvents", () => {
       ),
     ).rejects.toThrow(/not valid JSON/);
   });
+
+  it("joins every CF API error, falling back from title and detail to the numeric code", async () => {
+    const curl = vi.fn().mockResolvedValue(
+      JSON.stringify({
+        errors: [
+          { title: "CF-NotAuthorized" },
+          { detail: "Rate limit exceeded" },
+          { code: 10013 },
+          { code: "not-a-number" },
+        ],
+      }),
+    );
+    await expect(fetchAuditEvents(APP_EVENTS_INPUT, curl)).rejects.toThrow(
+      "CF API error CF-NotAuthorized; Rate limit exceeded; code 10013; unknown CF API error",
+    );
+  });
+
+  it("still fails when CF returns an empty errors array", async () => {
+    const curl = vi.fn().mockResolvedValue(JSON.stringify({ errors: [] }));
+    await expect(fetchAuditEvents(APP_EVENTS_INPUT, curl)).rejects.toThrow(
+      "CF API error unknown CF API error",
+    );
+  });
+
+  it("rejects an errors field that is not an array", async () => {
+    const curl = vi.fn().mockResolvedValue(JSON.stringify({ errors: { title: "CF-Oops" } }));
+    await expect(fetchAuditEvents(APP_EVENTS_INPUT, curl)).rejects.toThrow(
+      "The CF API returned an invalid errors response.",
+    );
+  });
+
+  it("stops paging when the next link is not an absolute URL", async () => {
+    const curl = vi.fn().mockResolvedValue(
+      JSON.stringify({
+        pagination: { next: { href: "/v3/audit_events?page=2" } },
+        resources: [{ guid: "e1", type: "audit.app.start" }],
+      }),
+    );
+    const events = await fetchAuditEvents({ ...APP_EVENTS_INPUT, limit: 50 }, curl);
+    expect(events.map((event) => event.guid)).toEqual(["e1"]);
+    expect(curl).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("resolveOrganizationGuid / resolveSpaceGuid", () => {
+  it("looks up the organization GUID by name", async () => {
+    const curl = vi.fn().mockResolvedValue(
+      JSON.stringify({ resources: [{ guid: "org-1", name: "demo org" }] }),
+    );
+    await expect(resolveOrganizationGuid("demo org", curl)).resolves.toBe("org-1");
+    expect(curl).toHaveBeenCalledWith("/v3/organizations?names=demo+org");
+  });
+
+  it("throws when no organization has that name", async () => {
+    const curl = vi.fn().mockResolvedValue(JSON.stringify({ resources: [] }));
+    await expect(resolveOrganizationGuid("ghost-org", curl)).rejects.toThrow(
+      'Could not resolve the GUID for organization "ghost-org".',
+    );
+  });
+
+  it("looks up the space GUID by name within the organization", async () => {
+    const curl = vi.fn().mockResolvedValue(
+      JSON.stringify({ resources: [{ guid: "space-1", name: "dev" }] }),
+    );
+    await expect(resolveSpaceGuid("dev", "org-1", curl)).resolves.toBe("space-1");
+    expect(curl).toHaveBeenCalledWith("/v3/spaces?names=dev&organization_guids=org-1");
+  });
+
+  it("throws when the organization has no space with that name", async () => {
+    const curl = vi.fn().mockResolvedValue(JSON.stringify({ pagination: { next: null } }));
+    await expect(resolveSpaceGuid("qa", "org-1", curl)).rejects.toThrow(
+      'Could not resolve the GUID for space "qa".',
+    );
+  });
 });
 
 describe("fetchApp / fetchSshEnabled / fetchWebProcessStats", () => {
@@ -202,6 +286,27 @@ describe("fetchApp / fetchSshEnabled / fetchWebProcessStats", () => {
       diskBytes: 1024,
       diskQuotaBytes: 8192,
     });
+  });
+
+  it("leaves missing or non-numeric stats undefined and defaults the index to 0", async () => {
+    const curl = vi.fn().mockResolvedValue(
+      JSON.stringify({
+        resources: [{ type: "web", state: "DOWN", uptime: "n/a", usage: {}, mem_quota: null }],
+      }),
+    );
+    expect(await fetchWebProcessStats("app-1", curl)).toEqual([
+      {
+        type: "web",
+        index: 0,
+        state: "DOWN",
+        uptimeSeconds: undefined,
+        cpu: undefined,
+        memBytes: undefined,
+        memQuotaBytes: undefined,
+        diskBytes: undefined,
+        diskQuotaBytes: undefined,
+      },
+    ]);
   });
 
   it("returns an empty list when there are no process resources", async () => {

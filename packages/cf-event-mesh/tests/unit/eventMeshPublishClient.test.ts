@@ -53,6 +53,31 @@ describe('EventMeshPublishClient', () => {
     expect(mockFetch).toHaveBeenCalledTimes(3);
   });
 
+  it('should keep grant_type and response_type already present on the token endpoint', async (): Promise<void> => {
+    const tokenendpoint = 'https://auth.example.com/oauth/token?grant_type=password&response_type=id_token';
+    const binding: EventMeshBinding = {
+      ...mockBinding,
+      messaging: { uri: 'https://msg.example.com', oa2: { clientid: 'c', clientsecret: 's', tokenendpoint } },
+    };
+    const requestedUrls: string[] = [];
+    const fetchFn: typeof fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      requestedUrls.push(url);
+      if (url.startsWith('https://auth.example.com/')) {
+        return new Response(JSON.stringify({ access_token: 'tkn', expires_in: 600 }), { status: 200 });
+      }
+      return new Response(null, { status: 204 });
+    };
+
+    const status = await new EventMeshPublishClient(binding, fetchFn).publishEvent('queue', 'orders/in', '{}', 'application/json');
+
+    expect(status).toBe(204);
+    expect(requestedUrls).toEqual([
+      tokenendpoint,
+      'https://msg.example.com/messagingrest/v1/queues/orders%2Fin/messages',
+    ]);
+  });
+
   it('should use global cache in helper functions', async () => {
     const globalFetch = global.fetch;
     global.fetch = vi.fn().mockImplementation(async (url) => {
