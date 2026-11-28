@@ -276,6 +276,15 @@ async function readExplicitBindings(
   return await readIsolatedBindings(target, sap);
 }
 
+function bindingLabels(bindings: readonly HanaBinding[]): string {
+  return bindings.map((binding, index) => binding.name ?? `#${String(index)}`).join(", ");
+}
+
+function validIndexRange(bindings: readonly HanaBinding[]): string {
+  const last = bindings.length - 1;
+  return last <= 0 ? "0" : `0-${String(last)}`;
+}
+
 /** Pick a single HANA binding from an app's bindings. */
 export function selectBinding(
   bindings: readonly HanaBinding[],
@@ -286,7 +295,7 @@ export function selectBinding(
     if (match === undefined) {
       throw new CfHanaError(
         "AMBIGUOUS_BINDING",
-        `No HANA binding named "${selector.bindingName}"`,
+        `No HANA binding named "${selector.bindingName}"; available: ${bindingLabels(bindings)}`,
       );
     }
     return match;
@@ -297,7 +306,7 @@ export function selectBinding(
     if (match === undefined) {
       throw new CfHanaError(
         "AMBIGUOUS_BINDING",
-        `No HANA binding at index ${String(selector.bindingIndex)}`,
+        `No HANA binding at index ${String(selector.bindingIndex)}; valid indexes: ${validIndexRange(bindings)}`,
       );
     }
     return match;
@@ -308,13 +317,11 @@ export function selectBinding(
     throw new CredentialsNotFoundError("No HANA bindings are available for this app");
   }
   if (bindings.length > 1) {
-    const labels = bindings
-      .map((binding, index) => binding.name ?? `#${String(index)}`)
-      .join(", ");
     throw new CfHanaError(
       "AMBIGUOUS_BINDING",
-      `App has multiple HANA bindings (${labels}); ` +
-        `choose one with bindingName or bindingIndex`,
+      `App has multiple HANA bindings (${bindingLabels(bindings)}); ` +
+        "choose one with --binding <name> or --binding-index <n> " +
+        "(bindingName or bindingIndex in the API)",
     );
   }
   return first;

@@ -206,6 +206,37 @@ describe("selectBinding", () => {
   it("throws when there are no bindings", () => {
     expect(() => selectBinding([], {})).toThrow(CredentialsNotFoundError);
   });
+
+  it("names both the CLI flags and the API options when bindings are ambiguous", () => {
+    expect(() =>
+      selectBinding([sampleBinding({ name: "a" }), sampleBinding({ name: "b" })], {}),
+    ).toThrow(
+      "App has multiple HANA bindings (a, b); choose one with --binding <name> or " +
+        "--binding-index <n> (bindingName or bindingIndex in the API)",
+    );
+  });
+
+  it("lists the available names when a named binding is missing", () => {
+    expect(() =>
+      selectBinding(
+        [
+          sampleBinding({ name: "primary" }),
+          { credentials: sampleCredentials() },
+          sampleBinding({ name: "audit" }),
+        ],
+        { bindingName: "missing" },
+      ),
+    ).toThrow('No HANA binding named "missing"; available: primary, #1, audit');
+  });
+
+  it("states the valid index range when a binding index is out of range", () => {
+    expect(() =>
+      selectBinding([sampleBinding({ name: "a" }), sampleBinding({ name: "b" })], { bindingIndex: 9 }),
+    ).toThrow("No HANA binding at index 9; valid indexes: 0-1");
+    expect(() => selectBinding([sampleBinding()], { bindingIndex: 3 })).toThrow(
+      "No HANA binding at index 3; valid indexes: 0",
+    );
+  });
 });
 
 describe("toConnectionTarget", () => {

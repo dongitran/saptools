@@ -2,6 +2,7 @@ import { attachSelfUpdate, registerSelfUpdateCommand } from "@saptools/core";
 import { Command } from "commander";
 
 import { connect } from "./api.js";
+import { printEmptyColumnsHint, printEmptyTablesHint } from "./cli-catalog-hints.js";
 import {
   enrichAndRethrowQueryError,
   rethrowWithPrivilegeHint,
@@ -21,7 +22,8 @@ import { CfHanaError, errorMessage } from "./errors.js";
 import { formatCompactCsv, formatResult, formatTable } from "./format.js";
 import { createResultSession, tryCreateResultSession } from "./result-store.js";
 import type { ResultSession } from "./result-store.js";
-import { classifyStatement } from "./statements.js";
+import { assertGuardAllows } from "./safety.js";
+import { assertParamArity, classifyStatement } from "./statements.js";
 import type {
   ConnectOptions,
   DbUserRole,
@@ -263,15 +265,14 @@ async function printSelectResult(
   }
 }
 
-function rowsToResult(rows: readonly QueryRow[]): QueryResult {
-  const first = rows[0];
-  const columns =
-    first === undefined
-      ? []
-      : Object.keys(first).map((name) => ({ name, typeName: "" }));
+const TABLE_LISTING_COLUMNS = ["SCHEMA", "TABLE", "TYPE"];
+const COLUMN_LISTING_COLUMNS = ["COLUMN", "TYPE", "LENGTH", "NULLABLE", "POSITION"];
+
+/** Catalog listings keep their header even when empty, so an empty listing never reads as a DML count. */
+function rowsToResult(rows: readonly QueryRow[], columnNames: readonly string[]): QueryResult {
   return {
     rows,
-    columns,
+    columns: columnNames.map((name) => ({ name, typeName: "" })),
     rowCount: rows.length,
     statement: "select",
     truncated: false,
@@ -279,7 +280,16 @@ function rowsToResult(rows: readonly QueryRow[]): QueryResult {
   };
 }
 
+function bindingLabel(info: HanaClientInfo): string | undefined {
+  if (info.bindingName !== undefined) {
+    return info.bindingName;
+  }
+  return info.bindingIndex === undefined ? undefined : `#${String(info.bindingIndex)}`;
+}
+
 function formatInfo(info: HanaClientInfo): string {
+  const binding = bindingLabel(info);
+  const available = info.availableBindingNames ?? [];
   return [
     `selector           ${info.selector}`,
     `app                ${info.appName}`,
@@ -288,7 +298,26 @@ function formatInfo(info: HanaClientInfo): string {
     `role               ${info.role}`,
     `driver             ${info.driver}`,
     `credential source  ${info.credentialSource}`,
+    ...(binding === undefined ? [] : [`binding            ${binding}`]),
+    ...(available.length === 0 ? [] : [`bindings           ${available.join(", ")}`]),
   ].join("\n");
+}
+
+/**
+ * Refuse a statement the safety guard or parameter count would reject before
+ * any Cloud Foundry lookup or database session; the connection repeats both
+ * checks, so this only moves the failure earlier.
+ */
+function assertStatementRunnable(
+  sql: string,
+  params: readonly string[],
+  options: ConnectOptions,
+): void {
+  assertParamArity(sql, params);
+  assertGuardAllows(sql, {
+    readOnly: options.readOnly ?? false,
+    allowDestructive: options.allowDestructive ?? false,
+  });
 }
 
 function withConnectionOptions(command: Command): Command {
@@ -328,9 +357,11 @@ async function runQuery(selector: string, sql: string, command: Command): Promis
   assertQueryOptions(sql, opts);
   const cellLimit = resolveCellLimit(opts.cellLimit);
   const format = opts.format === undefined ? void 0 : parseFormat(opts.format);
-  const client = await connectForCli(selector, toConnectOptions(opts));
+  const connectOptions = toConnectOptions(opts);
+  const params = opts.param ?? [];
+  assertStatementRunnable(sql, params, connectOptions);
+  const client = await connectForCli(selector, connectOptions);
   try {
-    const params = opts.param ?? [];
     let backup: Awaited<ReturnType<HanaClient["backupWriteStatement"]>>;
     try {
       backup = await client.backupWriteStatement(sql, params);
@@ -372,7 +403,10 @@ async function runTables(
       TABLE: table.name,
       TYPE: table.type,
     }));
-    print(formatResult(rowsToResult(rows), format, "TABLE"));
+    print(formatResult(rowsToResult(rows, TABLE_LISTING_COLUMNS), format, "TABLE"));
+    if (rows.length === 0) {
+      await printEmptyTablesHint(client, resolvedSchema);
+    }
   } finally {
     await client.close();
   }
@@ -394,7 +428,10 @@ async function runColumns(selector: string, target: string, command: Command): P
       NULLABLE: column.nullable,
       POSITION: column.position,
     }));
-    print(formatResult(rowsToResult(rows), format, "COLUMN"));
+    print(formatResult(rowsToResult(rows, COLUMN_LISTING_COLUMNS), format, "COLUMN"));
+    if (rows.length === 0) {
+      await printEmptyColumnsHint(client, schema, table);
+    }
   } finally {
     await client.close();
   }
@@ -414,17 +451,23 @@ async function runCount(selector: string, target: string, command: Command): Pro
   }
 }
 
+async function pingTwice(client: HanaClient): Promise<readonly [number, number]> {
+  const firstMs = await client.ping();
+  return [firstMs, await client.ping()];
+}
+
 async function runPing(selector: string, command: Command): Promise<void> {
   const opts = command.opts<ConnectionCliOptions>();
   const client = await connectForCli(selector, toConnectOptions(opts));
   try {
-    const started = Date.now();
-    await client.query("SELECT 1 FROM DUMMY").catch((error: unknown): never =>
+    // The first statement also opens the pooled connection (TLS and HANA
+    // authentication); the second one measures the plain round trip.
+    const [firstMs, roundTripMs] = await pingTwice(client).catch((error: unknown): never =>
       rethrowWithPrivilegeHint(error, client, client.info.schema),
     );
     print(
-      `OK  ${client.info.host}  schema=${client.info.schema}  ` +
-        `${String(Date.now() - started)}ms`,
+      `OK  ${client.info.host}  schema=${client.info.schema}  ${String(roundTripMs)}ms  ` +
+        `(first query incl. connect: ${String(firstMs)}ms)`,
     );
   } finally {
     await client.close();

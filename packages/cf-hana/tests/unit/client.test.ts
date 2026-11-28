@@ -422,6 +422,22 @@ describe("HanaClient", () => {
     await expect(readHistoryEntries()).resolves.toEqual([]);
   });
 
+  it("pings on one pooled connection with a bare DUMMY read and records no user history", async () => {
+    const { driver, client } = makeClient();
+
+    const first = await client.ping();
+    const second = await client.ping();
+
+    expect(Number.isInteger(first) && first >= 0).toBe(true);
+    expect(Number.isInteger(second) && second >= 0).toBe(true);
+    expect(driver.connectCount).toBe(1);
+    expect(driver.connections[0]?.execCalls.map((call) => call.sql)).toEqual([
+      "SELECT 1 FROM DUMMY",
+      "SELECT 1 FROM DUMMY",
+    ]);
+    await expect(readHistoryEntries()).resolves.toEqual([]);
+  });
+
   it("uses distinct statement names for concurrent explain calls", async () => {
     const now = vi.spyOn(Date, "now").mockReturnValue(123);
     const { driver, client } = makeClient();
