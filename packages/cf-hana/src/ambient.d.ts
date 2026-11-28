@@ -45,6 +45,8 @@ declare module "hdb" {
     rollback(callback: (error: Error | null) => void): void;
     disconnect(callback: (error: Error | null) => void): HdbClient;
     close(): void;
+    on(event: "close", listener: (hadError: boolean) => void): HdbClient;
+    on(event: "error", listener: (error: Error) => void): HdbClient;
   }
 
   export interface HdbClientOptions {

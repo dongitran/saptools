@@ -753,6 +753,18 @@ test("User selecting same-named columns gets every value and is told how they we
   }
 });
 
+test("User gets a one-line error, not a stack trace, when the driver fails outside the statement", async () => {
+  const result = await runCli(
+    ["query", SELECTOR, "SELECT * FROM UNCAUGHT_DRIVER_FAILURE", "--read-only"],
+    fakeEnv(),
+  );
+
+  expect(result.exitCode).toBe(1);
+  expect(result.stdout).toBe("");
+  expect(result.stderr).toContain("cf-hana: unexpected error: fake driver socket failure\n");
+  expect(result.stderr).not.toMatch(/^\s+at /m);
+});
+
 test("User piping query output into a reader that stops early gets a quiet exit, not a crash", async () => {
   const child = spawn("node", [CLI_PATH, "query", SELECTOR, "SELECT * FROM ITEMS", "--read-only", "--format", "csv"], {
     env: { ...process.env, SAPTOOLS_AUTO_UPDATE: "off", ...fakeEnv() },

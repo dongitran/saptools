@@ -110,12 +110,39 @@ function toExecResult(statement: HdbStatement, raw: unknown): DriverExecResult {
   return { rows: [], columns: [], affectedRows: 0 };
 }
 
+type FailRunning = (error: CfHanaError) => void;
+
+/**
+ * When hdb's socket closes, hdb drops the reply callback of the request in
+ * flight, so a statement that was running would never settle: the CLI then
+ * hung or exited with Node's "unsettled top-level await" code 13. Listening
+ * to the client's close and error events lets every running statement fail
+ * with a connection error instead, and later statements fail at once.
+ */
 class HdbConnection implements DriverConnection {
   private closed = false;
+  private lostError: CfHanaError | undefined;
+  private readonly running = new Set<FailRunning>();
 
-  constructor(private readonly client: HdbClient) {}
+  constructor(private readonly client: HdbClient) {
+    client.on("close", () => {
+      this.loseConnection(
+        new CfHanaError("CONNECTION", "HANA connection closed before the statement finished"),
+      );
+    });
+    client.on("error", (error) => {
+      this.loseConnection(
+        new CfHanaError(
+          "CONNECTION",
+          `HANA connection failed before the statement finished: ${error.message}`,
+          { cause: error },
+        ),
+      );
+    });
+  }
 
   async exec(sql: string, params: readonly SqlParam[]): Promise<DriverExecResult> {
+    this.assertOpen();
     const statement = await this.prepareStatement(sql);
     try {
       const bound = bindParameters(params, statement.parameterMetadata);
@@ -132,25 +159,19 @@ class HdbConnection implements DriverConnection {
   }
 
   async commit(): Promise<void> {
-    await new Promise<void>((resolve, reject) => {
+    this.assertOpen();
+    await this.track<null>((settle) => {
       this.client.commit((error) => {
-        if (error) {
-          reject(toQueryError(error));
-        } else {
-          resolve();
-        }
+        settle(error, null);
       });
     });
   }
 
   async rollback(): Promise<void> {
-    await new Promise<void>((resolve, reject) => {
+    this.assertOpen();
+    await this.track<null>((settle) => {
       this.client.rollback((error) => {
-        if (error) {
-          reject(toQueryError(error));
-        } else {
-          resolve();
-        }
+        settle(error, null);
       });
     });
   }
@@ -171,20 +192,55 @@ class HdbConnection implements DriverConnection {
   isClosed(): boolean {
     return (
       this.closed ||
+      this.lostError !== undefined ||
       this.client.readyState === "closed" ||
       this.client.readyState === "disconnected"
     );
   }
 
-  private async prepareStatement(sql: string): Promise<HdbStatement> {
-    return await new Promise<HdbStatement>((resolve, reject) => {
-      this.client.prepare(sql, (error, statement) => {
+  private assertOpen(): void {
+    if (this.lostError !== undefined) {
+      throw new CfHanaError("CONNECTION", "HANA connection is closed");
+    }
+  }
+
+  private loseConnection(error: CfHanaError): void {
+    if (this.closed) {
+      return;
+    }
+    this.lostError ??= error;
+    for (const fail of this.running) {
+      fail(error);
+    }
+    this.running.clear();
+  }
+
+  /** Run one hdb request so that losing the connection fails it instead of leaving it pending. */
+  private async track<T>(
+    start: (settle: (error: Error | null, value: T) => void) => void,
+  ): Promise<T> {
+    if (this.lostError !== undefined) {
+      throw this.lostError;
+    }
+    return await new Promise<T>((resolve, reject) => {
+      const fail: FailRunning = (error) => {
+        reject(error);
+      };
+      this.running.add(fail);
+      start((error, value) => {
+        this.running.delete(fail);
         if (error) {
           reject(toQueryError(error));
         } else {
-          resolve(statement);
+          resolve(value);
         }
       });
+    });
+  }
+
+  private async prepareStatement(sql: string): Promise<HdbStatement> {
+    return await this.track<HdbStatement>((settle) => {
+      this.client.prepare(sql, settle);
     });
   }
 
@@ -192,14 +248,8 @@ class HdbConnection implements DriverConnection {
     statement: HdbStatement,
     params: readonly SqlParam[],
   ): Promise<unknown> {
-    return await new Promise<unknown>((resolve, reject) => {
-      statement.exec([...params], ARRAY_ROWS, (error, result) => {
-        if (error) {
-          reject(toQueryError(error));
-        } else {
-          resolve(result);
-        }
-      });
+    return await this.track<unknown>((settle) => {
+      statement.exec([...params], ARRAY_ROWS, settle);
     });
   }
 }

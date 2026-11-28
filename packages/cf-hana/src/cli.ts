@@ -5,6 +5,7 @@ import { connect } from "./api.js";
 import { buildWriteBackupPlan } from "./backup.js";
 import { exitQuietlyOnBrokenPipe } from "./cli-broken-pipe.js";
 import { printEmptyColumnsHint, printEmptyTablesHint } from "./cli-catalog-hints.js";
+import { exitOnUncaughtError } from "./cli-last-resort.js";
 import {
   enrichAndRethrowQueryError,
   renamedColumnsNote,
@@ -620,6 +621,7 @@ function buildProgram(): Command {
 }
 
 exitQuietlyOnBrokenPipe();
+exitOnUncaughtError();
 try {
   await buildProgram().parseAsync(process.argv);
 } catch (error) {

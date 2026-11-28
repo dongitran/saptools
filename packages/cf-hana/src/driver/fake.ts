@@ -292,6 +292,16 @@ class FakeConnection implements DriverConnection {
 
   async exec(sql: string, params: readonly SqlParam[]): Promise<DriverExecResult> {
     await traceFakeExec(sql, params);
+    if (sql.toUpperCase().includes("UNCAUGHT_DRIVER_FAILURE")) {
+      // Like hdb throwing from a socket callback after the connection drops:
+      // the error escapes on a later tick and the statement never settles.
+      setImmediate(() => {
+        throw new Error("fake driver socket failure");
+      });
+      return await new Promise<DriverExecResult>(() => {
+        // Never settles.
+      });
+    }
     return fakeExec(sql, params);
   }
 

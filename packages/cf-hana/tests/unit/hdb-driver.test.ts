@@ -44,6 +44,8 @@ interface MockClient {
   rollback(callback: (error: Error | null) => void): void;
   disconnect(callback: (error: Error | null) => void): MockClient;
   close(): void;
+  on(event: string, listener: (...args: unknown[]) => void): MockClient;
+  emit(event: string, ...args: unknown[]): void;
 }
 
 interface HdbMockState {
@@ -59,6 +61,8 @@ interface HdbMockState {
   rows?: readonly Record<string, unknown>[];
   arrayRows?: readonly (readonly unknown[])[];
   execCalls: { readonly values: readonly unknown[]; readonly options: MockExecOptions }[];
+  /** Leave statements running forever, as hdb does when its socket closes mid-reply. */
+  execHangs?: boolean;
 }
 
 const connectParams: DriverConnectParams = {
@@ -93,6 +97,9 @@ function createMockClient(state: HdbMockState): MockClient {
     parameterMetadata: state.parameterMetadata ?? [],
     exec: (values, options, callback): void => {
       state.execCalls.push({ values, options });
+      if (state.execHangs === true) {
+        return;
+      }
       callback(null, mockResultRows(state, resultSetMetadata, options));
     },
     drop: (): void => {
@@ -102,8 +109,18 @@ function createMockClient(state: HdbMockState): MockClient {
     },
   };
 
+  const listeners = new Map<string, ((...args: unknown[]) => void)[]>();
   const client: MockClient = {
     readyState: "new",
+    on(event, listener): MockClient {
+      listeners.set(event, [...(listeners.get(event) ?? []), listener]);
+      return client;
+    },
+    emit(event, ...args): void {
+      for (const listener of listeners.get(event) ?? []) {
+        listener(...args);
+      }
+    },
     connect(callback): MockClient {
       client.readyState = "connected";
       callback(null);
@@ -139,6 +156,7 @@ function createMockClient(state: HdbMockState): MockClient {
     close(): void {
       state.closeCount += 1;
       client.readyState = "closed";
+      client.emit("close", false);
     },
   };
   return client;
@@ -337,6 +355,53 @@ describe("hdb driver", () => {
     await connection.exec("SELECT ID FROM T WHERE FLAG = ? AND NAME = ?", ["true", "0.7"]);
 
     expect(state.execCalls[0]?.values).toEqual([1, "0.7"]);
+  });
+
+  it("fails a running statement with a connection error when the connection closes under it", async () => {
+    const state = mockState({ execHangs: true });
+    const connection = await openMockConnection(state);
+
+    const running = connection.exec("SELECT ID FROM T", []);
+    state.clients[0]?.emit("close", true);
+
+    await expect(running).rejects.toMatchObject({
+      code: "CONNECTION",
+      message: "HANA connection closed before the statement finished",
+    });
+    expect(connection.isClosed()).toBe(true);
+  });
+
+  it("fails a running statement with the connection error hdb reports", async () => {
+    const state = mockState({ execHangs: true });
+    const connection = await openMockConnection(state);
+
+    const running = connection.exec("SELECT ID FROM T", []);
+    state.clients[0]?.emit("error", new Error("read ECONNRESET"));
+
+    await expect(running).rejects.toMatchObject({
+      code: "CONNECTION",
+      message: "HANA connection failed before the statement finished: read ECONNRESET",
+    });
+  });
+
+  it("refuses new statements once the connection was lost", async () => {
+    const state = mockState();
+    const connection = await openMockConnection(state);
+    state.clients[0]?.emit("close", true);
+
+    await expect(connection.exec("SELECT ID FROM T", [])).rejects.toMatchObject({
+      code: "CONNECTION",
+      message: "HANA connection is closed",
+    });
+    expect(state.execCalls).toEqual([]);
+  });
+
+  it("does not treat its own close as a lost connection", async () => {
+    const state = mockState();
+    const connection = await openMockConnection(state);
+
+    await expect(connection.close()).resolves.toBeUndefined();
+    expect(connection.isClosed()).toBe(true);
   });
 
   it("returns NCLOB text that HANA sent as CESU-8 as UTF-8 bytes", async () => {
