@@ -1,58 +1,47 @@
 import { randomBytes } from "node:crypto";
-import { mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
-import { homedir } from "node:os";
+import type { Stats } from "node:fs";
+import { lstat, mkdir, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import {
+  CLI_NAME,
+  DEFAULT_CELL_LIMIT,
   DEFAULT_RESULT_TTL_MINUTES,
   MAX_RESULT_STORE_BYTES,
+  MAX_RESULT_TTL_MINUTES,
 } from "./config.js";
-import { CfHanaError } from "./errors.js";
-import type {
-  HanaClientInfo,
-  QueryResult,
-  QueryResultColumn,
-  QueryRow,
-  SqlParam,
-  StatementKind,
-} from "./types.js";
+import { CfHanaError, errorMessage } from "./errors.js";
+import { decodeResult, encodeResult, resolveExpiryMillis, toStoredSummary } from "./result-manifest.js";
+import type { StoredResultSession } from "./result-manifest.js";
+import {
+  MANIFEST_FILE_NAME,
+  RESULT_REF_PATTERN,
+  SUMMARY_FILE_NAME,
+  errnoCode,
+  isEmptyDirectory,
+  isMissingPathError,
+  listRefEntries,
+  readManifestFile,
+  resultsRoot,
+  sessionDirectory,
+  sweep,
+  systemErrorText,
+} from "./result-store-files.js";
+import type { ManifestFileRead, PruneOutcome, ResultSessionSummary } from "./result-store-files.js";
+import type { HanaClientInfo, QueryResult } from "./types.js";
 
-const RESULT_REF_PATTERN = /^q[0-9a-f]{8}$/;
-const MANIFEST_FILE_NAME = "manifest.json";
-/** The largest absolute millisecond value a `Date` can hold; beyond it, `new Date(v)` is invalid. */
-const MAX_DATE_MILLIS = 8_640_000_000_000_000;
+export type { PruneOutcome, ResultSessionSummary } from "./result-store-files.js";
 
-type StoredCell =
-  | { readonly kind: "null" }
-  | { readonly kind: "string"; readonly value: string }
-  | { readonly kind: "number"; readonly value: number }
-  | { readonly kind: "boolean"; readonly value: boolean }
-  | { readonly kind: "date"; readonly value: string }
-  | { readonly kind: "buffer"; readonly value: string };
-
-interface StoredResult {
-  readonly columns: readonly QueryResultColumn[];
-  readonly rows: readonly (readonly StoredCell[])[];
-  readonly rowCount: number;
-  readonly statement: StatementKind;
-  readonly truncated: boolean;
-  readonly elapsedMs: number;
-}
-
-interface StoredResultSession {
-  readonly version: 1;
-  readonly ref: string;
-  readonly createdAt: string;
-  readonly expiresAt: string;
-  readonly ttlMinutes: number;
-  readonly info: HanaClientInfo;
-  readonly result: StoredResult;
-}
+const EXAMPLE_REF = "q7f3a9c2b";
+const KIB = 1024;
+const MIB = 1024 * KIB;
 
 export interface CreateResultSessionInput {
   readonly result: QueryResult;
   readonly info: HanaClientInfo;
   readonly ttlMinutes?: number;
+  /** The `--cell-limit` of the compact output the result was saved from; `DEFAULT_CELL_LIMIT` when omitted. */
+  readonly cellLimit?: number;
 }
 
 export interface ResultStoreOptions {
@@ -67,133 +56,75 @@ export interface ResultSession {
   readonly createdAt: string;
   readonly expiresAt: string;
   readonly ttlMinutes: number;
+  /**
+   * The cell limit of the compact output the result was saved from, so its
+   * compacted cells can be counted again exactly; `DEFAULT_CELL_LIMIT` for a
+   * session that did not record one.
+   */
+  readonly cellLimit: number;
   readonly info: HanaClientInfo;
   readonly result: QueryResult;
   readonly directory: string;
   readonly path: string;
 }
 
-export interface ResultSessionSummary {
-  readonly ref: string;
-  readonly createdAt: string;
-  readonly expiresAt: string;
-  readonly rowCount: number;
-  readonly columnCount: number;
-  readonly truncated: boolean;
-}
-
 /**
- * What one prune sweep did. `retained` counts sessions deliberately left behind
- * because this version could not read them — an unreadable or unrecognized
- * manifest, or a directory whose emptiness could not be established — and
- * `failed` counts expired sessions that could not be deleted — both are silent by design
- * everywhere except `result prune`, the command whose job is to report on the
- * store.
+ * Why a save did not happen: the result is over the storage limit, the store
+ * could not be written, or the result cannot be saved as it is (two columns of
+ * one name). An explicit `--save` of the same result fails the same way.
  */
-export interface PruneOutcome {
+export type ResultSaveFailureReason = "too-large" | "storage" | "invalid";
+
+export type ResultSaveAttempt =
+  | { readonly saved: true; readonly session: ResultSession }
+  | {
+      readonly saved: false;
+      readonly reason: ResultSaveFailureReason;
+      /**
+       * Why, worded to follow "not saved: ", for example "it needs 300.0 MiB
+       * (314572800 bytes) and the storage limit is 256.0 MiB (268435456 bytes);
+       * save fewer rows or columns".
+       */
+      readonly message: string;
+    };
+
+export interface ResultRemovalFailure {
+  readonly ref: string;
+  readonly path: string;
+  /** The system error, such as `EACCES: permission denied`. */
+  readonly message: string;
+}
+
+export interface ClearOutcome {
   readonly removed: number;
-  readonly failed: number;
-  /**
-   * Refs left in place because this version could not read them. Carried as
-   * refs rather than a count because a count is not actionable: a retained
-   * session is omitted from `result list` and no command removes one, so naming
-   * it is the only way a user can find the file and decide what to do with it.
-   */
-  readonly retainedRefs: readonly string[];
+  readonly failures: readonly ResultRemovalFailure[];
 }
 
-function resultsRoot(saptoolsRoot?: string): string {
-  return join(saptoolsRoot ?? join(homedir(), ".saptools"), "cf-hana", "results");
-}
+/** A save that failed for a reason the caller can name; `message` keeps the "Could not save the result" frame. */
+class ResultSaveError extends CfHanaError {
+  readonly reason: Exclude<ResultSaveFailureReason, "invalid">;
+  readonly detail: string;
 
-function sessionDirectory(ref: string, saptoolsRoot?: string): string {
-  return join(resultsRoot(saptoolsRoot), ref);
+  constructor(reason: Exclude<ResultSaveFailureReason, "invalid">, detail: string, cause?: unknown) {
+    super("CONFIG", `Could not save the result: ${detail}`, { cause });
+    this.name = "ResultSaveError";
+    this.reason = reason;
+    this.detail = detail;
+  }
 }
 
 function manifestPath(ref: string, saptoolsRoot?: string): string {
   return join(sessionDirectory(ref, saptoolsRoot), MANIFEST_FILE_NAME);
 }
 
-function encodeCell(value: SqlParam): StoredCell {
-  if (value === null) {
-    return { kind: "null" };
-  }
-  if (Buffer.isBuffer(value)) {
-    return { kind: "buffer", value: value.toString("base64") };
-  }
-  if (value instanceof Date) {
-    return { kind: "date", value: value.toISOString() };
-  }
-  if (typeof value === "string") {
-    return { kind: "string", value };
-  }
-  if (typeof value === "number") {
-    return { kind: "number", value };
-  }
-  return { kind: "boolean", value };
-}
-
-function decodeCell(cell: StoredCell): SqlParam {
-  switch (cell.kind) {
-    case "null":
-      return null;
-    case "buffer":
-      return Buffer.from(cell.value, "base64");
-    case "date":
-      return new Date(cell.value);
-    case "string":
-      return cell.value;
-    case "number":
-      return cell.value;
-    case "boolean":
-      return cell.value;
-  }
-}
-
-function assertUniqueColumns(columns: readonly QueryResultColumn[]): void {
-  const names = new Set<string>();
-  for (const column of columns) {
-    if (names.has(column.name)) {
-      throw new CfHanaError(
-        "CONFIG",
-        `Saved results require unique SQL aliases; duplicate column "${column.name}"`,
-      );
-    }
-    names.add(column.name);
-  }
-}
-
-function encodeResult(result: QueryResult): StoredResult {
-  assertUniqueColumns(result.columns);
-  return {
-    columns: result.columns,
-    rows: result.rows.map((row) =>
-      result.columns.map((column) => encodeCell(row[column.name] ?? null)),
-    ),
-    rowCount: result.rowCount,
-    statement: result.statement,
-    truncated: result.truncated,
-    elapsedMs: result.elapsedMs,
-  };
-}
-
-function decodeResult(result: StoredResult): QueryResult {
-  const rows: QueryRow[] = result.rows.map((cells) => {
-    const row: QueryRow = {};
-    let index = 0;
-    for (const column of result.columns) {
-      row[column.name] = decodeCell(cells[index] ?? { kind: "null" });
-      index += 1;
-    }
-    return row;
-  });
-  return { ...result, rows };
-}
-
 function resolveRef(value: string | undefined): string {
   const ref = value ?? `q${randomBytes(4).toString("hex")}`;
   if (!RESULT_REF_PATTERN.test(ref)) {
-    throw new CfHanaError("CONFIG", "Invalid saved result ref");
+    throw new CfHanaError(
+      "CONFIG",
+      `Invalid saved result ref ${JSON.stringify(ref)}: expected q followed by 8 lowercase hex digits, ` +
+        `such as ${EXAMPLE_REF}, or the ref=${EXAMPLE_REF} line that --save prints`,
+    );
   }
   return ref;
 }
@@ -203,7 +134,25 @@ function resolveTtl(value: number | undefined): number {
   if (!Number.isSafeInteger(ttl) || ttl <= 0) {
     throw new CfHanaError("CONFIG", "Result TTL must be a positive safe integer");
   }
+  if (ttl > MAX_RESULT_TTL_MINUTES) {
+    throw new CfHanaError(
+      "CONFIG",
+      `Result TTL must be at most ${String(MAX_RESULT_TTL_MINUTES)} minutes (365 days)`,
+    );
+  }
   return ttl;
+}
+
+function isCellLimit(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+}
+
+function resolveCellLimit(value: number | undefined): number {
+  const cellLimit = value ?? DEFAULT_CELL_LIMIT;
+  if (!isCellLimit(cellLimit)) {
+    throw new CfHanaError("CONFIG", "Saved result cell limit must be a positive safe integer");
+  }
+  return cellLimit;
 }
 
 function toStoredSession(
@@ -212,140 +161,176 @@ function toStoredSession(
   now: Date,
 ): StoredResultSession {
   const ttlMinutes = resolveTtl(input.ttlMinutes);
+  const cellLimit = resolveCellLimit(input.cellLimit);
   return {
     version: 1,
     ref,
     createdAt: now.toISOString(),
     expiresAt: new Date(now.getTime() + ttlMinutes * 60_000).toISOString(),
     ttlMinutes,
+    cellLimit,
     info: input.info,
     result: encodeResult(input.result),
   };
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
+/** A size as it reads best: bytes below 1 KiB, else KiB or MiB with the exact byte count. */
+function byteSize(bytes: number): string {
+  if (bytes < KIB) {
+    return `${String(bytes)} bytes`;
+  }
+  const [amount, unit] = bytes < MIB ? [bytes / KIB, "KiB"] : [bytes / MIB, "MiB"];
+  return `${amount.toFixed(1)} ${unit} (${String(bytes)} bytes)`;
+}
+
+function serializeWithinLimit(stored: StoredResultSession, maxBytes: number): string {
+  const remedy = "save fewer rows or columns";
+  let serialized: string;
+  try {
+    serialized = `${JSON.stringify(stored)}\n`;
+  } catch (error) {
+    // V8 refuses to build a string past about 512 MiB, far over any limit.
+    if (error instanceof RangeError) {
+      throw new ResultSaveError(
+        "too-large",
+        `it is too large to write out, and the storage limit is ${byteSize(maxBytes)}; ${remedy}`,
+        error,
+      );
+    }
+    throw error;
+  }
+  const bytes = Buffer.byteLength(serialized);
+  if (bytes > maxBytes) {
+    throw new ResultSaveError(
+      "too-large",
+      `it needs ${byteSize(bytes)} and the storage limit is ${byteSize(maxBytes)}; ${remedy}`,
+    );
+  }
+  return serialized;
+}
+
+async function storeStep(action: string, step: () => Promise<unknown>): Promise<void> {
+  try {
+    await step();
+  } catch (error) {
+    throw new ResultSaveError("storage", `could not ${action}: ${systemErrorText(error)}`, error);
+  }
+}
+
+async function createStoreDirectory(root: string): Promise<void> {
+  try {
+    await mkdir(root, { recursive: true, mode: 0o700 });
+  } catch (error) {
+    const why = errnoCode(error) === "EEXIST" ? "it exists and is not a directory" : systemErrorText(error);
+    throw new ResultSaveError("storage", `could not create the result store directory ${root}: ${why}`, error);
+  }
+}
+
+async function removeQuietly(path: string): Promise<void> {
+  try {
+    await rm(path, { recursive: true, force: true });
+  } catch {
+    // The save already failed, and that failure is the one worth reporting.
+  }
 }
 
 /**
- * Shape check only — deliberately not a validity check. A manifest whose
- * `expiresAt` is a string but not a real instant still passes here, because
- * expiry is resolved separately (see `resolveExpiryMillis`); rejecting it as
- * unrecognized instead would move it onto the retain path, where no TTL could
- * ever reap it.
+ * Both files are written into a temporary directory renamed into place, so a
+ * ref appears with its manifest and its summary or not at all.
  */
-function isStoredSession(value: unknown): value is StoredResultSession {
-  if (!isRecord(value) || !isRecord(value["result"]) || !isRecord(value["info"])) {
-    return false;
+async function writeSessionDirectory(
+  ref: string,
+  manifest: string,
+  summary: string,
+  saptoolsRoot?: string,
+): Promise<void> {
+  const root = resultsRoot(saptoolsRoot);
+  const finalDirectory = sessionDirectory(ref, saptoolsRoot);
+  const tempDirectory = `${finalDirectory}.tmp-${process.pid.toString()}`;
+  const writePrivate = (name: string, text: string): Promise<void> =>
+    writeFile(join(tempDirectory, name), text, { encoding: "utf8", mode: 0o600 });
+  await createStoreDirectory(root);
+  await storeStep(`remove the leftover temporary directory ${tempDirectory}`, () =>
+    rm(tempDirectory, { recursive: true, force: true }),
+  );
+  await storeStep(`create the temporary directory ${tempDirectory}`, () => mkdir(tempDirectory, { mode: 0o700 }));
+  try {
+    await storeStep(`write ${MANIFEST_FILE_NAME} in ${tempDirectory}`, () => writePrivate(MANIFEST_FILE_NAME, manifest));
+    await storeStep(`write ${SUMMARY_FILE_NAME} in ${tempDirectory}`, () => writePrivate(SUMMARY_FILE_NAME, summary));
+    await storeStep(`move ${tempDirectory} to ${finalDirectory}`, () => rename(tempDirectory, finalDirectory));
+  } catch (error) {
+    await removeQuietly(tempDirectory);
+    throw error;
   }
-  const result = value["result"];
-  return (
-    value["version"] === 1 &&
-    typeof value["ref"] === "string" &&
-    typeof value["createdAt"] === "string" &&
-    typeof value["expiresAt"] === "string" &&
-    typeof value["ttlMinutes"] === "number" &&
-    Array.isArray(result["columns"]) &&
-    Array.isArray(result["rows"])
+}
+
+function notFoundError(ref: string): CfHanaError {
+  return new CfHanaError(
+    "QUERY",
+    `Saved result "${ref}" not found or expired; list the saved results with: ${CLI_NAME} result list`,
   );
 }
 
-/**
- * Why a stored session could not be returned. The distinction is load-bearing:
- * prune may delete on `absent`, but must never delete on `unreadable` (a
- * transient EACCES or EIO leaves the data itself intact) or on `unrecognized`
- * (a manifest written by a newer cf-hana, or a partial write worth keeping for
- * inspection). Collapsing all three into one "missing" answer is what used to
- * make a nominally read-only `result list` destroy a saved query result.
- */
-type SessionReadFailure = "absent" | "unreadable" | "unrecognized";
-
-type SessionRead =
-  | { readonly ok: true; readonly session: StoredResultSession }
-  | { readonly ok: false; readonly failure: SessionReadFailure };
-
-function isMissingPathError(error: unknown): boolean {
-  const code = (error as NodeJS.ErrnoException | null)?.code;
-  return code === "ENOENT" || code === "ENOTDIR";
+/** For a ref that is not a directory holding a manifest: what prune reports as left in place. */
+function leftInPlaceError(ref: string, why: string): CfHanaError {
+  return new CfHanaError("RESULT_UNREADABLE", `Saved result "${ref}" is unreadable or corrupt: ${why}. It has been left in place.`);
 }
 
-async function readStoredSession(path: string): Promise<SessionRead> {
-  let text: string;
-  try {
-    text = await readFile(path, "utf8");
-  } catch (error) {
-    return { ok: false, failure: isMissingPathError(error) ? "absent" : "unreadable" };
-  }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(text);
-  } catch {
-    return { ok: false, failure: "unrecognized" };
-  }
-  return isStoredSession(parsed) ? { ok: true, session: parsed } : { ok: false, failure: "unrecognized" };
+function unrecognizedError(ref: string, path: string): CfHanaError {
+  return new CfHanaError(
+    "RESULT_UNREADABLE",
+    `Saved result "${ref}" is not in a format this version of cf-hana understands. ` +
+      `It has been left in place at ${path} — a newer cf-hana may be able to read it.`,
+  );
 }
 
-/**
- * The instant a session stops being readable, or `undefined` when this version
- * cannot establish one at all.
- *
- * `createResultSession` always writes a parseable `expiresAt`, so an
- * unparseable one means the manifest was damaged, or was written by a version
- * that encodes timestamps differently. `createdAt` plus `ttlMinutes` is tried
- * next, and anything still not datable returns `undefined` — which callers treat
- * as "retain and report", never as "expired". Deleting a manifest whose expiry cannot be established
- * would destroy rows this version can read perfectly well, and would single out
- * the one unreadable case that *is* recoverable.
- *
- * The derived value is bounded by what a `Date` can hold, not by what a float can hold. A `Date`
- * holds at most ±8.64e15 ms, while `Number.isSafeInteger` admits a `ttlMinutes`
- * whose product reaches 5.4e20 — a finite expiry no clock can ever reach, which
- * made such a session immortal *and* uncounted.
- */
-function resolveExpiryMillis(session: StoredResultSession): number | undefined {
-  const explicit = Date.parse(session.expiresAt);
-  if (Number.isFinite(explicit)) {
-    return explicit;
-  }
-  const created = Date.parse(session.createdAt);
-  if (!Number.isFinite(created) || !Number.isSafeInteger(session.ttlMinutes) || session.ttlMinutes <= 0) {
-    return undefined;
-  }
-  const derived = created + session.ttlMinutes * 60_000;
-  return Math.abs(derived) > MAX_DATE_MILLIS ? undefined : derived;
-}
-
-function readFailureError(ref: string, failure: SessionReadFailure, saptoolsRoot?: string): CfHanaError {
-  const path = manifestPath(ref, saptoolsRoot);
-  switch (failure) {
+async function manifestFailureError(
+  ref: string,
+  directory: string,
+  read: Exclude<ManifestFileRead, { readonly ok: true }>,
+): Promise<CfHanaError> {
+  const path = join(directory, MANIFEST_FILE_NAME);
+  switch (read.failure) {
     case "absent":
-      return new CfHanaError("QUERY", "Saved result not found or expired");
+      // An empty directory is what prune reclaims, so it reads as gone; anything else is what prune keeps.
+      return (await isEmptyDirectory(directory))
+        ? notFoundError(ref)
+        : leftInPlaceError(ref, `${directory} has no ${MANIFEST_FILE_NAME}`);
     case "unreadable":
       return new CfHanaError(
         "RESULT_UNREADABLE",
-        `Saved result "${ref}" exists but could not be read; check permissions on ${path}`,
+        `Saved result "${ref}" exists but could not be read (${read.cause}); check permissions on ${path}`,
       );
     case "unrecognized":
+      return unrecognizedError(ref, path);
+    case "corrupt":
       return new CfHanaError(
         "RESULT_UNREADABLE",
-        `Saved result "${ref}" is not in a format this version of cf-hana understands. ` +
-          `It has been left in place at ${path} — a newer cf-hana may be able to read it.`,
+        `Saved result "${ref}" is unreadable or corrupt. It has been left in place at ${path}.`,
       );
   }
 }
 
-/**
- * A ref directory with no manifest at all is either a crashed save or a layout
- * this version does not know. An empty one is safe to reclaim; one holding other
- * files is retained, so that a manifest stored under a different name — by a
- * future release, or by a newer binary on the same machine — can never be
- * mistaken for garbage and deleted.
- */
-async function isEmptyDirectory(path: string): Promise<boolean> {
+/** A ref is read only through a real directory: a symbolic link is never followed, here or by prune. */
+async function assertSessionDirectory(ref: string, directory: string): Promise<void> {
+  let entry: Stats;
   try {
-    return (await readdir(path)).length === 0;
-  } catch {
-    return false;
+    entry = await lstat(directory);
+  } catch (error) {
+    if (isMissingPathError(error)) {
+      throw notFoundError(ref);
+    }
+    throw new CfHanaError(
+      "RESULT_UNREADABLE",
+      `Saved result "${ref}" could not be read (${systemErrorText(error)}); check permissions on ${directory}`,
+      { cause: error },
+    );
+  }
+  if (entry.isSymbolicLink()) {
+    throw leftInPlaceError(ref, `${directory} is a symbolic link, which ${CLI_NAME} does not follow`);
+  }
+  if (!entry.isDirectory()) {
+    throw leftInPlaceError(ref, `${directory} is not a directory`);
   }
 }
 
@@ -353,28 +338,40 @@ async function isEmptyDirectory(path: string): Promise<boolean> {
  * `ref` is the directory name, not `stored.ref`. The two can disagree — only
  * the directory name is addressable, so deriving `directory`/`path` from the
  * manifest's own copy pointed them at a location that may not exist.
+ *
+ * `expiresAt` is the expiry in effect, which differs from the stored one when
+ * that could not be read and was derived from `createdAt` and `ttlMinutes`.
  */
-function toSession(stored: StoredResultSession, ref: string, saptoolsRoot?: string): ResultSession {
+function toSession(
+  stored: StoredResultSession,
+  ref: string,
+  expiryMillis: number,
+  saptoolsRoot?: string,
+): ResultSession {
   return {
     ...stored,
     ref,
+    expiresAt: new Date(expiryMillis).toISOString(),
+    cellLimit: isCellLimit(stored.cellLimit) ? stored.cellLimit : DEFAULT_CELL_LIMIT,
     result: decodeResult(stored.result),
     directory: sessionDirectory(ref, saptoolsRoot),
     path: manifestPath(ref, saptoolsRoot),
   };
 }
 
-async function listSessionRefs(saptoolsRoot?: string): Promise<readonly string[]> {
+/**
+ * Housekeeping prune for the operations that are not *about* pruning. It goes
+ * by summaries alone, so it never parses a manifest, and it swallows its own
+ * failure on purpose: a results directory that cannot be listed must not stop
+ * the user from saving or reading a session that is perfectly intact.
+ * `result prune` calls the throwing form and reports what it found, so a broken
+ * store stays diagnosable on demand.
+ */
+async function pruneBestEffort(options: ResultStoreOptions): Promise<void> {
   try {
-    const entries = await readdir(resultsRoot(saptoolsRoot), { withFileTypes: true });
-    return entries
-      .filter((entry) => entry.isDirectory() && RESULT_REF_PATTERN.test(entry.name))
-      .map((entry) => entry.name);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-      return [];
-    }
-    throw error;
+    await sweep(options, "light");
+  } catch {
+    // Intentionally ignored; see the doc comment.
   }
 }
 
@@ -383,55 +380,45 @@ export async function createResultSession(
   input: CreateResultSessionInput,
   options: ResultStoreOptions = {},
 ): Promise<ResultSession> {
-  await pruneBestEffort(options);
+  // Built and measured first, so a result that cannot be saved is refused before the store is touched.
   const ref = resolveRef(options.ref);
   const stored = toStoredSession(input, ref, options.now?.() ?? new Date());
-  const serialized = `${JSON.stringify(stored)}\n`;
-  if (Buffer.byteLength(serialized) > (options.maxBytes ?? MAX_RESULT_STORE_BYTES)) {
-    throw new CfHanaError("CONFIG", "Saved result exceeds the storage limit");
-  }
-
-  const root = resultsRoot(options.saptoolsRoot);
-  const finalDirectory = sessionDirectory(ref, options.saptoolsRoot);
-  const tempDirectory = `${finalDirectory}.tmp-${process.pid.toString()}`;
-  await mkdir(root, { recursive: true, mode: 0o700 });
-  await rm(tempDirectory, { recursive: true, force: true });
-  await mkdir(tempDirectory, { mode: 0o700 });
-  try {
-    await writeFile(join(tempDirectory, MANIFEST_FILE_NAME), serialized, {
-      encoding: "utf8",
-      mode: 0o600,
-    });
-    await rename(tempDirectory, finalDirectory);
-  } catch (error) {
-    await rm(tempDirectory, { recursive: true, force: true });
-    throw error;
-  }
-  return toSession(stored, ref, options.saptoolsRoot);
+  const manifest = serializeWithinLimit(stored, options.maxBytes ?? MAX_RESULT_STORE_BYTES);
+  await pruneBestEffort(options);
+  const summary = `${JSON.stringify(toStoredSummary(stored))}\n`;
+  await writeSessionDirectory(ref, manifest, summary, options.saptoolsRoot);
+  return toSession(stored, ref, Date.parse(stored.expiresAt), options.saptoolsRoot);
 }
 
-/** Attempt an advisory result save without turning a successful query into a failure. */
+/**
+ * Attempt an advisory result save without turning a successful query into a
+ * failure, and say why one did not happen.
+ */
 export async function tryCreateResultSession(
   input: CreateResultSessionInput,
   options: ResultStoreOptions = {},
-): Promise<ResultSession | undefined> {
+): Promise<ResultSaveAttempt> {
   try {
-    return await createResultSession(input, options);
-  } catch {
-    return void 0;
+    return { saved: true, session: await createResultSession(input, options) };
+  } catch (error) {
+    return error instanceof ResultSaveError
+      ? { saved: false, reason: error.reason, message: error.detail }
+      : { saved: false, reason: "invalid", message: errorMessage(error) };
   }
 }
 
-/** Read one active saved result by ref. */
+/** Read one active saved result by ref, parsing no manifest but its own. */
 export async function readResultSession(
   ref: string,
   options: ResultStoreOptions = {},
 ): Promise<ResultSession> {
   const resolvedRef = resolveRef(ref);
   await pruneBestEffort(options);
-  const read = await readStoredSession(manifestPath(resolvedRef, options.saptoolsRoot));
+  const directory = sessionDirectory(resolvedRef, options.saptoolsRoot);
+  await assertSessionDirectory(resolvedRef, directory);
+  const read = await readManifestFile(join(directory, MANIFEST_FILE_NAME));
   if (!read.ok) {
-    throw readFailureError(resolvedRef, read.failure, options.saptoolsRoot);
+    throw await manifestFailureError(resolvedRef, directory, read);
   }
   // Enforce the TTL here rather than trusting the prune above to have done it.
   // That prune is best-effort, so an expired session in a directory that cannot
@@ -441,122 +428,72 @@ export async function readResultSession(
   if (expiry === undefined) {
     // Readable rows, but no expiry this version can establish — the same
     // disposition prune gives it: reported, never served, never deleted.
-    throw readFailureError(resolvedRef, "unrecognized", options.saptoolsRoot);
+    throw unrecognizedError(resolvedRef, join(directory, MANIFEST_FILE_NAME));
   }
   if (expiry <= now) {
-    throw new CfHanaError("QUERY", "Saved result not found or expired");
+    throw notFoundError(resolvedRef);
   }
-  return toSession(read.session, resolvedRef, options.saptoolsRoot);
+  return toSession(read.session, resolvedRef, expiry, options.saptoolsRoot);
 }
 
-/** List active saved results without loading their full decoded values. */
+/** An unreadable creation time sorts last; ties go by ref, so the order never depends on the file system. */
+function createdMillis(summary: ResultSessionSummary): number {
+  const millis = Date.parse(summary.createdAt);
+  return Number.isFinite(millis) ? millis : Number.NEGATIVE_INFINITY;
+}
+
+function newestFirst(left: ResultSessionSummary, right: ResultSessionSummary): number {
+  const leftMillis = createdMillis(left);
+  const rightMillis = createdMillis(right);
+  if (leftMillis !== rightMillis) {
+    return leftMillis < rightMillis ? 1 : -1;
+  }
+  return left.ref.localeCompare(right.ref);
+}
+
+/**
+ * List active saved results, newest first, from their summaries. A ref saved
+ * without one has its manifest read once, by the same sweep that prunes.
+ */
 export async function listResultSessions(
   options: ResultStoreOptions = {},
 ): Promise<readonly ResultSessionSummary[]> {
-  await pruneBestEffort(options);
-  const refs = await listSessionRefs(options.saptoolsRoot);
-  const now = (options.now?.() ?? new Date()).getTime();
-  const reads = await Promise.all(
-    refs.map(async (ref) => ({ ref, read: await readStoredSession(manifestPath(ref, options.saptoolsRoot)) })),
-  );
-  return reads
-    .flatMap(({ ref, read }) => {
-      if (!read.ok) {
-        return [];
-      }
-      const expiry = resolveExpiryMillis(read.session);
-      if (expiry === undefined || expiry <= now) {
-        return [];
-      }
-      // The ref comes from the directory name, not the manifest body: only the
-      // directory name is addressable by `result show`.
-      return [
-        {
-          ref,
-          createdAt: read.session.createdAt,
-          expiresAt: read.session.expiresAt,
-          rowCount: read.session.result.rowCount,
-          columnCount: read.session.result.columns.length,
-          truncated: read.session.result.truncated,
-        },
-      ];
-    })
-    .sort((left, right) => left.ref.localeCompare(right.ref));
+  const { active } = await sweep(options, "full");
+  return [...active].sort(newestFirst);
 }
 
 /**
  * Remove expired saved result sessions.
  *
  * Only expired sessions and empty ref directories are removed. A manifest that
- * cannot be read or recognized is counted in `retained` and left exactly where
- * it is; deleting those was how a downgrade, a stale global install or a
- * momentary permission error silently destroyed a saved query result.
+ * cannot be read or recognized, and a ref that is not a directory, is counted
+ * in `retained` and left exactly where it is; deleting those was how a
+ * downgrade, a stale global install or a momentary permission error silently
+ * destroyed a saved query result.
  */
 export async function pruneResultSessions(options: ResultStoreOptions = {}): Promise<PruneOutcome> {
-  const refs = await listSessionRefs(options.saptoolsRoot);
-  const now = (options.now?.() ?? new Date()).getTime();
-  let removed = 0;
-  let failed = 0;
-  const retainedRefs: string[] = [];
-  for (const ref of refs) {
-    const directory = sessionDirectory(ref, options.saptoolsRoot);
-    const read = await readStoredSession(manifestPath(ref, options.saptoolsRoot));
-    if (!read.ok && read.failure !== "absent") {
-      retainedRefs.push(ref);
-      continue;
-    }
-    if (read.ok) {
-      const expiry = resolveExpiryMillis(read.session);
-      if (expiry === undefined) {
-        // Readable, but this version cannot establish an expiry: retain it like any other
-        // manifest this version cannot fully interpret, rather than deleting
-        // rows it can actually read.
-        retainedRefs.push(ref);
-        continue;
-      }
-      if (expiry > now) {
-        continue;
-      }
-    }
-    if (!read.ok && !(await isEmptyDirectory(directory))) {
-      retainedRefs.push(ref);
-      continue;
-    }
-    // Delete per session rather than letting one failure abort the sweep: a
-    // single undeletable directory used to fail every save, read and list
-    // outright, because all three prune first.
-    try {
-      await rm(directory, { recursive: true, force: true });
-      removed += 1;
-    } catch {
-      failed += 1;
-    }
-  }
+  const { removed, failed, retainedRefs } = await sweep(options, "full");
   return { removed, failed, retainedRefs };
 }
 
 /**
- * Housekeeping prune for the operations that are not *about* pruning. It
- * swallows its own failure on purpose: a results directory that cannot be
- * listed must not stop the user from saving, reading or listing a session that
- * is perfectly intact. `result prune` calls the throwing form and reports what
- * it found, so a broken store stays diagnosable on demand.
+ * Remove every saved result session, each on its own, so one that cannot be
+ * removed is reported without stopping the rest. A ref that is a symbolic link
+ * loses the link only: `rm` never follows one.
  */
-async function pruneBestEffort(options: ResultStoreOptions): Promise<void> {
-  try {
-    await pruneResultSessions(options);
-  } catch {
-    // Intentionally ignored; see the doc comment.
+export async function clearResultSessions(options: ResultStoreOptions = {}): Promise<ClearOutcome> {
+  const root = resultsRoot(options.saptoolsRoot);
+  const entries = await listRefEntries(root);
+  let removed = 0;
+  const failures: ResultRemovalFailure[] = [];
+  for (const entry of entries) {
+    const path = join(root, entry.ref);
+    try {
+      await rm(path, { recursive: true, force: true });
+      removed += 1;
+    } catch (error) {
+      failures.push({ ref: entry.ref, path, message: systemErrorText(error) });
+    }
   }
-}
-
-/** Remove every saved result session. */
-export async function clearResultSessions(options: ResultStoreOptions = {}): Promise<number> {
-  const refs = await listSessionRefs(options.saptoolsRoot);
-  await Promise.all(
-    refs.map(async (ref) => {
-      await rm(sessionDirectory(ref, options.saptoolsRoot), { recursive: true, force: true });
-    }),
-  );
-  return refs.length;
+  return { removed, failures };
 }

@@ -1,4 +1,6 @@
 // cspell:words SECONDDATE CESU EHDBCLOSE
+import { inspect } from "node:util";
+
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { DriverConnectParams, DriverConnection } from "../../src/driver/types.js";
@@ -44,9 +46,14 @@ interface MockClient {
   rollback(callback: (error: Error | null) => void): void;
   disconnect(callback: (error: Error | null) => void): MockClient;
   close(): void;
-  destroy(): void;
+  destroy(error?: Error): void;
   on(event: string, listener: (...args: unknown[]) => void): MockClient;
   emit(event: string, ...args: unknown[]): void;
+}
+
+/** The driver as a JavaScript caller sees it: nothing holds the values to `SqlParam`. */
+interface UntypedConnection {
+  exec(sql: string, params: readonly unknown[]): Promise<unknown>;
 }
 
 interface HdbMockState {
@@ -68,10 +75,17 @@ interface HdbMockState {
   connectDelayed?: boolean;
   pendingConnect?: (error: Error | null) => void;
   destroyCount?: number;
+  /** The error each `destroy` call passed, `undefined` for a call without one. */
+  destroyErrors?: (Error | undefined)[];
   /** Fail every statement through hdb's callback with this error. */
   execError?: Error;
   /** Throw this from `statement.exec` itself, as hdb can before it sends anything. */
   execThrows?: Error;
+  /** Fail every prepare through hdb's callback with this error, before the statement exists. */
+  prepareError?: Error;
+  /** Leave SET SCHEMA unanswered, as a server that stalls right after login does. */
+  schemaHangs?: boolean;
+  pendingSchema?: (error: Error | null) => void;
 }
 
 const connectParams: DriverConnectParams = {
@@ -147,10 +161,16 @@ function createMockClient(state: HdbMockState): MockClient {
       return client;
     },
     prepare(_sql, callback): MockClient {
-      callback(null, statement);
+      callback(state.prepareError ?? null, statement);
       return client;
     },
     exec(sql, callback): MockClient {
+      if (sql.startsWith("SET SCHEMA") && state.schemaHangs === true) {
+        state.pendingSchema = (error): void => {
+          callback(error, []);
+        };
+        return client;
+      }
       if (sql.startsWith("SET SCHEMA") && state.schemaError !== undefined) {
         callback(state.schemaError, []);
         return client;
@@ -178,8 +198,9 @@ function createMockClient(state: HdbMockState): MockClient {
       client.readyState = "closed";
       client.emit("close", false);
     },
-    destroy(): void {
+    destroy(error): void {
       state.destroyCount = (state.destroyCount ?? 0) + 1;
+      state.destroyErrors = [...(state.destroyErrors ?? []), error];
       client.readyState = "closed";
       client.emit("close", true);
     },
@@ -236,6 +257,17 @@ afterEach(() => {
 });
 
 describe("hdb driver", () => {
+  it("keeps the hdb client, whose settings hold the password, out of an inspected connection", async () => {
+    const state = mockState();
+    const connection = await openMockConnection(state);
+    // hdb's Client keeps its connect options, the password included, in `_settings`.
+    Reflect.set(state.clients[0] ?? {}, "_settings", { password: "db-password", ca: "CA-CERT" });
+
+    const shown = `${inspect(connection, { depth: null, showHidden: true })}${JSON.stringify(connection)}`;
+    expect(shown).not.toContain("db-password");
+    expect(shown).not.toContain("CA-CERT");
+  });
+
   it("preserves a successful query result when statement cleanup fails", async () => {
     const state = mockState({ dropError: new Error("drop failed") });
     const connection = await openMockConnection(state);
@@ -299,6 +331,15 @@ describe("hdb driver", () => {
     });
 
     expect(state.createClientOptions).toMatchObject({ disableCloudRedirect: true });
+  });
+
+  // hdb starts a fixed 5 s timer for its initialization reply once the TLS handshake is done,
+  // so a busy server failed the login long before the caller's connect timeout.
+  it("gives hdb's initialization reply the caller's whole connect timeout", async () => {
+    const state = mockState();
+    await openMockConnection(state, { ...connectParams, connectTimeoutMs: 45_000 });
+
+    expect(state.createClientOptions).toMatchObject({ initializationTimeout: 45_000 });
   });
 
   it("reports TINYINT-encoded BOOLEAN columns as BOOLEAN and keeps a real TINYINT as TINYINT", async () => {
@@ -382,6 +423,33 @@ describe("hdb driver", () => {
     expect(state.execCalls[0]?.values).toEqual([1, "0.7"]);
   });
 
+  it("hands hdb a number for a text placeholder as its text, which hdb's string writer takes", async () => {
+    const state = mockState({ parameterMetadata: [{ dataType: 11, ioType: 1 }] });
+    const connection = await openMockConnection(state);
+
+    await connection.exec("SELECT ID FROM T WHERE NAME = ?", [12345]);
+
+    expect(state.execCalls[0]?.values).toEqual(["12345"]);
+  });
+
+  it("refuses nested-array parameters before hdb runs anything, which it would run as a batch", async () => {
+    const state = mockState({
+      parameterMetadata: [
+        { dataType: 11, ioType: 1 },
+        { dataType: 11, ioType: 1 },
+      ],
+    });
+    const untyped: UntypedConnection = await openMockConnection(state);
+
+    await expect(untyped.exec("UPDATE T SET A = ? WHERE B = ?", [["a", "b"], ["c", "d"]])).rejects.toMatchObject({
+      code: "QUERY",
+      message:
+        "Parameter 1 must be a single value such as a string, number, Date or Buffer; received an array of 2 items. " +
+        "Each ? takes one value: for a list, write one ? per item, such as IN (?, ?)",
+    });
+    expect(state.execCalls).toEqual([]);
+  });
+
   it("fails a running statement with a connection error when the connection closes under it", async () => {
     const state = mockState({ execHangs: true });
     const connection = await openMockConnection(state);
@@ -391,7 +459,7 @@ describe("hdb driver", () => {
 
     await expect(running).rejects.toMatchObject({
       code: "CONNECTION",
-      message: "HANA connection closed before the statement finished",
+      message: "HANA connection closed before the statement's result arrived",
     });
     expect(connection.isClosed()).toBe(true);
   });
@@ -405,7 +473,7 @@ describe("hdb driver", () => {
 
     await expect(running).rejects.toMatchObject({
       code: "CONNECTION",
-      message: "HANA connection failed before the statement finished: read ECONNRESET",
+      message: "HANA connection failed before the statement's result arrived: read ECONNRESET",
     });
   });
 
@@ -439,7 +507,7 @@ describe("hdb driver", () => {
 
     await expect(running).rejects.toMatchObject({
       code: "CONNECTION",
-      message: "HANA connection was dropped before the statement finished",
+      message: "HANA connection was dropped before the statement's result arrived",
     });
     expect(state.destroyCount).toBe(1);
     expect(state.disconnectCount).toBe(0);
@@ -464,8 +532,20 @@ describe("hdb driver", () => {
 
     await expect(connection.exec("SELECT ID FROM T", [])).rejects.toMatchObject({
       code: "CONNECTION",
-      message: "HANA connection failed before the statement finished: Connection closed by server",
+      message: "HANA connection failed before the statement's result arrived: Connection closed by server",
     });
+  });
+
+  it("words a connection lost before the statement even started so that it stays true", async () => {
+    const alreadyClosed = Object.assign(new Error("Connection closed"), { code: "EHDBCLOSE" });
+    const state = mockState({ prepareError: alreadyClosed });
+    const connection = await openMockConnection(state);
+
+    await expect(connection.exec("SELECT ID FROM T", [])).rejects.toMatchObject({
+      code: "CONNECTION",
+      message: "HANA connection failed before the statement's result arrived: Connection closed",
+    });
+    expect(state.execCalls).toEqual([]);
   });
 
   it("wraps an error hdb throws while sending a statement", async () => {
@@ -490,6 +570,20 @@ describe("hdb driver", () => {
     expect(state.destroyCount).toBe(1);
   });
 
+  // hdb clears its own initialization timer only when the socket fails. Destroyed without an
+  // error, that timer, now as long as the connect timeout, would keep the process alive.
+  it("destroys a timed-out login with an error, so hdb also stops its own initialization timer", async () => {
+    const state = mockState({ connectDelayed: true });
+    mockHdbLibrary(state);
+    const { createHdbDriver } = await import("../../src/driver/hdb.js");
+
+    await expect(createHdbDriver().connect({ ...connectParams, connectTimeoutMs: 5 })).rejects.toMatchObject({
+      code: "TIMEOUT",
+    });
+
+    expect(state.destroyErrors).toEqual([expect.any(Error)]);
+  });
+
   it("closes a login that completes after the connect timeout gave up on it", async () => {
     const state = mockState({ connectDelayed: true });
     mockHdbLibrary(state);
@@ -502,6 +596,79 @@ describe("hdb driver", () => {
     state.pendingConnect?.(null);
 
     expect(state.closeCount).toBe(closesAtTimeout + 1);
+  });
+
+  it("bounds SET SCHEMA after login by the connect timeout and drops the stalled connection", async () => {
+    const state = mockState({ schemaHangs: true });
+    mockHdbLibrary(state);
+    const { createHdbDriver } = await import("../../src/driver/hdb.js");
+
+    await expect(createHdbDriver().connect({ ...connectParams, connectTimeoutMs: 20 })).rejects.toMatchObject({
+      code: "TIMEOUT",
+      message: "HANA connection timed out after 20ms",
+    });
+    // disconnect() and close() would both wait for the stalled SET SCHEMA.
+    expect(state.destroyCount).toBe(1);
+    expect(state.disconnectCount).toBe(0);
+  }, 2_000);
+
+  it("ignores a SET SCHEMA reply that arrives after the connect timeout gave up", async () => {
+    const state = mockState({ schemaHangs: true });
+    mockHdbLibrary(state);
+    const { createHdbDriver } = await import("../../src/driver/hdb.js");
+    await expect(createHdbDriver().connect({ ...connectParams, connectTimeoutMs: 5 })).rejects.toMatchObject({
+      code: "TIMEOUT",
+    });
+
+    state.pendingSchema?.(null);
+
+    expect(state.destroyCount).toBe(1);
+    expect(state.disconnectCount).toBe(0);
+    expect(state.closeCount).toBe(0);
+  }, 2_000);
+
+  it("gives SET SCHEMA only what the login left of the connect timeout", async () => {
+    vi.useFakeTimers();
+    try {
+      const state = mockState({ connectDelayed: true, schemaHangs: true });
+      mockHdbLibrary(state);
+      const { createHdbDriver } = await import("../../src/driver/hdb.js");
+      const connecting = createHdbDriver().connect({ ...connectParams, connectTimeoutMs: 1_000 });
+      let settled = false;
+      connecting.catch(() => {
+        settled = true;
+      });
+
+      await vi.advanceTimersByTimeAsync(600);
+      state.pendingConnect?.(null);
+      await vi.advanceTimersByTimeAsync(399);
+      expect(settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+
+      await expect(connecting).rejects.toMatchObject({
+        code: "TIMEOUT",
+        message: "HANA connection timed out after 1000ms",
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  }, 2_000);
+
+  it("keeps a connection lost during SET SCHEMA a QueryError without a database code", async () => {
+    // The tunnel fallback discards a tunnel whose post-login setup fails this way.
+    const closedByServer = Object.assign(new Error("Connection closed by server"), { code: "EHDBCLOSE" });
+    const state = mockState({ schemaError: closedByServer });
+
+    const failure = openMockConnection(state);
+
+    await expect(failure).rejects.toMatchObject({
+      name: "QueryError",
+      code: "QUERY",
+      message: "Connection closed by server",
+      databaseCode: undefined,
+      sqlState: undefined,
+    });
+    expect(state.disconnectCount).toBe(1);
   });
 
   it("returns NCLOB text that HANA sent as CESU-8 as UTF-8 bytes", async () => {

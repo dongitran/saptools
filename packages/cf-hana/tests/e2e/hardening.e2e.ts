@@ -1,3 +1,4 @@
+// cspell:words retarget unbackable
 import { spawn } from "node:child_process";
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -366,7 +367,9 @@ test("User keeps compact output when an automatic save exceeds the storage cap",
 
   expect(result.exitCode).toBe(0);
   expect(result.stdout).toContain("1,sample");
-  expect(result.stderr).toContain("rerun with --save or increase --cell-limit");
+  expect(result.stderr).toContain("exact values were not saved: ");
+  expect(result.stderr).toContain("; increase --cell-limit to show more of each cell");
+  expect(result.stderr).not.toContain("rerun with --save");
   expect(result.stderr).not.toContain("auto-saved as");
   const listed = await runCli(["result", "list"], fakeEnv());
   expect(listed.stdout).not.toMatch(/q[0-9a-f]{8}/);
@@ -384,7 +387,8 @@ test("User keeps compact query output when an automatic save fails", async () =>
 
   expect(result.exitCode).toBe(0);
   expect(result.stdout).toContain("1,sample");
-  expect(result.stderr).toContain("rerun with --save or increase --cell-limit");
+  expect(result.stderr).toContain("exact values were not saved: ");
+  expect(result.stderr).not.toContain("rerun with --save");
   expect(result.stderr).not.toContain("auto-saved as");
 });
 
@@ -459,10 +463,19 @@ test("User keeps existing catalog JSON object keys", async () => {
     { SCHEMA: "APP_SCHEMA", TABLE: "EXISTING_TABLE", TYPE: "COLUMN TABLE" },
     { SCHEMA: "APP_SCHEMA", TABLE: "STATUS_ITEMS", TYPE: "ROW TABLE" },
   ]);
+  // SCALE was added after the original keys, which keep their names and order.
   expect(JSON.parse(columns.stdout)).toEqual([
-    { COLUMN: "ID", TYPE: "INTEGER", LENGTH: null, NULLABLE: false, POSITION: 1 },
-    { COLUMN: "IS_ACTIVE", TYPE: "BOOLEAN", LENGTH: null, NULLABLE: true, POSITION: 2 },
-    { COLUMN: "SCOPE_NAME", TYPE: "NVARCHAR", LENGTH: 255, NULLABLE: true, POSITION: 3 },
+    { COLUMN: "ID", TYPE: "INTEGER", LENGTH: null, NULLABLE: false, POSITION: 1, SCALE: null },
+    { COLUMN: "IS_ACTIVE", TYPE: "BOOLEAN", LENGTH: null, NULLABLE: true, POSITION: 2, SCALE: null },
+    { COLUMN: "SCOPE_NAME", TYPE: "NVARCHAR", LENGTH: 255, NULLABLE: true, POSITION: 3, SCALE: null },
+  ]);
+  expect(Object.keys(JSON.parse(columns.stdout)[0] as object)).toEqual([
+    "COLUMN",
+    "TYPE",
+    "LENGTH",
+    "NULLABLE",
+    "POSITION",
+    "SCALE",
   ]);
 });
 
@@ -474,7 +487,7 @@ test("User sees exact JSON shapes in query and catalog help", async () => {
   expect(query.stdout).toContain("default SELECT: compact CSV");
   expect(query.stdout).toContain("--format json: [{COLUMN: value, ...}]");
   expect(tables.stdout).toContain("[{SCHEMA,TABLE,TYPE}]");
-  expect(columns.stdout).toContain("[{COLUMN,TYPE,LENGTH,NULLABLE,POSITION}]");
+  expect(columns.stdout).toContain("[{COLUMN,TYPE,LENGTH,NULLABLE,POSITION,SCALE}]");
   expect(tables.stdout).toContain("json-compact: [TABLE, ...]");
   expect(columns.stdout).toContain("json-compact: [COLUMN, ...]");
 });
@@ -639,9 +652,28 @@ test("User sees the CLI flags and the available choices for an ambiguous or unkn
   expect(ambiguous.exitCode).toBe(1);
   expect(ambiguous.stderr).toContain("--binding <name> or --binding-index <n>");
   expect(unknownName.stderr).toContain(
-    'No HANA binding named "hana-third"; available: hana-primary, hana-secondary',
+    'No HANA binding named "hana-third"; available: 0 hana-primary (schema APP_SCHEMA), ' +
+      "1 hana-secondary (schema APP_SCHEMA)",
   );
   expect(unknownIndex.stderr).toContain("No HANA binding at index 5; valid indexes: 0-1");
+});
+
+test("User cannot pass a binding name and an index that select different bindings", async () => {
+  const conflicting = await runCli(
+    ["info", "app-demo", "--binding", "hana-primary", "--binding-index", "1"],
+    fakeEnv({ multipleBindings: true }),
+  );
+  const agreeing = await runCli(
+    ["info", "app-demo", "--binding", "hana-secondary", "--binding-index", "1"],
+    fakeEnv({ multipleBindings: true }),
+  );
+
+  expect(conflicting.exitCode).toBe(1);
+  expect(conflicting.stderr).toContain(
+    'HANA binding name "hana-primary" and index 1 select different bindings',
+  );
+  expect(agreeing.exitCode).toBe(0);
+  expect(agreeing.stdout).toContain("binding            hana-secondary");
 });
 
 test("User sees which HANA binding info resolved and which others exist", async () => {
@@ -691,7 +723,7 @@ test("User gets headers and a case hint instead of a DML message for empty catal
   expect(columns.exitCode).toBe(0);
   expect(columns.stdout).toContain("COLUMN | TYPE | LENGTH | NULLABLE | POSITION");
   expect(columns.stdout).not.toContain("row(s) affected");
-  expect(columns.stderr).toContain('no table or view "existing_table" visible in schema "APP_SCHEMA"');
+  expect(columns.stderr).toContain('no table, view or synonym "existing_table" visible in schema "APP_SCHEMA"');
   expect(columns.stderr).toContain("Did you mean:\n  APP_SCHEMA.EXISTING_TABLE (TABLE)");
 });
 

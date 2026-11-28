@@ -1,10 +1,44 @@
-import { readPackageMetadata } from "@saptools/core";
+import { dirname } from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { findPackageMetadata, readPackageMetadata } from "@saptools/core";
 
 export const CLI_NAME = "cf-hana";
 export const PACKAGE_NAME = "@saptools/cf-hana";
-/** Read from package.json at runtime, so `--version` and the self-updater can never drift from the manifest. */
-export const CLI_VERSION = readPackageMetadata(import.meta.url, PACKAGE_NAME).version;
+/** What SQL history records as the version where the library cannot find its package.json. */
+export const UNKNOWN_VERSION = "unknown";
 export const ENV_PREFIX = "CF_HANA";
+
+let cachedCliVersion: string | undefined;
+let cachedLibraryVersion: string | undefined;
+
+/**
+ * The CLI's version, read from package.json with `readPackageMetadata` on
+ * first use, so `--version` and the self-updater can never drift from the
+ * manifest, and a broken install fails loudly. It is not read at import:
+ * this module is in the library bundle too, and a consumer that bundles the
+ * library again moves it away from that package.json.
+ */
+export function cliVersion(): string {
+  cachedCliVersion ??= readPackageMetadata(import.meta.url, PACKAGE_NAME).version;
+  return cachedCliVersion;
+}
+
+/** The library's version for SQL history entries, or "unknown" where its package.json cannot be found. */
+export function libraryVersion(): string {
+  cachedLibraryVersion ??= findLibraryVersion();
+  return cachedLibraryVersion;
+}
+
+function findLibraryVersion(): string {
+  try {
+    const found = findPackageMetadata(dirname(fileURLToPath(import.meta.url)), PACKAGE_NAME);
+    return found?.version ?? UNKNOWN_VERSION;
+  } catch {
+    // A bundler that rewrites `import.meta.url` can leave no file path to start from.
+    return UNKNOWN_VERSION;
+  }
+}
 
 export const DEFAULT_QUERY_TIMEOUT_MS = 60_000;
 export const DEFAULT_CONNECT_TIMEOUT_MS = 60_000;
@@ -14,6 +48,8 @@ export const DEFAULT_AUTO_LIMIT = 100;
 export const DEFAULT_CELL_LIMIT = 128;
 export const MAX_CELL_LIMIT = 10_000;
 export const DEFAULT_RESULT_TTL_MINUTES = 10_080;
+/** Saved results hold database rows, so they never outlive a year (and `Date` stays valid). */
+export const MAX_RESULT_TTL_MINUTES = 525_600;
 export const DEFAULT_RESULT_SEARCH_LIMIT = 20;
 const DEFAULT_MAX_RESULT_STORE_BYTES = 256 * 1024 * 1024;
 export const MAX_RESULT_STORE_BYTES = resolveMaxResultStoreBytes();

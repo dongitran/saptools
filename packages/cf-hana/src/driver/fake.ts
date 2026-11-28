@@ -160,10 +160,34 @@ function matchCatalogFixture(
     const columns = tableColumnsResult();
     return isKnownObjectParam(params) ? columns : emptyResult(columns);
   }
+  if (upperSql.includes("SYS.SYNONYMS")) {
+    return synonymsResult(params);
+  }
   return void 0;
 }
 
+/** One synonym, APP_SCHEMA.STATUS_ALIAS, standing for the STATUS_ITEMS table. */
+function synonymsResult(params: readonly SqlParam[]): DriverExecResult {
+  const isAlias = isFakeSchemaParam(params) && params[1] === "STATUS_ALIAS";
+  return {
+    rows: isAlias ? [{ OBJECT_SCHEMA: FAKE_SCHEMA, OBJECT_NAME: "STATUS_ITEMS", OBJECT_TYPE: "TABLE" }] : [],
+    columns: [
+      { name: "OBJECT_SCHEMA", typeName: "NVARCHAR" },
+      { name: "OBJECT_NAME", typeName: "NVARCHAR" },
+      { name: "OBJECT_TYPE", typeName: "NVARCHAR" },
+    ],
+    affectedRows: 0,
+  };
+}
+
 function throwLateFixtureError(upperSql: string): void {
+  // HANA reports a statement that ends in a dangling clause at the LIMIT the row cap appended.
+  if (upperSql.includes("LIMIT_SYNTAX_ERROR_FIXTURE") && /\sLIMIT\s+\d+/.test(upperSql)) {
+    throw new QueryError('sql syntax error: incorrect syntax near "LIMIT": line 1 col 44 (at pos 43)', {
+      databaseCode: 257,
+      sqlState: "HY000",
+    });
+  }
   if (upperSql.includes("MISSING_TABLE") || upperSql.includes("MISSING_TABLES")) {
     throw new QueryError("invalid table name: MISSING_TABLE", { sqlState: "42S02" });
   }
@@ -223,6 +247,13 @@ function matchDataFixture(upperSql: string): DriverExecResult | undefined {
       [["a-1", "b-1"]],
     );
     return { rows: shaped.rows, columns: shaped.columns, affectedRows: 0 };
+  }
+  if (upperSql.includes("MULTILINE_FIXTURE")) {
+    return {
+      rows: [{ NOTE: "line one\nline two" }],
+      columns: [{ name: "NOTE", typeName: "NVARCHAR" }],
+      affectedRows: 0,
+    };
   }
   if (upperSql.includes("SINGLE_COLUMN_FIXTURE")) {
     return {

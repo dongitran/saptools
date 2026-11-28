@@ -12,6 +12,8 @@ const ROUTINE_KEYWORDS = new Set(["PROCEDURE", "FUNCTION", "TRIGGER"]);
 interface HeaderMatch {
   readonly end: number;
   readonly isTrigger: boolean;
+  /** `CREATE OR REPLACE`: the definition drops whatever routine already has that name. */
+  readonly replaces?: boolean;
 }
 
 /**
@@ -64,7 +66,11 @@ function routineHeaderEnd(sql: string, masked: string, start: number): HeaderMat
   const third = keywordAt(sql, second.end);
   const fourth = keywordAt(sql, third.end);
   return third.keyword === "REPLACE" && ROUTINE_KEYWORDS.has(fourth.keyword)
-    ? { end: skipRoutineName(sql, masked, fourth.end), isTrigger: fourth.keyword === "TRIGGER" }
+    ? {
+        end: skipRoutineName(sql, masked, fourth.end),
+        isTrigger: fourth.keyword === "TRIGGER",
+        replaces: true,
+      }
     : undefined;
 }
 
@@ -247,6 +253,46 @@ export function isAnonymousBlock(sql: string): boolean {
 }
 
 /**
+ * A routine definition only defines, unless it replaces an existing routine;
+ * an anonymous block runs as soon as it is sent.
+ */
+type ChainChunkKind = "routine" | "replacing-routine" | "block";
+
+function chunkKind(routineHeader: HeaderMatch | undefined): ChainChunkKind {
+  if (routineHeader === undefined) {
+    return "block";
+  }
+  return routineHeader.replaces === true ? "replacing-routine" : "routine";
+}
+
+/**
+ * The kind of each chunk of `sql`, in order, when `sql` is a routine/block
+ * chain (see `isRoutineOrBlockChain`), or `undefined` when it is not one.
+ */
+function chainChunkKinds(sql: string): readonly ChainChunkKind[] | undefined {
+  const masked = maskIgnoredSqlText(sql);
+  const kinds: ChainChunkKind[] = [];
+  let position = 0;
+  for (;;) {
+    position = skipInertBetweenChunks(sql, masked, position);
+    if (position >= sql.length) {
+      return kinds.length > 0 ? kinds : undefined;
+    }
+    const routineHeader = routineHeaderEnd(sql, masked, position);
+    const header = routineHeader ?? blockHeaderEnd(sql, position);
+    if (header === undefined) {
+      return undefined;
+    }
+    const bodyEnd = routineBodyEnd(masked, header.end, header.isTrigger);
+    if (bodyEnd === undefined) {
+      return undefined;
+    }
+    kinds.push(chunkKind(routineHeader));
+    position = bodyEnd;
+  }
+}
+
+/**
  * Whether `sql` consists of one or more complete routine-definition/
  * anonymous-block chunks (see `isRoutineDefinition`/`isAnonymousBlock`),
  * back to back, with nothing but whitespace/comments/semicolons anywhere
@@ -262,23 +308,20 @@ export function isAnonymousBlock(sql: string): boolean {
  * single-definition public contract.
  */
 export function isRoutineOrBlockChain(sql: string): boolean {
-  const masked = maskIgnoredSqlText(sql);
-  let position = 0;
-  let matchedAny = false;
-  for (;;) {
-    position = skipInertBetweenChunks(sql, masked, position);
-    if (position >= sql.length) {
-      return matchedAny;
-    }
-    const header = routineHeaderEnd(sql, masked, position) ?? blockHeaderEnd(sql, position);
-    if (header === undefined) {
-      return false;
-    }
-    const bodyEnd = routineBodyEnd(masked, header.end, header.isTrigger);
-    if (bodyEnd === undefined) {
-      return false;
-    }
-    position = bodyEnd;
-    matchedAny = true;
-  }
+  return chainChunkKinds(sql) !== undefined;
+}
+
+/**
+ * Whether `sql` is a routine/block chain with a `DO` anonymous block among
+ * its chunks. It walks the same chunks `isRoutineOrBlockChain` accepts, so a
+ * block placed right after a routine's `END`, with no `;` before it, counts
+ * too, while a body statement that merely starts with "DO" never does.
+ */
+export function chainRunsAnonymousBlock(sql: string): boolean {
+  return chainChunkKinds(sql)?.includes("block") ?? false;
+}
+
+/** Whether a routine/block chain replaces an existing routine in any of its chunks, not only the first. */
+export function chainReplacesRoutine(sql: string): boolean {
+  return chainChunkKinds(sql)?.includes("replacing-routine") ?? false;
 }

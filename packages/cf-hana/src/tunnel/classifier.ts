@@ -3,27 +3,47 @@ import { CfHanaError, QueryError } from "../errors.js";
 const CONNECT_TIMEOUT_MESSAGE = "HANA connection timed out";
 const OPEN_CONNECTION_CODE = "EHDBOPENCONN";
 const MAX_CAUSE_DEPTH = 5;
+/**
+ * The causes in hdb's "Could not connect to any host: [ host:port - cause ]"
+ * that only arise once a host completed the TLS handshake: hdb sends its
+ * first request from the handshake's callback, then fails the host when no
+ * reply comes in time or the reply is too short (lib/protocol/Connection.js).
+ * hdb keeps only the message of each host's error.
+ */
+const ANSWERED_HOST_CAUSE =
+  / - (?:No initialization reply received within \d+ sec|Invalid initialization reply) \]/;
 
-function causeCode(value: unknown): unknown {
-  return typeof value === "object" && value !== null
-    ? (value as { readonly code?: unknown }).code
-    : undefined;
+function causeCode(value: object): unknown {
+  return "code" in value ? value.code : undefined;
 }
 
-function causeOf(value: unknown): unknown {
-  return typeof value === "object" && value !== null
-    ? (value as { readonly cause?: unknown }).cause
-    : undefined;
+function causeOf(value: object): unknown {
+  return "cause" in value ? value.cause : undefined;
 }
 
-function hasOpenConnectionCause(cause: unknown, depth: number): boolean {
-  if (depth > MAX_CAUSE_DEPTH) {
-    return false;
+function messageOf(value: object): string {
+  return "message" in value && typeof value.message === "string" ? value.message : "";
+}
+
+function findOpenConnectionError(value: unknown, depth: number): object | undefined {
+  if (depth > MAX_CAUSE_DEPTH || typeof value !== "object" || value === null) {
+    return undefined;
   }
-  if (causeCode(cause) === OPEN_CONNECTION_CODE) {
-    return true;
+  if (causeCode(value) === OPEN_CONNECTION_CODE) {
+    return value;
   }
-  return hasOpenConnectionCause(causeOf(cause), depth + 1);
+  return findOpenConnectionError(causeOf(value), depth + 1);
+}
+
+/**
+ * A host refused, unreachable or unknown, a TCP connect that timed out, and a
+ * socket that failed or closed before its TLS handshake completed all leave
+ * no host that answered. A slow server that completed the handshake does: a
+ * busy HANA hit hdb's initialization timeout this way, and the fallback then
+ * opened SSH sessions into other apps for a host it could already reach.
+ */
+function noHostAnswered(openConnectionError: object): boolean {
+  return !ANSWERED_HOST_CAUSE.test(messageOf(openConnectionError));
 }
 
 /** True only for the connect-phase timeout, never the query-phase one that shares its code. */
@@ -38,8 +58,10 @@ export function isConnectTimeoutFailure(error: unknown): boolean {
 /**
  * True only for a failure to establish the initial HANA socket — never for
  * an authentication, privilege, or query failure (all reached structurally
- * after a socket already opened), and never for the unrelated query-phase
- * timeout that shares the same `TIMEOUT` code as the connect-phase one.
+ * after a socket already opened), never for a host that completed the TLS
+ * handshake and then failed hdb's first exchange, and never for the
+ * unrelated query-phase timeout that shares the same `TIMEOUT` code as the
+ * connect-phase one.
  */
 export function isConnectivityFailure(error: unknown): boolean {
   if (!(error instanceof CfHanaError)) {
@@ -51,7 +73,8 @@ export function isConnectivityFailure(error: unknown): boolean {
   if (error.code !== "CONNECTION") {
     return false;
   }
-  return hasOpenConnectionCause(error.cause, 0);
+  const openConnectionError = findOpenConnectionError(error.cause, 0);
+  return openConnectionError !== undefined && noHostAnswered(openConnectionError);
 }
 
 /**

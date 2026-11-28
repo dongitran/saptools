@@ -388,6 +388,9 @@ test("User can back up rows before an UPDATE runs", async () => {
   expect(result.exitCode).toBe(0);
   expect(result.stdout).toContain("(1 row(s) affected)");
   expect(result.stderr).toContain("backup saved to");
+  const savedPath = /backup saved to (\S+)\n/.exec(result.stderr)?.[1] ?? "";
+  expect(savedPath).toMatch(/-update-[^/]+-[0-9a-f]{8}\.sql$/);
+  await expect(readFile(savedPath, "utf8")).resolves.toBe(BACKUP_CSV);
 
   await expect(readBackupFiles(home)).resolves.toEqual([
     {
@@ -713,7 +716,16 @@ test("User can see a clear failure for an oversized cell limit", async () => {
 
 test("User cannot save a write statement as a result ref", async () => {
   const result = await runCli(
-    ["query", SELECTOR, "UPDATE ORDERS SET STATUS = ? WHERE ID = ?", "--param", "DONE", "--save"],
+    [
+      "query",
+      SELECTOR,
+      "UPDATE ORDERS SET STATUS = ? WHERE ID = ?",
+      "--param",
+      "DONE",
+      "--param",
+      "42",
+      "--save",
+    ],
     fakeEnv({ trace: true }),
   );
 

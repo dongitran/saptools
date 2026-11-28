@@ -1,9 +1,12 @@
 // cspell:words SMALLDECIMAL
-import { describe, expect, it } from "vitest";
+import { inspect } from "node:util";
+
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { ConnectionConfig } from "../../src/connection.js";
 import { Connection } from "../../src/connection.js";
 import { DestructiveStatementError, ReadOnlyViolationError } from "../../src/errors.js";
+import type { QueryOptions } from "../../src/types.js";
 
 import { FakeHanaDriver } from "./fixtures/fake-driver.js";
 import type { FakeResponder } from "./fixtures/fake-driver.js";
@@ -125,11 +128,20 @@ describe("Connection", () => {
     expect(result.truncated).toBe(false);
   });
 
-  it("rejects an invalid API auto-limit", async () => {
+  it.each([0, -1, 2.5, Number.MAX_SAFE_INTEGER])("rejects the API auto-limit %d, saying what it accepts", async (autoLimit) => {
     const { connection } = await openConn(() => ({}));
-    await expect(
-      connection.query("SELECT * FROM ORDERS", [], { autoLimit: 0 }),
-    ).rejects.toThrow(/positive safe integer/);
+    await expect(connection.query("SELECT * FROM ORDERS", [], { autoLimit })).rejects.toMatchObject({
+      code: "CONFIG",
+      message: `autoLimit must be a whole number from 1 to 9007199254740990; received ${String(autoLimit)}`,
+    });
+  });
+
+  it("accepts the largest API auto-limit it names", async () => {
+    const { driver, connection } = await openConn(() => ({}));
+
+    await connection.query("SELECT * FROM ORDERS", [], { autoLimit: 9_007_199_254_740_990 });
+
+    expect(driver.connections[0]?.execCalls[0]?.sql).toBe("SELECT * FROM ORDERS LIMIT 9007199254740991");
   });
 
   it("rejects a parameter-count mismatch", async () => {
@@ -137,6 +149,12 @@ describe("Connection", () => {
     await expect(connection.query("SELECT * FROM T WHERE A = ?", [])).rejects.toThrow(
       /expects 1/,
     );
+  });
+
+  it("refuses a statement the guard blocks as such, before its parameter count matters", async () => {
+    const { connection } = await openConn(() => ({}), { readOnly: true });
+
+    await expect(connection.query("DELETE FROM T WHERE ID = ?")).rejects.toBeInstanceOf(ReadOnlyViolationError);
   });
 
   it("blocks DML in read-only mode", async () => {
@@ -191,5 +209,95 @@ describe("Connection", () => {
     expect(connection.isClosed).toBe(false);
     await connection.close();
     expect(connection.isClosed).toBe(true);
+  });
+});
+
+describe("Connection: statement options", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it.each([0, -5, Number.NaN, 2 ** 31, Infinity])(
+    "refuses the statement timeout %d before sending anything, instead of failing it at once",
+    async (timeoutMs) => {
+      const warning = vi.spyOn(process, "emitWarning");
+      const { driver, connection } = await openConn(() => ({ rows: [{ ID: 1 }] }));
+
+      await expect(connection.query("SELECT 1 FROM DUMMY", [], { timeoutMs })).rejects.toMatchObject({
+        code: "CONFIG",
+        message: `timeoutMs must be a whole number from 1 to 2147483647; received ${String(timeoutMs)}`,
+      });
+
+      expect(driver.connections[0]?.execCalls).toEqual([]);
+      expect(warning).not.toHaveBeenCalled();
+      expect(connection.isClosed).toBe(false);
+    },
+  );
+
+  it("refuses a statement timeout given as text", async () => {
+    const options: QueryOptions = {};
+    Reflect.set(options, "timeoutMs", "2000");
+    const { connection } = await openConn(() => ({}));
+
+    await expect(connection.execute("INSERT INTO T VALUES (1)", [], options)).rejects.toMatchObject({
+      code: "CONFIG",
+      message: 'timeoutMs must be a whole number from 1 to 2147483647; received "2000"',
+    });
+  });
+
+  it("refuses a per-call allowDestructive that is not a boolean", async () => {
+    const options: QueryOptions = {};
+    Reflect.set(options, "allowDestructive", "false");
+    const { connection } = await openConn(() => ({}));
+
+    await expect(connection.execute("DROP TABLE T", [], options)).rejects.toMatchObject({
+      code: "CONFIG",
+      message: 'allowDestructive must be true or false; received "false"',
+    });
+  });
+
+  // JSON.parse yields values with no static type, the way untyped JavaScript passes them.
+  it("refuses options that are not an object, such as a bare timeout", async () => {
+    const { connection } = await openConn(() => ({}));
+
+    await expect(connection.query("SELECT 1 FROM DUMMY", [], JSON.parse("5000"))).rejects.toMatchObject({
+      code: "CONFIG",
+      message: "Query options must be an object; received 5000",
+    });
+  });
+
+  it("treats null options as no options", async () => {
+    const { connection } = await openConn(() => ({ rows: [{ ID: 1 }] }));
+
+    await expect(connection.query("SELECT 1 FROM DUMMY", [], JSON.parse("null"))).resolves.toMatchObject({
+      rows: [{ ID: 1 }],
+    });
+  });
+
+  it("runs a statement with the largest timeout a timer can hold", async () => {
+    const { connection } = await openConn(() => ({ rows: [{ ID: 1 }] }));
+
+    await expect(
+      connection.query("SELECT 1 FROM DUMMY", [], { timeoutMs: 2_147_483_647 }),
+    ).resolves.toMatchObject({ rows: [{ ID: 1 }] });
+  });
+});
+
+describe("Connection: secrets", () => {
+  it("keeps the database password, certificate and SAP login out of inspect and JSON output", async () => {
+    const { connection } = await openConn(() => ({}), {
+      password: "db-password-value",
+      certificate: "certificate-body-value",
+      user: "DB_TECHNICAL_USER",
+      sapCredentials: { email: "sap-user@example.com", password: "sap-password-value" },
+    });
+
+    for (const dump of [
+      inspect(connection),
+      inspect(connection, { depth: null, showHidden: true }),
+      JSON.stringify(connection),
+    ]) {
+      expect(dump).not.toMatch(/db-password-value|certificate-body-value|DB_TECHNICAL_USER|sap-user@|sap-password/);
+    }
   });
 });

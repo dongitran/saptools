@@ -1,4 +1,6 @@
-import { HanaClient } from "./client.js";
+import { HanaClient, connectSafety } from "./client.js";
+import { assertStatementAllowed } from "./connection.js";
+import { assertSelector, validateConnectOptions, validateQueryOptions } from "./option-checks.js";
 import type {
   ConnectOptions,
   QueryOptions,
@@ -27,9 +29,15 @@ export async function query<TRow = QueryRow>(
   params?: readonly SqlParam[],
   options?: ConnectOptions & QueryOptions,
 ): Promise<QueryResult<TRow>> {
-  const client = await HanaClient.connect(selector, options);
+  // Before the Cloud Foundry lookup and the HANA login, which take seconds
+  // and open a server session for a statement that would be refused anyway.
+  assertSelector(selector);
+  const connectOptions = validateConnectOptions(options);
+  const queryOptions = validateQueryOptions(options);
+  assertStatementAllowed(sql, params ?? [], connectSafety(connectOptions), queryOptions);
+  const client = await HanaClient.connect(selector, connectOptions);
   try {
-    return await client.query<TRow>(sql, params, options);
+    return await client.query<TRow>(sql, params, queryOptions);
   } finally {
     await client.close();
   }

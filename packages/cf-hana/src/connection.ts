@@ -1,8 +1,10 @@
 import type { SapCredentials } from "./config.js";
 import type { DriverConnection, HanaDriver } from "./driver/types.js";
 import { CfHanaError } from "./errors.js";
+import { assertValidAutoLimit, validateQueryOptions } from "./option-checks.js";
 import { normalizeResultRows } from "./result-normalize.js";
 import { applyAutoLimit, assertGuardAllows } from "./safety.js";
+import type { GuardConfig } from "./safety.js";
 import { assertParamArity, classifyStatement } from "./statements.js";
 import { connectWithTunnelFallback } from "./tunnel/fallback.js";
 import type {
@@ -31,7 +33,11 @@ export interface ConnectionConfig {
   readonly spaceName: string;
   readonly apiEndpoint: string;
   readonly selectorSource: SelectorSource;
-  /** SAP BTP identity used to resolve bindings, reused for tunnel-fallback CF sessions. */
+  /**
+   * SAP BTP identity for the tunnel fallback's isolated CF session. Set only
+   * for an explicit selector: an ambient one's tunnel reuses the current
+   * `cf` session, so it never needs them.
+   */
   readonly sapCredentials?: SapCredentials;
   /** `"always"` skips the direct attempt and connects via a tunnel immediately. */
   readonly tunnelMode: "auto" | "always";
@@ -45,13 +51,28 @@ interface RunOptions {
   readonly bypassSafety?: boolean;
 }
 
-function assertValidAutoLimit(value: number | false): void {
-  if (
-    value !== false &&
-    (!Number.isSafeInteger(value) || value <= 0 || value >= Number.MAX_SAFE_INTEGER)
-  ) {
-    throw new CfHanaError("CONFIG", "autoLimit must be a positive safe integer");
-  }
+/** A per-call `allowDestructive` wins over the configured one; read-only mode cannot be lifted per call. */
+function effectiveGuard(safety: GuardConfig, options: QueryOptions): GuardConfig {
+  return {
+    readOnly: safety.readOnly,
+    allowDestructive: options.allowDestructive ?? safety.allowDestructive,
+  };
+}
+
+/**
+ * Refuse a statement before it is sent: the safety guard first, so under
+ * read-only a write is refused as a write whatever its parameters, then the
+ * parameter count. Neither needs the database, so callers can run this
+ * before they resolve credentials or borrow a connection.
+ */
+export function assertStatementAllowed(
+  sql: string,
+  params: readonly SqlParam[],
+  safety: GuardConfig,
+  options: QueryOptions = {},
+): void {
+  assertGuardAllows(sql, effectiveGuard(safety, options));
+  assertParamArity(sql, params);
 }
 
 function boundedRows(
@@ -95,12 +116,19 @@ async function withTimeout<T>(
   }
 }
 
-/** A single HANA connection: applies the safety guard, auto-limit, and timeouts. */
+/**
+ * A single HANA connection: applies the safety guard, auto-limit, and timeouts.
+ * Its driver connection and config are private fields, so logging a connection
+ * (or a transaction holding one) never prints the credentials they hold.
+ */
 export class Connection {
-  private constructor(
-    private readonly driverConnection: DriverConnection,
-    private readonly config: ConnectionConfig,
-  ) {}
+  readonly #driverConnection: DriverConnection;
+  readonly #config: ConnectionConfig;
+
+  private constructor(driverConnection: DriverConnection, config: ConnectionConfig) {
+    this.#driverConnection = driverConnection;
+    this.#config = config;
+  }
 
   static async open(driver: HanaDriver, config: ConnectionConfig): Promise<Connection> {
     const driverConnection = await connectWithTunnelFallback(driver, config);
@@ -112,7 +140,7 @@ export class Connection {
     params?: readonly SqlParam[],
     options?: QueryOptions,
   ): Promise<QueryResult<TRow>> {
-    const result = await this.run(sql, params ?? [], options ?? {});
+    const result = await this.#run(sql, params ?? [], options);
     // The driver returns untyped rows; the caller asserts the row shape via TRow.
     return result as unknown as QueryResult<TRow>;
   }
@@ -122,11 +150,11 @@ export class Connection {
     params?: readonly SqlParam[],
     options?: QueryOptions,
   ): Promise<QueryResult> {
-    return await this.run(sql, params ?? [], options ?? {});
+    return await this.#run(sql, params ?? [], options);
   }
 
   assertAllowed(sql: string, options?: QueryOptions): void {
-    this.evaluateSafety(sql, options ?? {});
+    assertGuardAllows(sql, effectiveGuard(this.#config, validateQueryOptions(options)));
   }
 
   async executeInternal(
@@ -134,53 +162,55 @@ export class Connection {
     params?: readonly SqlParam[],
     options?: QueryOptions,
   ): Promise<QueryResult> {
-    return await this.run(sql, params ?? [], options ?? {}, { bypassSafety: true });
+    return await this.#run(sql, params ?? [], options, { bypassSafety: true });
   }
 
   async setAutoCommit(enabled: boolean): Promise<void> {
-    await this.driverConnection.setAutoCommit(enabled);
+    await this.#driverConnection.setAutoCommit(enabled);
   }
 
   async commit(): Promise<void> {
-    await this.driverConnection.commit();
+    await this.#driverConnection.commit();
   }
 
   async rollback(): Promise<void> {
-    await this.driverConnection.rollback();
+    await this.#driverConnection.rollback();
   }
 
   async close(): Promise<void> {
-    await this.driverConnection.close();
+    await this.#driverConnection.close();
   }
 
   get isClosed(): boolean {
-    return this.driverConnection.isClosed();
+    return this.#driverConnection.isClosed();
   }
 
-  private async run(
+  async #run(
     sql: string,
     params: readonly SqlParam[],
-    options: QueryOptions,
+    rawOptions: QueryOptions | undefined,
     runOptions: RunOptions = {},
   ): Promise<QueryResult> {
-    assertParamArity(sql, params);
-    if (runOptions.bypassSafety !== true) {
-      this.evaluateSafety(sql, options);
+    const options = validateQueryOptions(rawOptions);
+    if (runOptions.bypassSafety === true) {
+      assertParamArity(sql, params);
+    } else {
+      assertStatementAllowed(sql, params, this.#config, options);
     }
 
     const kind = classifyStatement(sql);
-    const autoLimit = options.autoLimit ?? this.config.autoLimit;
+    const autoLimit = options.autoLimit ?? this.#config.autoLimit;
     assertValidAutoLimit(autoLimit);
     const limited =
       kind === "select" ? applyAutoLimit(sql, autoLimit) : { sql, applied: false };
-    const timeoutMs = options.timeoutMs ?? this.config.queryTimeoutMs;
+    const timeoutMs = options.timeoutMs ?? this.#config.queryTimeoutMs;
 
     const started = Date.now();
     const execResult = await withTimeout(
-      this.driverConnection.exec(limited.sql, params),
+      this.#driverConnection.exec(limited.sql, params),
       timeoutMs,
       () => {
-        this.abandon();
+        this.#abandon();
       },
     );
     const elapsedMs = Date.now() - started;
@@ -198,30 +228,23 @@ export class Connection {
   }
 
   /** After a statement timeout: stop the statement on the server too, not just waiting for it. */
-  private abandon(): void {
-    if (this.driverConnection.destroy === undefined) {
-      void this.closeQuietly();
+  #abandon(): void {
+    if (this.#driverConnection.destroy === undefined) {
+      void this.#closeQuietly();
       return;
     }
     try {
-      this.driverConnection.destroy();
+      this.#driverConnection.destroy();
     } catch {
       // Best-effort; the connection is unusable either way.
     }
   }
 
-  private async closeQuietly(): Promise<void> {
+  async #closeQuietly(): Promise<void> {
     try {
-      await this.driverConnection.close();
+      await this.#driverConnection.close();
     } catch {
       // Best-effort close after a timeout; the connection is already unusable.
     }
-  }
-
-  private evaluateSafety(sql: string, options: QueryOptions): void {
-    assertGuardAllows(sql, {
-      readOnly: this.config.readOnly,
-      allowDestructive: options.allowDestructive ?? this.config.allowDestructive,
-    });
   }
 }

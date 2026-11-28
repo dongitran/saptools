@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -92,5 +92,33 @@ describe("metadata cache", () => {
     expect(stored).not.toContain("secret");
     expect(stored).not.toContain("sample-row");
     expect(stored).not.toContain("?");
+  });
+
+  it("tightens an existing cache directory to 0700 when it writes", async () => {
+    const root = await mkdtemp(join(tmpdir(), "cf-hana-cache-"));
+    const dir = join(root, "cf-hana", "metadata");
+    await mkdir(dir, { recursive: true });
+    await chmod(dir, 0o755);
+    const scope = toMetadataCacheScope(info);
+
+    await writeMetadataCache(scope, objects, { saptoolsRoot: root });
+
+    expect((await stat(dir)).mode & 0o777).toBe(0o700);
+    expect((await stat(join(dir, `${metadataCacheKey(scope)}.json`))).mode & 0o777).toBe(0o600);
+  });
+
+  it("keeps synonyms, and treats a cache from before synonyms were listed as a miss", async () => {
+    const root = await mkdtemp(join(tmpdir(), "cf-hana-cache-"));
+    const scope = toMetadataCacheScope(info);
+    const withSynonym = [...objects, { schema: "APP_SCHEMA", name: "TEMPLATE_USER", type: "SYNONYM" as const }];
+
+    await writeMetadataCache(scope, withSynonym, { saptoolsRoot: root });
+    expect(await readMetadataCache(scope, { saptoolsRoot: root })).toEqual(withSynonym);
+
+    // Version 1 listed tables and views only; serving it would hide synonyms for 30 minutes.
+    const cachePath = join(root, "cf-hana", "metadata", `${metadataCacheKey(scope)}.json`);
+    const legacy = { version: 1, createdAt: new Date().toISOString(), scope, objects };
+    await writeFile(cachePath, `${JSON.stringify(legacy)}\n`, "utf8");
+    expect(await readMetadataCache(scope, { saptoolsRoot: root })).toBeUndefined();
   });
 });

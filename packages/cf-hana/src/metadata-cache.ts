@@ -1,20 +1,30 @@
 import { createHash } from "node:crypto";
-import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
 import type { HanaClientInfo } from "./types.js";
 
 export const METADATA_CACHE_TTL_MS = 30 * 60_000;
+/** Version 1 listed tables and views only; version 2 adds synonyms. */
+const METADATA_CACHE_VERSION = 2;
+
+export type CatalogObjectType = "TABLE" | "VIEW" | "SYNONYM";
 
 export interface CatalogObjectInfo {
   readonly schema: string;
   readonly name: string;
-  readonly type: "TABLE" | "VIEW";
+  readonly type: CatalogObjectType;
+}
+
+const CATALOG_OBJECT_TYPES: ReadonlySet<string> = new Set<CatalogObjectType>(["TABLE", "VIEW", "SYNONYM"]);
+
+export function isCatalogObjectType(value: unknown): value is CatalogObjectType {
+  return typeof value === "string" && CATALOG_OBJECT_TYPES.has(value);
 }
 
 interface StoredMetadataCache {
-  readonly version: 1;
+  readonly version: typeof METADATA_CACHE_VERSION;
   readonly createdAt: string;
   readonly scope: MetadataCacheScope;
   readonly objects: readonly CatalogObjectInfo[];
@@ -70,7 +80,7 @@ function isCatalogObject(value: unknown): value is CatalogObjectInfo {
     isRecord(value) &&
     typeof value["schema"] === "string" &&
     typeof value["name"] === "string" &&
-    (value["type"] === "TABLE" || value["type"] === "VIEW")
+    isCatalogObjectType(value["type"])
   );
 }
 
@@ -103,7 +113,7 @@ function scopesEqual(left: MetadataCacheScope, right: MetadataCacheScope): boole
 function isStored(value: unknown): value is StoredMetadataCache {
   return (
     isRecord(value) &&
-    value["version"] === 1 &&
+    value["version"] === METADATA_CACHE_VERSION &&
     typeof value["createdAt"] === "string" &&
     isScope(value["scope"]) &&
     Array.isArray(value["objects"]) &&
@@ -143,12 +153,14 @@ export async function writeMetadataCache(
   const path = metadataCachePath(scope, options.saptoolsRoot);
   const tempPath = `${path}.tmp-${process.pid.toString()}`;
   const stored: StoredMetadataCache = {
-    version: 1,
+    version: METADATA_CACHE_VERSION,
     createdAt: (options.now?.() ?? new Date()).toISOString(),
     scope,
     objects,
   };
   await mkdir(root, { recursive: true, mode: 0o700 });
+  // mkdir leaves the mode of a directory that already exists alone; this one belongs to the cache.
+  await chmod(root, 0o700);
   await rm(tempPath, { force: true });
   await writeFile(tempPath, `${JSON.stringify(stored)}\n`, { encoding: "utf8", mode: 0o600 });
   await rename(tempPath, path);

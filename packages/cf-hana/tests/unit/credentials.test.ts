@@ -1,9 +1,11 @@
+// cspell:words retarget
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import * as cf from "../../src/cf.js";
 import type { CurrentCfTarget } from "../../src/cf.js";
 import { resolveAppBindings, selectBinding, toConnectionTarget } from "../../src/credentials.js";
 import { CredentialsNotFoundError } from "../../src/errors.js";
+import type { HanaBinding } from "../../src/types.js";
 
 import { sampleBinding, sampleCredentials } from "./fixtures/samples.js";
 
@@ -165,6 +167,61 @@ VCAP_APPLICATION:{}`);
   });
 });
 
+const HANA_VCAP_SERVICES = `VCAP_SERVICES:
+{"hana":[{"name":"hana-primary","credentials":{"host":"hana.example.internal","port":"443","user":"DB_USER","password":"db-password","schema":"APP_SCHEMA","hdi_user":"HDI_USER","hdi_password":"HDI_PASSWORD","url":"","database_id":"DB-1","certificate":"test-certificate"}}]}`;
+
+describe("resolveAppBindings: selector text and app names", () => {
+  it("echoes an explicit selector with a lower-case region and trimmed parts", async () => {
+    vi.spyOn(cf, "cfApi").mockResolvedValue(undefined);
+    vi.spyOn(cf, "cfAuth").mockResolvedValue(undefined);
+    vi.spyOn(cf, "cfTargetSpace").mockResolvedValue(undefined);
+    vi.spyOn(cf, "cfEnv").mockResolvedValue(`${HANA_VCAP_SERVICES}\nVCAP_APPLICATION:{}`);
+    vi.spyOn(cf, "withCfSession").mockImplementation(async (work) => await work({ cfHome: "/tmp/fake" }));
+    vi.stubEnv("SAP_EMAIL", "u@example.com");
+    vi.stubEnv("SAP_PASSWORD", "p");
+
+    const resolved = await resolveAppBindings(" EU10 / example-org / space-demo / app-demo ", {});
+
+    expect(resolved.selector).toBe("eu10/example-org/space-demo/app-demo");
+    expect(resolved.appName).toBe("app-demo");
+  });
+
+  it.each(["-v", "eu10/example-org/space-demo/--help"])(
+    "refuses the app name in %j, which the cf CLI would read as an option",
+    async (selector) => {
+      const readTarget = vi.spyOn(cf, "readCurrentCfTarget").mockResolvedValue(sampleTarget);
+      const envDirect = vi.spyOn(cf, "cfEnvDirect").mockResolvedValue("");
+      const session = vi.spyOn(cf, "withCfSession");
+
+      await expect(resolveAppBindings(selector, {})).rejects.toThrow(
+        /App name "--?[a-z]+" starts with "-", which the cf CLI reads as an option/,
+      );
+      expect(readTarget).not.toHaveBeenCalled();
+      expect(envDirect).not.toHaveBeenCalled();
+      expect(session).not.toHaveBeenCalled();
+    },
+  );
+
+  it("names the app Cloud Foundry found when a bare name differs only in case", async () => {
+    vi.spyOn(cf, "readCurrentCfTarget").mockResolvedValue(sampleTarget);
+    vi.spyOn(cf, "cfEnvDirect").mockResolvedValue(`${HANA_VCAP_SERVICES}\nVCAP_APPLICATION:${vcapApplication()}`);
+
+    await expect(resolveAppBindings("APP-DEMO", {})).rejects.toThrow(
+      'Cloud Foundry names this app "app-demo", not "APP-DEMO"; app names are matched exactly, ' +
+        'so pass "app-demo". No database connection was opened.',
+    );
+  });
+
+  it("passes on what cf said when a bare app cannot be read", async () => {
+    vi.spyOn(cf, "readCurrentCfTarget").mockResolvedValue(sampleTarget);
+    vi.spyOn(cf, "cfEnvDirect").mockRejectedValue({ stderr: "FAILED\nApp 'ghost-app' not found.\n" });
+
+    await expect(resolveAppBindings("ghost-app", {})).rejects.toThrow(
+      /Verify with "cf target" and "cf env ghost-app"\. cf said: App 'ghost-app' not found\.$/,
+    );
+  });
+});
+
 describe("selectBinding", () => {
   it("returns the only binding when there is exactly one", () => {
     const binding = sampleBinding();
@@ -232,7 +289,7 @@ describe("selectBinding", () => {
     );
   });
 
-  it("lists the available names when a named binding is missing", () => {
+  it("lists each binding's index and schema when a named binding is missing", () => {
     expect(() =>
       selectBinding(
         [
@@ -242,7 +299,10 @@ describe("selectBinding", () => {
         ],
         { bindingName: "missing" },
       ),
-    ).toThrow('No HANA binding named "missing"; available: primary, #1, audit');
+    ).toThrow(
+      'No HANA binding named "missing"; available: 0 primary (schema APP_SCHEMA), ' +
+        "1 unnamed (schema APP_SCHEMA), 2 audit (schema APP_SCHEMA)",
+    );
   });
 
   it("states the valid index range when a binding index is out of range", () => {
@@ -252,6 +312,106 @@ describe("selectBinding", () => {
     expect(() => selectBinding([sampleBinding()], { bindingIndex: 3 })).toThrow(
       "No HANA binding at index 3; valid indexes: 0",
     );
+  });
+});
+
+function thrownBy(work: () => unknown): unknown {
+  try {
+    work();
+  } catch (error) {
+    return error;
+  }
+  throw new Error("expected the call to throw");
+}
+
+describe("selectBinding: what an unknown name or index error lists", () => {
+  const bindings: readonly HanaBinding[] = [
+    sampleBinding({ name: "hana-ai", credentials: sampleCredentials({ schema: "SCHEMA_AI" }) }),
+    sampleBinding({
+      name: "hana-background",
+      credentials: sampleCredentials({ schema: "SCHEMA_BACKGROUND" }),
+    }),
+    { credentials: sampleCredentials({ schema: "" }) },
+  ];
+  const LISTED =
+    "0 hana-ai (schema SCHEMA_AI), 1 hana-background (schema SCHEMA_BACKGROUND), " +
+    "2 unnamed (no schema)";
+
+  it("lists every binding by index, name and schema for an unknown name", () => {
+    expect(thrownBy(() => selectBinding(bindings, { bindingName: "hana-config" }))).toMatchObject({
+      code: "AMBIGUOUS_BINDING",
+      message: `No HANA binding named "hana-config"; available: ${LISTED}`,
+    });
+  });
+
+  it.each(["HANA-AI", " hana-ai", "hana-ai\t", " Hana-AI "])(
+    "suggests the binding %j differs from only by case or surrounding spaces",
+    (requested) => {
+      expect(thrownBy(() => selectBinding(bindings, { bindingName: requested }))).toMatchObject({
+        code: "AMBIGUOUS_BINDING",
+        message: `No HANA binding named "${requested}"; available: ${LISTED}; did you mean "hana-ai"?`,
+      });
+    },
+  );
+
+  it("prefers the binding that differs only by surrounding spaces over one that differs by case", () => {
+    const sameButCase = [
+      sampleBinding({ name: "HANA" }),
+      sampleBinding({ name: "hana" }),
+    ];
+
+    expect(() => selectBinding(sameButCase, { bindingName: " hana " })).toThrow(
+      'did you mean "hana"?',
+    );
+  });
+
+  it("lists every binding by index, name and schema for an out-of-range index", () => {
+    expect(thrownBy(() => selectBinding(bindings, { bindingIndex: 7 }))).toMatchObject({
+      code: "AMBIGUOUS_BINDING",
+      message: `No HANA binding at index 7; valid indexes: 0-2; available: ${LISTED}`,
+    });
+  });
+});
+
+describe("selectBinding: a binding name and a binding index together", () => {
+  const ai = sampleBinding({ name: "hana-ai", credentials: sampleCredentials({ schema: "SCHEMA_AI" }) });
+  const background = sampleBinding({
+    name: "hana-background",
+    credentials: sampleCredentials({ schema: "SCHEMA_BACKGROUND" }),
+  });
+
+  it("accepts them when they select the same binding", () => {
+    expect(selectBinding([ai, background], { bindingName: "hana-background", bindingIndex: 1 })).toBe(
+      background,
+    );
+  });
+
+  it("refuses them, naming both bindings, when they select different ones", () => {
+    expect(
+      thrownBy(() => selectBinding([ai, background], { bindingName: "hana-ai", bindingIndex: 1 })),
+    ).toMatchObject({
+      code: "AMBIGUOUS_BINDING",
+      message:
+        'HANA binding name "hana-ai" and index 1 select different bindings: ' +
+        "0 hana-ai (schema SCHEMA_AI) and 1 hana-background (schema SCHEMA_BACKGROUND); " +
+        "pass only one of --binding and --binding-index (bindingName and bindingIndex in the API)",
+    });
+  });
+
+  it("reports an unknown name or an out-of-range index the way each alone would", () => {
+    expect(() => selectBinding([ai, background], { bindingName: "missing", bindingIndex: 0 })).toThrow(
+      'No HANA binding named "missing"; available: ',
+    );
+    expect(() => selectBinding([ai, background], { bindingName: "hana-ai", bindingIndex: 5 })).toThrow(
+      "No HANA binding at index 5; valid indexes: 0-1; available: ",
+    );
+  });
+
+  it("lets the index tell apart bindings that share a name", () => {
+    const first = sampleBinding({ name: "shared", credentials: sampleCredentials({ schema: "SCHEMA_ONE" }) });
+    const second = sampleBinding({ name: "shared", credentials: sampleCredentials({ schema: "SCHEMA_TWO" }) });
+
+    expect(selectBinding([first, second], { bindingName: "shared", bindingIndex: 1 })).toBe(second);
   });
 });
 

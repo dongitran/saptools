@@ -1,7 +1,6 @@
 import * as cf from "../cf.js";
 import type { CfExecContext } from "../cf.js";
 import {
-  DEFAULT_CONNECT_TIMEOUT_MS,
   DEFAULT_TUNNEL_CANDIDATE_TIMEOUT_MS,
   DEFAULT_TUNNEL_FALLBACK_BUDGET_MS,
   DEFAULT_TUNNEL_KEEPALIVE_SECONDS,
@@ -9,9 +8,10 @@ import {
 } from "../config.js";
 import type { SapCredentials } from "../config.js";
 import type { DriverConnectParams, DriverConnection, HanaDriver } from "../driver/types.js";
-import { CfHanaError } from "../errors.js";
 import type { SelectorSource } from "../types.js";
 
+import { createCandidateAttempts, exhaustionError } from "./attempts.js";
+import type { CandidateAttempts } from "./attempts.js";
 import {
   claimEstablishing,
   evictTunnelCache,
@@ -26,18 +26,23 @@ import {
 } from "./cache.js";
 import type { TunnelCacheOptions, TunnelOrgKey, TunnelReadyRecord } from "./cache.js";
 import { buildCandidateList } from "./candidates.js";
+import { isConnectivityFailure, isUnattributedQueryFailure } from "./classifier.js";
 import {
-  isConnectivityFailure,
-  isConnectTimeoutFailure,
-  isUnattributedQueryFailure,
-} from "./classifier.js";
-import {
+  isRecordedTunnelProcess,
   killTunnelProcess,
   spawnTunnel,
   withScopedCfSession,
 } from "./process.js";
 import type { SpawnTunnelDeps, SpawnTunnelResult } from "./process.js";
-import { probeTlsEndpoint } from "./reachability.js";
+import { probeTlsEndpoint, probeTunnelTls } from "./reachability.js";
+import type { TlsProbe, TunnelTlsProbe } from "./reachability.js";
+import {
+  answeringTunnelTimeoutError,
+  isShortenedConnectTimeout,
+  isShortenedTimeoutOnReachableHost,
+  shortenedTimeoutNotice,
+  tunnelAnswers,
+} from "./short-timeout.js";
 
 /**
  * Everything `connectWithTunnelFallback` needs from `ConnectionConfig`,
@@ -69,17 +74,12 @@ export interface TunnelFallbackOverrides {
   readonly cache?: TunnelCacheOptions;
   readonly process?: SpawnTunnelDeps;
   /** TLS reachability check for a direct host; defaults to a real handshake (`probeTlsEndpoint`). */
-  readonly reachability?: (
-    host: string,
-    port: number,
-    certificate: string,
-    timeoutMs: number,
-  ) => Promise<boolean>;
+  readonly reachability?: TlsProbe;
+  /** The same check through a local forward; defaults to a real handshake (`probeTunnelTls`). */
+  readonly tunnelReachability?: TunnelTlsProbe;
 }
 
 const EXPIRY_SAFETY_MARGIN_MS = 30_000;
-/** A TCP plus TLS handshake needs two or three round trips; this bounds the wait for a host that never answers. */
-const REACHABILITY_PROBE_TIMEOUT_MS = 3_000;
 
 function directParamsOf(config: TunnelFallbackConfig): DriverConnectParams {
   return {
@@ -127,34 +127,57 @@ function shouldDiscardTunnel(error: unknown): boolean {
   return isConnectivityFailure(error) || isUnattributedQueryFailure(error);
 }
 
+function tunnelProbeOf(overrides: TunnelFallbackOverrides): TunnelTlsProbe {
+  return overrides.tunnelReachability ?? probeTunnelTls;
+}
+
+/**
+ * Only the caller's shortened timeout ran out through a recorded tunnel,
+ * which says nothing about the tunnel, so the tunnel itself is asked. One
+ * that answers is kept, also for any other run using it right now, and the
+ * caller learns what would help: this throws. One that does not (a hung or
+ * half-dead forward) is retired, so the caller moves on to the direct
+ * attempt in auto mode, or to a fresh tunnel.
+ */
+async function retireUnlessTunnelAnswers(
+  error: unknown,
+  record: TunnelReadyRecord,
+  directParams: DriverConnectParams,
+  overrides: TunnelFallbackOverrides,
+): Promise<void> {
+  if (await tunnelAnswers(record.localPort, directParams, tunnelProbeOf(overrides))) {
+    throw answeringTunnelTimeoutError(error, { app: record.app, localPort: record.localPort, cached: true });
+  }
+  await discardQuietly(retireTunnelRecord(record, overrides.cache ?? {}));
+}
+
 /**
  * Connects through an already-known-ready tunnel record. A bare TCP-connect
  * success on an SSH local forward does not prove the remote leg is still
  * alive, so a failure here that looks untrustworthy (see
  * `shouldDiscardTunnel`) evicts the entry and reports "no usable cache"
- * rather than surfacing the error - the caller falls through to fresh
- * discovery. Any other failure proves the tunnel itself works, so it is left
- * cached and the error is rethrown unchanged.
+ * rather than surfacing the error - the caller falls through to the direct
+ * attempt or fresh discovery. Any other failure proves the tunnel itself
+ * works, so it is left cached and the error is rethrown unchanged.
  */
 async function tryReadyRecord(
   record: TunnelReadyRecord,
   driver: HanaDriver,
   config: TunnelFallbackConfig,
   directParams: DriverConnectParams,
-  cacheOptions: TunnelCacheOptions,
+  overrides: TunnelFallbackOverrides,
 ): Promise<DriverConnection | undefined> {
   try {
     const connection = await driver.connect(tunneledParams(directParams, record.localPort));
     config.onTunnelStatus?.(`connected via SSH tunnel through ${record.app}`);
     return connection;
   } catch (error) {
-    if (isConnectTimeoutFailure(error) && config.connectTimeoutMs < fullFallbackTimeoutMs()) {
-      // Only the caller's shortened timeout ran out; that says nothing
-      // against a tunnel another invocation may be using right now.
-      throw error;
+    if (isShortenedConnectTimeout(error, directParams.connectTimeoutMs)) {
+      await retireUnlessTunnelAnswers(error, record, directParams, overrides);
+      return undefined;
     }
     if (shouldDiscardTunnel(error)) {
-      await discardQuietly(retireTunnelRecord(record, cacheOptions));
+      await discardQuietly(retireTunnelRecord(record, overrides.cache ?? {}));
       return undefined;
     }
     throw error;
@@ -204,14 +227,27 @@ async function discoverExtraCandidates(
   return base.filter((app) => !alreadyTried.includes(app));
 }
 
+async function isShortenedTimeoutThroughAnsweringTunnel(
+  error: unknown,
+  localPort: number,
+  directParams: DriverConnectParams,
+  overrides: TunnelFallbackOverrides,
+): Promise<boolean> {
+  return (
+    isShortenedConnectTimeout(error, directParams.connectTimeoutMs) &&
+    (await tunnelAnswers(localPort, directParams, tunnelProbeOf(overrides)))
+  );
+}
+
 async function finalizeCandidateConnection(
   app: string,
   spawned: SpawnTunnelResult,
   driver: HanaDriver,
   config: TunnelFallbackConfig,
   directParams: DriverConnectParams,
-  cacheOptions: TunnelCacheOptions,
+  overrides: TunnelFallbackOverrides,
 ): Promise<DriverConnection | undefined> {
+  const cacheOptions = overrides.cache ?? {};
   const readyRecord = {
     localPort: spawned.localPort,
     pid: spawned.pid,
@@ -225,9 +261,25 @@ async function finalizeCandidateConnection(
     config.onTunnelStatus?.(`connected via SSH tunnel through ${app}`);
     return connection;
   } catch (error) {
+    if (await isShortenedTimeoutThroughAnsweringTunnel(error, spawned.localPort, directParams, overrides)) {
+      // The forward works and only the caller's shortened timeout ran out:
+      // keep it for the next run, and stop here, as every other candidate
+      // would run out the same way after opening an SSH session of its own.
+      await discardQuietly(finalizeEstablishingReady(config.host, readyRecord, cacheOptions));
+      throw answeringTunnelTimeoutError(error, { app, localPort: spawned.localPort, cached: false });
+    }
     if (shouldDiscardTunnel(error)) {
       await discardQuietly(finalizeEstablishingFailed(config.host, cacheOptions));
-      killTunnelProcess(spawned.pid);
+      // The connect attempt above can take the whole timeout, so the pid is
+      // checked to still run this forward before it is signalled.
+      const stopFresh =
+        overrides.process?.killProcess ??
+        ((pid: number | undefined): void => {
+          if (pid !== undefined && isRecordedTunnelProcess(pid, spawned.localPort, config.host)) {
+            killTunnelProcess(pid);
+          }
+        });
+      stopFresh(spawned.pid);
       return undefined;
     }
     // The network path is proven even though this specific statement/setup
@@ -241,23 +293,70 @@ async function finalizeCandidateConnection(
   }
 }
 
-async function tryCandidate(
-  app: string,
-  ctx: CfExecContext | undefined,
-  driver: HanaDriver,
-  config: TunnelFallbackConfig,
-  directParams: DriverConnectParams,
-  deadline: number,
-  overrides: TunnelFallbackOverrides,
+/** Everything one pass over the candidate apps shares. */
+interface CandidateRun {
+  readonly ctx: CfExecContext | undefined;
+  readonly driver: HanaDriver;
+  readonly config: TunnelFallbackConfig;
+  readonly directParams: DriverConnectParams;
+  /** Absolute `Date.now()`-comparable cutoff shared across every candidate. */
+  readonly deadline: number;
+  readonly overrides: TunnelFallbackOverrides;
+  readonly attempts: CandidateAttempts;
+}
+
+async function tryRecordedTunnel(
+  record: TunnelReadyRecord,
+  run: CandidateRun,
 ): Promise<DriverConnection | undefined> {
-  const cacheOptions = overrides.cache ?? {};
+  run.attempts.tried.push(record.app);
+  return await tryReadyRecord(record, run.driver, run.config, run.directParams, run.overrides);
+}
+
+async function establishTunnelThrough(app: string, run: CandidateRun): Promise<DriverConnection | undefined> {
+  const { config, overrides } = run;
+  // Not caught here: a config error (e.g. an invalid keepalive value) is
+  // static across every candidate, so it should abort the whole attempt
+  // instead of being silently retried candidate-by-candidate.
+  const spawned = await spawnTunnel(
+    {
+      cfHome: run.ctx?.cfHome,
+      app,
+      hanaHost: config.host,
+      hanaPort: config.port,
+      keepaliveSeconds: DEFAULT_TUNNEL_KEEPALIVE_SECONDS,
+      deadline: run.deadline,
+      candidateTimeoutMs: DEFAULT_TUNNEL_CANDIDATE_TIMEOUT_MS,
+    },
+    {
+      ...overrides.process,
+      onFailureDiagnostic: (message) => {
+        config.onTunnelStatus?.(`tunnel via ${app} failed: ${message}`);
+      },
+      onSpawn: () => {
+        run.attempts.tried.push(app);
+      },
+    },
+  );
+
+  if (spawned === undefined) {
+    await discardQuietly(finalizeEstablishingFailed(config.host, overrides.cache ?? {}));
+    return undefined;
+  }
+  return await finalizeCandidateConnection(app, spawned, run.driver, config, run.directParams, overrides);
+}
+
+async function tryCandidate(app: string, run: CandidateRun): Promise<DriverConnection | undefined> {
+  const { config } = run;
+  const cacheOptions = run.overrides.cache ?? {};
   config.onTunnelStatus?.(`trying to reach ${config.host} via app ${app}...`);
   const claim = await claimEstablishing(config.host, process.pid, orgKeyOf(config), cacheOptions);
 
   if (claim.outcome === "already-ready") {
-    return await tryReadyRecord(claim.record, driver, config, directParams, cacheOptions);
+    return await tryRecordedTunnel(claim.record, run);
   }
   if (claim.outcome === "wait") {
+    run.attempts.waitedOn.push(app);
     // Bounded to the same per-candidate ceiling a fresh establishment gets,
     // not the full remaining shared deadline: waitForEstablishment only
     // ever gives up once its own deadline is spent, so passing the full
@@ -270,47 +369,20 @@ async function tryCandidate(
     // (claimEstablishing's staleness check reclaims a dead-owner marker
     // immediately, regardless of age); it is not an independent attempt
     // through a different app.
-    const waitDeadline = Math.min(deadline, Date.now() + DEFAULT_TUNNEL_CANDIDATE_TIMEOUT_MS);
+    const waitDeadline = Math.min(run.deadline, Date.now() + DEFAULT_TUNNEL_CANDIDATE_TIMEOUT_MS);
     const ready = await waitForEstablishment(config.host, waitDeadline, undefined, cacheOptions);
-    return ready === undefined
-      ? undefined
-      : await tryReadyRecord(ready, driver, config, directParams, cacheOptions);
+    return ready === undefined ? undefined : await tryRecordedTunnel(ready, run);
   }
-
-  // Not caught here: a config error (e.g. an invalid keepalive value) is
-  // static across every candidate, so it should abort the whole attempt
-  // instead of being silently retried candidate-by-candidate.
-  const spawned = await spawnTunnel(
-    {
-      cfHome: ctx?.cfHome,
-      app,
-      hanaHost: config.host,
-      hanaPort: config.port,
-      keepaliveSeconds: DEFAULT_TUNNEL_KEEPALIVE_SECONDS,
-      deadline,
-      candidateTimeoutMs: DEFAULT_TUNNEL_CANDIDATE_TIMEOUT_MS,
-    },
-    {
-      ...overrides.process,
-      onFailureDiagnostic: (message) => {
-        config.onTunnelStatus?.(`tunnel via ${app} failed: ${message}`);
-      },
-    },
-  );
-
-  if (spawned === undefined) {
-    await discardQuietly(finalizeEstablishingFailed(config.host, cacheOptions));
-    return undefined;
-  }
-  return await finalizeCandidateConnection(app, spawned, driver, config, directParams, cacheOptions);
+  return await establishTunnelThrough(app, run);
 }
 
 async function tryCachedTunnel(
   driver: HanaDriver,
   config: TunnelFallbackConfig,
   directParams: DriverConnectParams,
-  cacheOptions: TunnelCacheOptions,
+  overrides: TunnelFallbackOverrides,
 ): Promise<{ readonly connection: DriverConnection | undefined; readonly hintApp: string | undefined }> {
+  const cacheOptions = overrides.cache ?? {};
   if (config.refreshTunnel) {
     // Not just "skip reuse": an un-evicted stale record would still be
     // sitting there as a "ready" entry, and claimEstablishing's own
@@ -336,49 +408,8 @@ async function tryCachedTunnel(
     await discardQuietly(retireTunnelRecord(entry, cacheOptions));
     return { connection: undefined, hintApp: entry.app };
   }
-  const connection = await tryReadyRecord(entry, driver, config, directParams, cacheOptions);
+  const connection = await tryReadyRecord(entry, driver, config, directParams, overrides);
   return { connection, hintApp: entry.app };
-}
-
-/** The shortest connect timeout that keeps the automatic tunnel fallback for any timeout. */
-function fullFallbackTimeoutMs(): number {
-  return Math.min(DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_TUNNEL_CANDIDATE_TIMEOUT_MS);
-}
-
-/**
- * A connect timeout normally means the host never answered, which is what an
- * IP allowlist looks like and what a tunnel fixes. But a timeout the caller
- * shortened (e.g. `--timeout 300`) can also expire during the HANA handshake
- * of a host that is perfectly reachable, and a tunnel only adds latency - every
- * candidate would fail the same way after an SSH session was opened into it.
- * Only in that caller-shortened case is the host probed, with a real TLS
- * handshake verified against the binding's CA: a proxy that merely accepts
- * TCP does not count. Default and longer timeouts always keep the fallback.
- */
-async function isShortenedTimeoutOnReachableHost(
-  error: unknown,
-  directParams: DriverConnectParams,
-  overrides: TunnelFallbackOverrides,
-): Promise<boolean> {
-  if (!isConnectTimeoutFailure(error) || directParams.connectTimeoutMs >= fullFallbackTimeoutMs()) {
-    return false;
-  }
-  const probe = overrides.reachability ?? probeTlsEndpoint;
-  return await probe(
-    directParams.host,
-    directParams.port,
-    directParams.certificate,
-    REACHABILITY_PROBE_TIMEOUT_MS,
-  );
-}
-
-function shortenedTimeoutNotice(host: string, timeoutMs: number): string {
-  return (
-    `${host} completed a TLS handshake within ${String(REACHABILITY_PROBE_TIMEOUT_MS)}ms, so the ` +
-    `${String(timeoutMs)}ms connect timeout ran out during connection setup; skipped the SSH tunnel ` +
-    `fallback. Raise --timeout (${String(fullFallbackTimeoutMs())}ms or more keeps the fallback) or ` +
-    "pass --tunnel."
-  );
 }
 
 async function tryDirectConnect(
@@ -407,7 +438,8 @@ async function tryDirectConnect(
     if (!isConnectivityFailure(error)) {
       throw error;
     }
-    if (await isShortenedTimeoutOnReachableHost(error, directParams, overrides)) {
+    const probe = overrides.reachability ?? probeTlsEndpoint;
+    if (await isShortenedTimeoutOnReachableHost(error, directParams, probe)) {
       config.onTunnelStatus?.(shortenedTimeoutNotice(config.host, directParams.connectTimeoutMs));
       throw error;
     }
@@ -415,38 +447,15 @@ async function tryDirectConnect(
   }
 }
 
-function buildExhaustionError(host: string, directError: unknown, candidates: readonly string[]): unknown {
-  if (directError !== undefined) {
-    return directError;
-  }
-  return new CfHanaError(
-    "CONNECTION",
-    `Could not establish an SSH tunnel to ${host} through any candidate app ` +
-      `(tried: ${candidates.length > 0 ? candidates.join(", ") : "none"})`,
-  );
-}
-
-interface CandidateLoopResult {
-  readonly connection: DriverConnection | undefined;
-  readonly candidatesTried: readonly string[];
-}
-
 async function tryCandidateList(
   apps: readonly string[],
-  ctx: CfExecContext | undefined,
-  driver: HanaDriver,
-  config: TunnelFallbackConfig,
-  directParams: DriverConnectParams,
-  deadline: number,
-  overrides: TunnelFallbackOverrides,
-  tried: string[],
+  run: CandidateRun,
 ): Promise<DriverConnection | undefined> {
   for (const app of apps) {
-    if (Date.now() >= deadline) {
+    if (Date.now() >= run.deadline) {
       return undefined;
     }
-    tried.push(app);
-    const connection = await tryCandidate(app, ctx, driver, config, directParams, deadline, overrides);
+    const connection = await tryCandidate(app, run);
     if (connection !== undefined) {
       return connection;
     }
@@ -455,49 +464,23 @@ async function tryCandidateList(
 }
 
 async function runCandidateLoop(
-  ctx: CfExecContext | undefined,
-  driver: HanaDriver,
-  config: TunnelFallbackConfig,
-  directParams: DriverConnectParams,
-  deadline: number,
+  run: CandidateRun,
   hintApp: string | undefined,
-  overrides: TunnelFallbackOverrides,
-): Promise<CandidateLoopResult> {
-  const tried: string[] = [];
-  const known = knownCandidates(config.appName, hintApp);
-  const knownConnection = await tryCandidateList(
-    known,
-    ctx,
-    driver,
-    config,
-    directParams,
-    deadline,
-    overrides,
-    tried,
-  );
+): Promise<DriverConnection | undefined> {
+  const known = knownCandidates(run.config.appName, hintApp);
+  const knownConnection = await tryCandidateList(known, run);
   if (knownConnection !== undefined) {
-    return { connection: knownConnection, candidatesTried: tried };
+    return knownConnection;
   }
-
-  const discovered = await discoverExtraCandidates(config, ctx, tried, deadline);
-  const discoveredConnection = await tryCandidateList(
-    discovered,
-    ctx,
-    driver,
-    config,
-    directParams,
-    deadline,
-    overrides,
-    tried,
-  );
-  return { connection: discoveredConnection, candidatesTried: tried };
+  const discovered = await discoverExtraCandidates(run.config, run.ctx, known, run.deadline);
+  return await tryCandidateList(discovered, run);
 }
 
 /**
  * The tunnel-fallback orchestration `Connection.open` calls instead of
- * `driver.connect()` directly. See `implementation_plan.md` for the full
- * design rationale (classifier reuse points, cache-first check in both
- * modes, self-healing reuse, shared deadline, mode-dependent exhaustion).
+ * `driver.connect()` directly: a cached tunnel first (in both modes), then
+ * the direct attempt (auto mode only), then candidate apps under one shared
+ * budget. On total failure, auto mode rethrows the direct attempt's error.
  */
 export async function connectWithTunnelFallback(
   driver: HanaDriver,
@@ -509,7 +492,7 @@ export async function connectWithTunnelFallback(
 
   await discardQuietly(reapStaleAndCrossOrgTunnels(orgKeyOf(config), cacheOptions));
 
-  const cached = await tryCachedTunnel(driver, config, directParams, cacheOptions);
+  const cached = await tryCachedTunnel(driver, config, directParams, overrides);
   if (cached.connection !== undefined) {
     return cached.connection;
   }
@@ -525,15 +508,17 @@ export async function connectWithTunnelFallback(
     orgName: config.orgName,
     spaceName: config.spaceName,
   };
-  const loopResult = await withScopedCfSession(
+  const attempts = createCandidateAttempts();
+  const connection = await withScopedCfSession(
     config.selectorSource,
     target,
     config.sapCredentials,
-    (ctx) => runCandidateLoop(ctx, driver, config, directParams, deadline, cached.hintApp, overrides),
+    (ctx) =>
+      runCandidateLoop({ ctx, driver, config, directParams, deadline, overrides, attempts }, cached.hintApp),
   );
 
-  if (loopResult.connection !== undefined) {
-    return loopResult.connection;
+  if (connection !== undefined) {
+    return connection;
   }
-  throw buildExhaustionError(config.host, direct.directError, loopResult.candidatesTried);
+  throw exhaustionError(config.host, direct.directError, attempts);
 }

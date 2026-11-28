@@ -1,6 +1,6 @@
 // cspell:words ALPHANUM LONGDATE SECONDDATE DAYDATE SECONDTIME EHDBCLOSE
 import { createClient } from "hdb";
-import type { HdbClient, HdbColumnMetadata, HdbStatement } from "hdb";
+import type { HdbClient, HdbClientOptions, HdbColumnMetadata, HdbStatement } from "hdb";
 
 import { CfHanaError, QueryError, databaseCode } from "../errors.js";
 import { quoteIdentifier } from "../statements.js";
@@ -97,14 +97,22 @@ const CONNECTION_ERROR_CODES: ReadonlySet<string> = new Set([
   "ENETDOWN",
 ]);
 
+/**
+ * Worded so it stays true whether the statement was running or had not even
+ * been sent yet when the connection was lost.
+ */
+function connectionFailedError(error: Error): CfHanaError {
+  return new CfHanaError(
+    "CONNECTION",
+    `HANA connection failed before the statement's result arrived: ${error.message}`,
+    { cause: error },
+  );
+}
+
 /** A failed request: a lost connection is a CONNECTION error, anything else a QueryError. */
 function toRequestError(error: Error): CfHanaError {
   if ("code" in error && typeof error.code === "string" && CONNECTION_ERROR_CODES.has(error.code)) {
-    return new CfHanaError(
-      "CONNECTION",
-      `HANA connection failed before the statement finished: ${error.message}`,
-      { cause: error },
-    );
+    return connectionFailedError(error);
   }
   return toQueryError(error);
 }
@@ -148,21 +156,22 @@ class HdbConnection implements DriverConnection {
   private closed = false;
   private lostError: CfHanaError | undefined;
   private readonly running = new Set<FailRunning>();
+  /**
+   * An ES private field, not a TypeScript `private` one: hdb's Client keeps
+   * the password and CA certificate in its settings, and a plain property
+   * would show them to anyone who logs or inspects the connection.
+   */
+  readonly #client: HdbClient;
 
-  constructor(private readonly client: HdbClient) {
+  constructor(client: HdbClient) {
+    this.#client = client;
     client.on("close", () => {
       this.loseConnection(
-        new CfHanaError("CONNECTION", "HANA connection closed before the statement finished"),
+        new CfHanaError("CONNECTION", "HANA connection closed before the statement's result arrived"),
       );
     });
     client.on("error", (error) => {
-      this.loseConnection(
-        new CfHanaError(
-          "CONNECTION",
-          `HANA connection failed before the statement finished: ${error.message}`,
-          { cause: error },
-        ),
-      );
+      this.loseConnection(connectionFailedError(error));
     });
   }
 
@@ -179,14 +188,14 @@ class HdbConnection implements DriverConnection {
   }
 
   setAutoCommit(enabled: boolean): Promise<void> {
-    this.client.setAutoCommit(enabled);
+    this.#client.setAutoCommit(enabled);
     return Promise.resolve();
   }
 
   async commit(): Promise<void> {
     this.assertOpen();
     await this.track<null>((settle) => {
-      this.client.commit((error) => {
+      this.#client.commit((error) => {
         settle(error, null);
       });
     });
@@ -195,7 +204,7 @@ class HdbConnection implements DriverConnection {
   async rollback(): Promise<void> {
     this.assertOpen();
     await this.track<null>((settle) => {
-      this.client.rollback((error) => {
+      this.#client.rollback((error) => {
         settle(error, null);
       });
     });
@@ -207,27 +216,27 @@ class HdbConnection implements DriverConnection {
     }
     this.closed = true;
     await new Promise<void>((resolve) => {
-      this.client.disconnect(() => {
+      this.#client.disconnect(() => {
         resolve();
       });
     });
-    this.client.close();
+    this.#client.close();
   }
 
   destroy(): void {
     this.closed = true;
     this.loseConnection(
-      new CfHanaError("CONNECTION", "HANA connection was dropped before the statement finished"),
+      new CfHanaError("CONNECTION", "HANA connection was dropped before the statement's result arrived"),
     );
-    this.client.destroy();
+    this.#client.destroy();
   }
 
   isClosed(): boolean {
     return (
       this.closed ||
       this.lostError !== undefined ||
-      this.client.readyState === "closed" ||
-      this.client.readyState === "disconnected"
+      this.#client.readyState === "closed" ||
+      this.#client.readyState === "disconnected"
     );
   }
 
@@ -281,13 +290,13 @@ class HdbConnection implements DriverConnection {
 
   private async prepareStatement(sql: string): Promise<HdbStatement> {
     return await this.track<HdbStatement>((settle) => {
-      this.client.prepare(sql, settle);
+      this.#client.prepare(sql, settle);
     });
   }
 
   private async executeStatement(
     statement: HdbStatement,
-    params: readonly SqlParam[],
+    params: readonly unknown[],
   ): Promise<unknown> {
     return await this.track<unknown>((settle) => {
       statement.exec([...params], ARRAY_ROWS, settle);
@@ -303,6 +312,11 @@ function dropStatementQuietly(statement: HdbStatement): void {
   }
 }
 
+/** The tunnel fallback recognizes a connect-phase timeout by this message. */
+function connectTimeoutError(timeoutMs: number): CfHanaError {
+  return new CfHanaError("TIMEOUT", `HANA connection timed out after ${String(timeoutMs)}ms`);
+}
+
 function openClient(client: HdbClient, timeoutMs: number): Promise<void> {
   return new Promise<void>((resolve, reject) => {
     let settled = false;
@@ -311,15 +325,13 @@ function openClient(client: HdbClient, timeoutMs: number): Promise<void> {
         return;
       }
       settled = true;
+      const error = connectTimeoutError(timeoutMs);
       // close() does nothing while the TCP connect is still pending, which
-      // left the socket keeping the process alive until the OS gave up.
-      client.destroy();
-      reject(
-        new CfHanaError(
-          "TIMEOUT",
-          `HANA connection timed out after ${String(timeoutMs)}ms`,
-        ),
-      );
+      // left the socket keeping the process alive until the OS gave up. The
+      // error matters too: hdb clears its initialization-reply timer, which
+      // runs as long as this timeout, only when the socket fails.
+      client.destroy(error);
+      reject(error);
     }, timeoutMs);
     timer.unref();
     client.connect((error) => {
@@ -363,20 +375,56 @@ async function closeClientQuietly(client: HdbClient): Promise<void> {
   }
 }
 
-function setCurrentSchema(client: HdbClient, schema: string): Promise<void> {
+/**
+ * SET SCHEMA within what the login left of the connect timeout: a server that
+ * stalls right after login would otherwise hold the connect open forever. Its
+ * timeout fails like a login timeout. Its other failures stay QueryErrors, so
+ * a lost connection here still carries no database code, which is how the
+ * tunnel fallback tells it from a real rejection such as an unknown schema.
+ */
+function setCurrentSchema(
+  client: HdbClient,
+  schema: string,
+  remainingMs: number,
+  timeoutMs: number,
+): Promise<void> {
+  const statement = `SET SCHEMA ${quoteIdentifier(schema)}`;
   return new Promise<void>((resolve, reject) => {
-    client.exec(`SET SCHEMA ${quoteIdentifier(schema)}`, (error) => {
-      if (error) {
-        reject(toQueryError(error));
-      } else {
-        resolve();
+    let settled = false;
+    const settle = (error: CfHanaError | undefined): void => {
+      if (settled) {
+        return;
       }
-    });
+      settled = true;
+      clearTimeout(timer);
+      if (error === undefined) {
+        resolve();
+      } else {
+        reject(error);
+      }
+    };
+    const timer = setTimeout(() => {
+      settle(connectTimeoutError(timeoutMs));
+      // disconnect() and close() would both wait for the stalled request first.
+      client.destroy();
+    }, remainingMs);
+    timer.unref();
+    try {
+      client.exec(statement, (error) => {
+        settle(error ? toQueryError(error) : undefined);
+      });
+    } catch (error) {
+      settle(toQueryError(error instanceof Error ? error : new Error(String(error))));
+    }
   });
 }
 
+function isTimeout(error: unknown): boolean {
+  return error instanceof CfHanaError && error.code === "TIMEOUT";
+}
+
 async function connectHdb(params: DriverConnectParams): Promise<DriverConnection> {
-  const client = createClient({
+  const options: HdbClientOptions = {
     host: params.host,
     port: params.port,
     user: params.user,
@@ -390,13 +438,29 @@ async function connectHdb(params: DriverConnectParams): Promise<DriverConnection
     // untunneled socket. The original bound host is always a real, working
     // endpoint, so disabling the redirect is safe on the direct path too.
     disableCloudRedirect: true,
+    // hdb's own 5 s default failed a busy server's login long before the
+    // connect timeout, as "Could not connect to any host", which reads like
+    // a host that cannot be reached. The connect timeout below still ends
+    // the whole login first, since this timer starts after the handshake.
+    initializationTimeout: params.connectTimeoutMs,
     ...(params.servername === undefined ? {} : { servername: params.servername }),
-  });
+  };
+  const client = createClient(options);
+  // The login and SET SCHEMA together get one connect timeout.
+  const deadline = Date.now() + params.connectTimeoutMs;
   await openClient(client, params.connectTimeoutMs);
   try {
-    await setCurrentSchema(client, params.schema);
+    await setCurrentSchema(
+      client,
+      params.schema,
+      Math.max(0, deadline - Date.now()),
+      params.connectTimeoutMs,
+    );
   } catch (error) {
-    await closeClientQuietly(client);
+    // A timed-out SET SCHEMA already destroyed the client.
+    if (!isTimeout(error)) {
+      await closeClientQuietly(client);
+    }
     throw error;
   }
   return new HdbConnection(client);

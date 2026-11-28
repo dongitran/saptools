@@ -1,4 +1,5 @@
-import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -36,6 +37,7 @@ function session(overrides: Partial<ResultSession> = {}): ResultSession {
     createdAt: "2026-09-01T00:00:00.000Z",
     expiresAt: "2026-09-08T00:00:00.000Z",
     ttlMinutes: 10_080,
+    cellLimit: 128,
     info,
     result: {
       rows: [
@@ -189,17 +191,65 @@ describe("result prune", () => {
 
 describe("result clear", () => {
   it("prints the number of removed sessions", async () => {
-    vi.mocked(resultStore.clearResultSessions).mockResolvedValue(7);
+    vi.mocked(resultStore.clearResultSessions).mockResolvedValue({ removed: 7, failures: [] });
     const output = captureStdout();
+    const notices = captureStderr();
 
     await run("result", "clear");
 
     expect(output.text()).toBe("removed=7\n");
+    expect(notices.text()).toBe("");
+  });
+
+  it("names each result it could not remove and why on stderr, and exits non-zero", async () => {
+    const original = process.exitCode;
+    try {
+      vi.mocked(resultStore.clearResultSessions).mockResolvedValue({
+        removed: 1,
+        failures: [
+          { ref: "q0000000b", path: "/store/q0000000b", message: "EACCES: permission denied" },
+          { ref: "q0000000c", path: "/store/q0000000c", message: "EBUSY: resource busy or locked" },
+        ],
+      });
+      const output = captureStdout();
+      const notices = captureStderr();
+
+      await run("result", "clear");
+
+      expect(output.text()).toBe("removed=1\n");
+      expect(notices.text()).toBe(
+        "cf-hana: 2 saved result(s) could not be removed: /store/q0000000b (EACCES: permission denied), " +
+          "/store/q0000000c (EBUSY: resource busy or locked)\n",
+      );
+      expect(process.exitCode).toBe(1);
+    } finally {
+      process.exitCode = original;
+    }
+  });
+
+  it("names at most ten of them", async () => {
+    const original = process.exitCode;
+    try {
+      const failures = Array.from({ length: 12 }, (_, index) => ({
+        ref: `q${String(index).padStart(8, "0")}`,
+        path: `/store/q${String(index).padStart(8, "0")}`,
+        message: "EACCES: permission denied",
+      }));
+      vi.mocked(resultStore.clearResultSessions).mockResolvedValue({ removed: 0, failures });
+      captureStdout();
+      const notices = captureStderr();
+
+      await run("result", "clear");
+
+      expect(notices.text()).toContain("/store/q00000009 (EACCES: permission denied), and 2 more\n");
+    } finally {
+      process.exitCode = original;
+    }
   });
 });
 
 describe("result list", () => {
-  it("prints one CSV row per active session", async () => {
+  it("prints one CSV row per active session, with when it was saved last", async () => {
     vi.mocked(resultStore.listResultSessions).mockResolvedValue([
       { ref: "q0000000a", createdAt: "2026-09-01T00:00:00.000Z", expiresAt: "2026-09-08T00:00:00.000Z", rowCount: 2, columnCount: 8, truncated: false },
     ]);
@@ -207,8 +257,22 @@ describe("result list", () => {
 
     await run("result", "list");
 
-    expect(output.text()).toContain("REF,ROWS,COLUMNS,ROW_TRUNCATED,EXPIRES_AT");
-    expect(output.text()).toContain("q0000000a,2,8,false,2026-09-08T00:00:00.000Z");
+    expect(output.text()).toBe(
+      "REF,ROWS,COLUMNS,ROW_TRUNCATED,EXPIRES_AT,CREATED_AT\r\n" +
+        "q0000000a,2,8,false,2026-09-08T00:00:00.000Z,2026-09-01T00:00:00.000Z\n",
+    );
+  });
+
+  it("keeps the store's newest-first order", async () => {
+    vi.mocked(resultStore.listResultSessions).mockResolvedValue([
+      { ref: "q0000000f", createdAt: "2026-09-02T00:00:00.000Z", expiresAt: "2026-09-09T00:00:00.000Z", rowCount: 1, columnCount: 1, truncated: true },
+      { ref: "q0000000a", createdAt: "2026-09-01T00:00:00.000Z", expiresAt: "2026-09-08T00:00:00.000Z", rowCount: 2, columnCount: 8, truncated: false },
+    ]);
+    const output = captureStdout();
+
+    await run("result", "list");
+
+    expect(output.text().split("\r\n").map((line) => line.split(",")[0])).toEqual(["REF", "q0000000f", "q0000000a"]);
   });
 
   it("prints only the header when nothing is saved", async () => {
@@ -336,9 +400,27 @@ describe("result show and search --length", () => {
 
     await run("result", "show", "q0000000a", "--row", "1", "--column", "NOTES", "--length", "3");
 
+    // The command follows a colon, unquoted: a column name that needs quoting
+    // would otherwise nest its quotes inside the ones around the command.
     expect(errors.text()).toBe(
       "cf-hana: showing 3 of 8 characters from offset 0; page with --offset and --length, " +
-        "or write the exact value with 'cf-hana result export q0000000a --row 1 --column NOTES --output <file>'\n",
+        "or write the exact value with: cf-hana result export q0000000a --row 1 --column NOTES --output <file>\n",
+    );
+  });
+
+  it("quotes a column name in the suggested command exactly once", async () => {
+    const base = session();
+    vi.mocked(resultStore.readResultSession).mockResolvedValue({
+      ...base,
+      result: { ...base.result, rows: [{ "MY COL": "abcdef" }], columns: [{ name: "MY COL", typeName: "NVARCHAR" }] },
+    });
+    captureStdout();
+    const errors = captureStderr();
+
+    await run("result", "show", "q0000000a", "--row", "1", "--column", "MY COL", "--length", "2");
+
+    expect(errors.text()).toContain(
+      "write the exact value with: cf-hana result export q0000000a --row 1 --column 'MY COL' --output <file>\n",
     );
   });
 
@@ -524,6 +606,423 @@ describe("result export", () => {
   });
 });
 
+/** One row of the cell types `result show --row` cuts: binary, NULL, BOOLEAN, DECIMAL, INTEGER, DATE, and long text. */
+function cutSession(): ResultSession {
+  const base = session();
+  return {
+    ...base,
+    result: {
+      ...base.result,
+      rows: [
+        {
+          BIN: Buffer.from([0]),
+          BLOB: Buffer.from([0xed, 1]),
+          EMPTY: null,
+          FLAG: true,
+          DEC: "123.4500",
+          N: 42,
+          D: "2026-01-02",
+          MSG: "m".repeat(741),
+          NOTE: "one\ntwo",
+        },
+      ],
+      columns: [
+        { name: "BIN", typeName: "BINARY" },
+        { name: "BLOB", typeName: "BLOB" },
+        { name: "EMPTY", typeName: "NVARCHAR" },
+        { name: "FLAG", typeName: "BOOLEAN" },
+        { name: "DEC", typeName: "DECIMAL" },
+        { name: "N", typeName: "INTEGER" },
+        { name: "D", typeName: "DATE" },
+        { name: "MSG", typeName: "NVARCHAR" },
+        { name: "NOTE", typeName: "NVARCHAR" },
+      ],
+      rowCount: 1,
+    },
+  };
+}
+
+describe("every view that does not show a value exactly says so on stderr", () => {
+  beforeEach(() => {
+    vi.mocked(resultStore.readResultSession).mockResolvedValue(cutSession());
+  });
+
+  it("names a row's cut and flattened cells and keeps stdout as it was", async () => {
+    const output = captureStdout();
+    const errors = captureStderr();
+
+    await run("result", "show", "q0000000a", "--row", "1");
+
+    expect(output.text()).toBe(
+      `BIN,BLOB,EMPTY,FLAG,DEC,N,D,MSG,NOTE\r\n0x00,0xed01,,true,123.4500,42,2026-01-02,${"m".repeat(128)},one two\n`,
+    );
+    expect(errors.text()).toBe(
+      "cf-hana: compacted 2 cell(s) of row 1: MSG (128 of 741 characters), NOTE (line breaks and tabs shown as spaces); " +
+        "add --column <col> to read one with --offset and --length, or write one exactly with: " +
+        "cf-hana result export q0000000a --row 1 --column <col> --output <file>\n",
+    );
+  });
+
+  it("names every cell --length cuts, binary ones in bytes", async () => {
+    const output = captureStdout();
+    const errors = captureStderr();
+
+    await run("result", "show", "q0000000a", "--row", "1", "--length", "5");
+
+    expect(output.text()).toBe("BIN,BLOB,EMPTY,FLAG,DEC,N,D,MSG,NOTE\r\n0x00,0xed,,true,123.4,42,2026-,mmmmm,one t\n");
+    expect(errors.text()).toBe(
+      "cf-hana: compacted 5 cell(s) of row 1: BLOB (1 of 2 bytes), DEC (5 of 8 characters), D (5 of 10 characters), " +
+        "MSG (5 of 741 characters), NOTE (5 of 7 characters; line breaks and tabs shown as spaces); " +
+        "add --column <col> to read one with --offset and --length, or write one exactly with: " +
+        "cf-hana result export q0000000a --row 1 --column <col> --output <file>\n",
+    );
+  });
+
+  it("gives the exact command for a single flattened cell, which only an export shows exactly", async () => {
+    captureStdout();
+    const errors = captureStderr();
+
+    await run("result", "show", "q0000000a", "--row", "1", "--length", "741");
+
+    expect(errors.text()).toBe(
+      "cf-hana: compacted 1 cell(s) of row 1: NOTE (line breaks and tabs shown as spaces); " +
+        "write it exactly with: cf-hana result export q0000000a --row 1 --column NOTE --output <file>\n",
+    );
+  });
+
+  it("gives the exact column for a single cut cell, quoted once when it needs quoting", async () => {
+    const base = session();
+    vi.mocked(resultStore.readResultSession).mockResolvedValue({
+      ...base,
+      result: { ...base.result, rows: [{ ID: 1, "LONG TEXT": "t".repeat(200) }], columns: [{ name: "ID", typeName: "INTEGER" }, { name: "LONG TEXT", typeName: "NCLOB" }] },
+    });
+    captureStdout();
+    const errors = captureStderr();
+
+    await run("result", "show", "q0000000a", "--row", "1");
+
+    expect(errors.text()).toBe(
+      "cf-hana: compacted 1 cell(s) of row 1: 'LONG TEXT' (128 of 200 characters); " +
+        "add --column 'LONG TEXT' to read it with --offset and --length, or write it exactly with: " +
+        "cf-hana result export q0000000a --row 1 --column 'LONG TEXT' --output <file>\n",
+    );
+  });
+
+  it("lists at most ten cells", async () => {
+    const base = session();
+    const names = Array.from({ length: 12 }, (_, index) => `C${String(index + 1)}`);
+    vi.mocked(resultStore.readResultSession).mockResolvedValue({
+      ...base,
+      result: {
+        ...base.result,
+        rows: [Object.fromEntries(names.map((name) => [name, "xx"]))],
+        columns: names.map((name) => ({ name, typeName: "NVARCHAR" })),
+      },
+    });
+    captureStdout();
+    const errors = captureStderr();
+
+    await run("result", "show", "q0000000a", "--row", "1", "--length", "1");
+
+    expect(errors.text()).toContain(
+      "compacted 12 cell(s) of row 1: C1 (1 of 2 characters), C2 (1 of 2 characters), C3 (1 of 2 characters), " +
+        "C4 (1 of 2 characters), C5 (1 of 2 characters), C6 (1 of 2 characters), C7 (1 of 2 characters), " +
+        "C8 (1 of 2 characters), C9 (1 of 2 characters), C10 (1 of 2 characters), and 2 more; ",
+    );
+  });
+
+  it("prints no note for a row whose cells all fit", async () => {
+    vi.mocked(resultStore.readResultSession).mockResolvedValue(session());
+    captureStdout();
+    const errors = captureStderr();
+
+    await run("result", "show", "q0000000a", "--row", "1");
+
+    expect(errors.text()).toBe("");
+  });
+
+  it("names the JSON values a path view cut", async () => {
+    const base = session();
+    vi.mocked(resultStore.readResultSession).mockResolvedValue({
+      ...base,
+      result: {
+        ...base.result,
+        rows: [{ J: JSON.stringify({ long: "l".repeat(300), "two words": "a\tb", n: 1 }) }],
+        columns: [{ name: "J", typeName: "NCLOB" }],
+      },
+    });
+    const output = captureStdout();
+    const errors = captureStderr();
+
+    await run("result", "show", "q0000000a", "--row", "1", "--column", "J", "--path", "/long");
+    await run("result", "show", "q0000000a", "--row", "1", "--column", "J", "--path", "");
+
+    expect(output.text()).toContain(`/long,string,${"l".repeat(128)}\n`);
+    expect(errors.text()).toBe(
+      "cf-hana: compacted 1 JSON value(s): /long (128 of 300 characters); raise --length (at most 10000) to see more, " +
+        "or write the whole cell exactly with: cf-hana result export q0000000a --row 1 --column J --output <file>\n" +
+        "cf-hana: compacted 2 JSON value(s): /long (128 of 300 characters), '/two words' (line breaks and tabs shown as spaces); " +
+        "raise --length (at most 10000) to see more, " +
+        "or write the whole cell exactly with: cf-hana result export q0000000a --row 1 --column J --output <file>\n",
+    );
+  });
+
+  it("only suggests the export when no value of the path view was cut", async () => {
+    const base = session();
+    vi.mocked(resultStore.readResultSession).mockResolvedValue({
+      ...base,
+      result: { ...base.result, rows: [{ J: '{"a":"x\\ny"}' }], columns: [{ name: "J", typeName: "NCLOB" }] },
+    });
+    captureStdout();
+    const errors = captureStderr();
+
+    await run("result", "show", "q0000000a", "--row", "1", "--column", "J", "--path", "/a");
+
+    expect(errors.text()).toBe(
+      "cf-hana: compacted 1 JSON value(s): /a (line breaks and tabs shown as spaces); " +
+        "write the whole cell exactly with: cf-hana result export q0000000a --row 1 --column J --output <file>\n",
+    );
+  });
+
+  it("says when a cell window shows line breaks or tabs as spaces", async () => {
+    const output = captureStdout();
+    const errors = captureStderr();
+
+    await run("result", "show", "q0000000a", "--row", "1", "--column", "NOTE");
+    await run("result", "show", "q0000000a", "--row", "1", "--column", "NOTE", "--length", "5");
+
+    expect(output.text()).toContain("1,NOTE,text,7,0,one two\n");
+    expect(errors.text()).toBe(
+      "cf-hana: VALUE shows line breaks and tabs as spaces; write the exact value with: " +
+        "cf-hana result export q0000000a --row 1 --column NOTE --output <file>\n" +
+        "cf-hana: showing 5 of 7 characters from offset 0, with line breaks and tabs as spaces; " +
+        "page with --offset and --length, or write the exact value with: " +
+        "cf-hana result export q0000000a --row 1 --column NOTE --output <file>\n",
+    );
+  });
+
+  it("says when --offset is past the end of the value, and how long the value is", async () => {
+    const output = captureStdout();
+    const errors = captureStderr();
+
+    await run("result", "show", "q0000000a", "--row", "1", "--column", "MSG", "--offset", "741");
+    await run("result", "show", "q0000000a", "--row", "1", "--column", "BLOB", "--offset", "9");
+
+    expect(output.text()).toContain("1,MSG,text,741,741,\n");
+    expect(output.text()).toContain("1,BLOB,binary,2,9,0x\n");
+    expect(errors.text()).toBe(
+      "cf-hana: offset 741 is past the end of the value, which is 741 characters long\n" +
+        "cf-hana: offset 9 is past the end of the value, which is 2 bytes long\n",
+    );
+  });
+
+  it("prints no note for an empty value read from its start", async () => {
+    captureStdout();
+    const errors = captureStderr();
+
+    await run("result", "show", "q0000000a", "--row", "1", "--column", "EMPTY");
+
+    expect(errors.text()).toBe("");
+  });
+});
+
+describe("the summary counts compacted cells at the limit the query used", () => {
+  function limitSession(cellLimit: number): ResultSession {
+    const base = session();
+    return {
+      ...base,
+      cellLimit,
+      result: {
+        ...base.result,
+        rows: [{ A: "a".repeat(150), B: "b".repeat(300), C: "c".repeat(20) }],
+        columns: ["A", "B", "C"].map((name) => ({ name, typeName: "NVARCHAR" })),
+        rowCount: 1,
+      },
+    };
+  }
+
+  it.each([
+    [200, 1],
+    [128, 2],
+    [10, 3],
+  ])("counts at --cell-limit %s", async (cellLimit, expected) => {
+    vi.mocked(resultStore.readResultSession).mockResolvedValue(limitSession(cellLimit));
+    const output = captureStdout();
+
+    await run("result", "show", "q0000000a");
+
+    expect(output.text()).toContain(`q0000000a,1,3,false,${String(expected)},`);
+  });
+});
+
+describe("result export file handling", () => {
+  let directory: string;
+
+  beforeEach(async () => {
+    directory = await mkdtemp(join(tmpdir(), "cf-hana-cli-export-"));
+    vi.mocked(resultStore.readResultSession).mockResolvedValue(session());
+  });
+
+  afterEach(async () => {
+    await rm(directory, { recursive: true, force: true });
+  });
+
+  it("makes an existing, more open file 0600 and leaves no temporary file behind", async () => {
+    const output = join(directory, "cell.txt");
+    await writeFile(output, "an older and longer value", { mode: 0o644 });
+    await chmod(output, 0o644);
+    captureStdout();
+
+    await run("result", "export", "q0000000a", "--output", output, "--row", "1", "--column", "NAME");
+
+    await expect(readFile(output, "utf8")).resolves.toBe("alpha");
+    expect((await stat(output)).mode & 0o777).toBe(0o600);
+    await expect(readdir(directory)).resolves.toEqual(["cell.txt"]);
+  });
+
+  it("writes through a symlink to its target, keeping the link", async () => {
+    const target = join(directory, "target.txt");
+    const link = join(directory, "link.txt");
+    await writeFile(target, "old", { mode: 0o644 });
+    await chmod(target, 0o644);
+    await symlink(target, link);
+    captureStdout();
+
+    await run("result", "export", "q0000000a", "--output", link, "--row", "1", "--column", "NAME");
+
+    expect((await lstat(link)).isSymbolicLink()).toBe(true);
+    await expect(readFile(target, "utf8")).resolves.toBe("alpha");
+    expect((await stat(target)).mode & 0o777).toBe(0o600);
+    await expect(readdir(directory)).resolves.toEqual(["link.txt", "target.txt"]);
+  });
+
+  it("still writes to a device such as /dev/null, which has no mode of its own to make private", async () => {
+    const stdout = captureStdout();
+
+    await run("result", "export", "q0000000a", "--output", "/dev/null", "--row", "1", "--column", "NAME");
+
+    expect(stdout.text()).toBe("wrote=/dev/null\n");
+  });
+
+  it("fails without leaving a temporary file when the directory does not exist", async () => {
+    const output = join(directory, "missing", "cell.txt");
+
+    await expect(
+      run("result", "export", "q0000000a", "--output", output, "--row", "1", "--column", "NAME"),
+    ).rejects.toThrow(`Could not write ${output}: ENOENT`);
+    await expect(
+      run("result", "export", "q0000000a", "--output", output, "--row", "1", "--column", "NAME"),
+    ).rejects.toThrow(
+      `Could not write ${output}: ENOENT: no such file or directory (while writing a temporary file in ${join(directory, "missing")})`,
+    );
+    await expect(readdir(directory)).resolves.toEqual([]);
+  });
+
+  it("reports a path it cannot even inspect, such as one that runs through a regular file", async () => {
+    const blocker = join(directory, "not-a-directory");
+    await writeFile(blocker, "x");
+    const output = join(blocker, "cell.txt");
+
+    await expect(
+      run("result", "export", "q0000000a", "--output", output, "--row", "1", "--column", "NAME"),
+    ).rejects.toThrow(/ENOTDIR/);
+    await expect(
+      run("result", "export", "q0000000a", "--output", output, "--row", "1", "--column", "NAME"),
+    ).rejects.toThrow(`Could not write ${output}: ENOTDIR: not a directory (while checking what is at that path)`);
+    await expect(readdir(directory)).resolves.toEqual(["not-a-directory"]);
+  });
+
+  it("refuses a directory as the output, naming it", async () => {
+    await expect(
+      run("result", "export", "q0000000a", "--output", directory, "--row", "1", "--column", "NAME"),
+    ).rejects.toThrow(`Could not write ${directory}: it is a directory; give the path of a file to write`);
+    await expect(readdir(directory)).resolves.toEqual([]);
+  });
+
+  it.skipIf(process.getuid?.() === 0)("names the directory it had no permission to write in", async () => {
+    const locked = join(directory, "locked");
+    await mkdir(locked, { mode: 0o500 });
+    await chmod(locked, 0o500);
+    const output = join(locked, "cell.txt");
+    try {
+      await expect(
+        run("result", "export", "q0000000a", "--output", output, "--row", "1", "--column", "NAME"),
+      ).rejects.toThrow(`Could not write ${output}: EACCES: permission denied (while writing a temporary file in ${locked})`);
+    } finally {
+      await chmod(locked, 0o700);
+    }
+  });
+
+  it.skipIf(!existsSync("/dev/full"))("names a device it could not write to", async () => {
+    await expect(
+      run("result", "export", "q0000000a", "--output", "/dev/full", "--row", "1", "--column", "NAME"),
+    ).rejects.toThrow("Could not write /dev/full: ENOSPC: no space left on device (while writing to it)");
+  });
+
+  it("says on stderr that a NULL cell was written as an empty file", async () => {
+    const output = join(directory, "null.txt");
+    const stdout = captureStdout();
+    const errors = captureStderr();
+
+    await run("result", "export", "q0000000a", "--output", output, "--row", "1", "--column", "EMPTY");
+
+    expect(stdout.text()).toBe(`wrote=${output}\n`);
+    expect(errors.text()).toBe("cf-hana: row 1 column EMPTY is NULL; wrote an empty file\n");
+    await expect(readFile(output, "utf8")).resolves.toBe("");
+  });
+
+  it("prints no note for an empty string, which is not NULL", async () => {
+    const base = session();
+    vi.mocked(resultStore.readResultSession).mockResolvedValue({
+      ...base,
+      result: { ...base.result, rows: [{ ...base.result.rows[0], NAME: "" }] },
+    });
+    const output = join(directory, "empty.txt");
+    captureStdout();
+    const errors = captureStderr();
+
+    await run("result", "export", "q0000000a", "--output", output, "--row", "1", "--column", "NAME");
+
+    expect(errors.text()).toBe("");
+  });
+});
+
+describe("a column aliased __proto__", () => {
+  let directory: string;
+
+  beforeEach(async () => {
+    directory = await mkdtemp(join(tmpdir(), "cf-hana-cli-proto-"));
+    const base = session();
+    vi.mocked(resultStore.readResultSession).mockResolvedValue({
+      ...base,
+      result: {
+        ...base.result,
+        rows: [Object.fromEntries([["__proto__", 1], ["B", 2]])],
+        columns: [
+          { name: "__proto__", typeName: "INTEGER" },
+          { name: "B", typeName: "INTEGER" },
+        ],
+        rowCount: 1,
+      },
+    });
+  });
+
+  afterEach(async () => {
+    await rm(directory, { recursive: true, force: true });
+  });
+
+  it("shows and exports the saved value, not [object Object]", async () => {
+    const output = captureStdout();
+    const file = join(directory, "proto.txt");
+
+    await run("result", "show", "q0000000a", "--row", "1");
+    await run("result", "export", "q0000000a", "--output", file, "--row", "1", "--column", "__proto__");
+
+    expect(output.text()).toContain("__proto__,B\r\n1,2\n");
+    await expect(readFile(file, "utf8")).resolves.toBe("1");
+  });
+});
+
 describe("numeric option validation", () => {
   beforeEach(() => {
     vi.mocked(resultStore.readResultSession).mockResolvedValue(session());
@@ -563,5 +1062,20 @@ describe("numeric option validation", () => {
     await expect(run("result", "search", "q0000000a", "alpha", "--limit", "0")).rejects.toThrow(
       /--limit must be a positive safe integer/,
     );
+  });
+
+  it.each([
+    [["show", "q0000000a", "--row", "0"], "--row must be a positive safe integer; received 0"],
+    [["search", "q0000000a", "alpha", "--row", "-3"], "--row must be a positive safe integer; received -3"],
+    [["show", "q0000000a", "--length", "0"], "--length must be a positive safe integer; received 0"],
+    [["show", "q0000000a", "--length", "10001"], "--length must be at most 10000; received 10001"],
+    [
+      ["show", "q0000000a", "--row", "1", "--column", "NAME", "--offset", "-1"],
+      "--offset must be a non-negative safe integer; received -1",
+    ],
+    [["search", "q0000000a", "alpha", "--limit", "0"], "--limit must be a positive safe integer; received 0"],
+    [["export", "q0000000a", "--output", "unused", "--row", "0", "--column", "NAME"], "--row must be a positive safe integer; received 0"],
+  ])("names the option and the value in: result %j", async (args, message) => {
+    await expect(run("result", ...args)).rejects.toThrow(message);
   });
 });

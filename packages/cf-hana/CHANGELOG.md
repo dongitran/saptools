@@ -1,6 +1,250 @@
 # Changelog
 
-<!-- cspell:words SMALLDECIMAL VARCHAR NEXTVAL NVARCHAR CESU EPIPE -->
+<!-- cspell:words SMALLDECIMAL VARCHAR NEXTVAL NVARCHAR CESU EPIPE HEXTOBIN EHDBOPENCONN EHDBTIMEOUT bigints -->
+
+## 0.10.0
+
+Every item below was found by testing the published 0.9.0 package in two rounds of three test
+runs, most of them against a live SAP HANA Cloud 4.00 database (read-only), and was reproduced
+before it was fixed.
+
+### Upgrade notes
+
+- `--param` values are checked for more placeholder types. DECIMAL text must be a number (`-`, `+`
+  and `e5` were bound as 0). Date and time text must be one of the documented forms, so extra text
+  the driver used to ignore (` UTC`, a comma fraction) is refused. Binary placeholders take `0x`
+  hex text. DECIMAL values with more than 34 significant digits, which the driver rounded, are
+  refused; pass them through `TO_DECIMAL(?)`. Through the API, `undefined`, arrays and plain objects
+  are refused as values (use `null` for NULL), so is a `Buffer` for a numeric placeholder, a number
+  or boolean on a text placeholder is bound as its text, and a `bigint` works for integer and
+  `DECIMAL` placeholders.
+- `--read-only` refuses `FOR UPDATE`, `FOR SHARE LOCK` and `SELECT ... INTO` inside subqueries, CTEs
+  and set-operation branches too, and an ODBC `{call ...}` escape anywhere in a read.
+- `RENAME`, `CREATE OR REPLACE`, `GRANT`, `REVOKE`, `IMPORT`, `EXEC` and `EXECUTE IMMEDIATE` need
+  `--allow-destructive`, like `DROP`. `UPSERT INTO`/`REPLACE INTO` are refused; write them without
+  `INTO`.
+- API: `connect()` refuses bad options before any Cloud Foundry call. That includes a `role` other
+  than `runtime`/`hdi`, timeouts outside 1 to 2147483647 ms, a `pool.max` that is not a positive
+  whole number, and non-boolean flags: `allowDestructive: "false"` used to allow destructive
+  statements. `undefined` in a filter or in `INSERT`/`UPDATE` values is refused (`null` still means
+  NULL), and so are `bindingName` and `bindingIndex` that select different bindings, on the CLI too.
+  The client keeps its state in private fields, so a `Proxy` around it no longer works.
+- `--result-ttl-minutes` is capped at 525600 (365 days).
+- API: `listColumns` follows a synonym to the object it stands for, `listCatalogObjects` includes
+  synonyms, and `CatalogObjectInfo.type` gains `"SYNONYM"`; the new `describeColumns` also names the
+  object.
+- `result export` replaces the target through a temporary file in the target's directory, so the
+  file is always 0600 and the directory must be writable; a hard link to the old file keeps the old
+  content.
+- `result search` offsets count code points, as `result show --offset` does; they counted UTF-16
+  units.
+- Output shapes: JSON output lists each row's members in column order (column names that look like
+  integers came first). `columns` gains a `SCALE` column and `result list` a `CREATED_AT` column,
+  both after the existing ones; `result list` shows the newest first. A one-column CSV row whose
+  value is NULL or empty is written as `""`.
+- Usage errors from the argument parser start with `cf-hana:` instead of `error:`.
+- Write backups have a random suffix in their file names, and their `.json` now holds the
+  statement's and the pre-image's parameter values (the files stay 0600).
+- SQL history files are named by UTC date; the metadata cache moves to format version 2, so its
+  old files are read again once.
+
+### Security
+
+- `--read-only` checked `FOR UPDATE`, `FOR SHARE LOCK` and `SELECT ... INTO` only outside parentheses,
+  so `SELECT * FROM (SELECT * FROM T FOR UPDATE) X` and the same inside a CTE or a `UNION` branch
+  passed. They are refused at any depth now, as `NEXTVAL` already was, and so is an ODBC procedure-call
+  escape (`SELECT {call P()} ...`, `{?= call F()}`).
+- The destructive-statement guard let statements through that replace objects, change privileges or
+  run SQL it cannot see: `IMPORT ... WITH REPLACE`, `GRANT`, `REVOKE`, `RENAME`, `CREATE OR REPLACE`,
+  and `EXEC`/`EXECUTE IMMEDIATE`. A `DO` block right after a routine's `END` with no `;` between them
+  passed too, and so does a `CREATE OR REPLACE` later in a routine chain; the routine chain is now
+  walked the way the multi-statement check walks it.
+- Logging or serializing a client (`console.log(client)`, `JSON.stringify(client)`) printed the HANA
+  user's password and the binding certificate, and the SAP email and password, which were copied into
+  the pool even for bare-app connections that never use them. Client state now lives in private
+  fields, and the SAP login is held only for explicit selectors; a connection from
+  `createDriver().connect()` no longer shows the driver's settings either.
+- Nested-array parameters reached the driver's batch mode, so a write through `execute()` would have
+  run once per inner array. Arrays and plain objects are refused as values.
+- The detached `cf ssh` tunnel process inherited every secret-looking variable of the caller's
+  environment except the SAP pair (`GITHUB_TOKEN`, `NPM_TOKEN`, API keys). It now runs without
+  `CF_USERNAME`/`CF_PASSWORD`, `VCAP_SERVICES`/`VCAP_APPLICATION`, variables whose names mark them as
+  secrets (`TOKEN`, `SECRET`, `PASSWORD`, `PWD`, `PAT`, `API_KEY`, `SSH_KEY`, ...), and values that
+  are URLs with a login in them, proxies excepted.
+- The pid check before stopping a recorded tunnel was a substring match, so a `node` process whose
+  command line held `ssh -L <port>:` got a SIGTERM. The check now reads the arguments and requires
+  that tunnel's own `cf ssh ... -L <port>:<host>:` forward.
+- An interrupt left running `cf auth`/`cf target`/`cf env` children behind once the temporary CF_HOME
+  was deleted; they are stopped first now. A host program's `process.once` signal handler was not
+  seen, so cf-hana cut its graceful shutdown short.
+- The API ran `cf env` and a HANA login before refusing a statement under `readOnly`, or one with the
+  wrong number of parameters, leaving an idle session on the server; it now refuses first, as the CLI
+  does.
+- `writeSqlBackup({ operation: "../.." })` wrote outside the backups directory; the operation is
+  cleaned up like the selector.
+
+### Fixed
+
+Parameters
+- DECIMAL and SMALLDECIMAL placeholders bound malformed text as 0, so `WHERE AMOUNT = ?` with `-`
+  matched the rows holding 0; they also refused surrounding spaces, and an exponent the driver cannot
+  write (`1e20000`) became an unrelated value. They take trimmed number text within range now.
+- DECIMAL values with more than 34 significant digits were rounded by the driver, so
+  `"1.0000000000000000000000000000000001"` bound as 1; they are refused, with `TO_DECIMAL(?)` as the
+  way to pass them.
+- DOUBLE and REAL values beyond their range (`1e400`, `1e39` for REAL) failed on the server with
+  `the value inf is not acceptable`; they are refused with the range.
+- Through the API, `undefined` bound NULL (`execute("UPDATE T SET A = ? ...", [undefined])` wrote
+  NULL), and a `Buffer` for a numeric placeholder bound the number in its text
+  (`Buffer.from("0x10")` bound 16); both are refused.
+- Date and time placeholders refused forms HANA accepts in a literal (a date alone for a TIMESTAMP,
+  also through `ADD_DAYS(?, 1)`; `YYYY/MM/DD`; `YYYYMMDD`; `H:MM`), bound `03:04:05 PM` as 03:04:05,
+  accepted `x2026-01-02y`, and wrote 59.9995 seconds as second 60. Text is parsed with anchored
+  patterns and calendar checks now, and AM/PM is honoured.
+- Binary placeholders could not be bound from the CLI at all; `0x` hex text is now taken as the bytes
+  (`HEXTOBIN(?)` is suggested otherwise).
+- Text placeholders refused API numbers, booleans and bigints (`Argument must be a string`); bigints
+  failed even for BIGINT; an unsafe JS integer bound inexactly. Each is handled or refused clearly.
+- Refusing a fraction for a placeholder HANA typed as an integer now suggests
+  `CAST(? AS DECIMAL(p,s))`, and `TINYINT` range refusals mention that BOOLEAN travels as TINYINT.
+- Checking long malformed number text took quadratic time (39 s for 100,000 digits).
+
+Saved results and output
+- A one-column CSV row (compact or `--format csv`) whose value was NULL or empty became an empty line,
+  which CSV readers skip as no row at all.
+- `result show` cut values silently in the row and `--path` views (a DECIMAL `123.4500` shown as
+  `123.4`, a DATE as `2026`); every view now says on stderr which cells it did not show exactly, and an
+  `--offset` past the end of a value is reported too.
+- `result search` reported offsets in UTF-16 units that `result show --offset` misread, so previews
+  came back empty after emoji; it also missed number and boolean cells. Offsets are code points now,
+  matching uses Unicode case folding without shifting them, and every scalar cell is searched.
+- A column aliased `"__proto__"` lost its value in JSON output and in saved results.
+- `--path` resolved inherited members (`/constructor`) and non-canonical array indexes (`/01`, `/1e0`).
+- The summary's `TRUNCATED_CELLS` was counted at 128 characters whatever `--cell-limit` the query used.
+- Compact output showed a line break or tab as a space without counting the cell as compacted, so the
+  exact value was not auto-saved; it is now, and the hint only suggests `--cell-limit` when a cell was
+  cut. When an automatic save fails, the hint says why instead of suggesting `--save`, which would
+  fail the same way.
+- Every `result` command and every saving query parsed every saved manifest (100 saved copies of a
+  2.1 MB result made `result show` take 9.5 s and `result list` 17.5 s); a small summary beside each
+  manifest is read instead. A result saved by an earlier version gets its summary the first time a
+  command reads it, and expires as before.
+- A manifest with bad content (`columns: [null]`, a bad date, bad base64) failed with raw JS errors or
+  printed garbage; it is reported as unreadable. A ref directory without a manifest and a symlinked ref
+  are handled the same way everywhere, and a symlink is never followed.
+- `result export` kept an existing file's mode (0644 stayed 0644), said nothing when the cell was
+  NULL, and printed raw file-system errors; save and store errors now name the path and the step.
+  `--output /dev/stdout` (or `/dev/stderr`), and a file one of them is redirected to, is written
+  through the stream itself, so the redirect's other output is kept.
+- An oversized `--result-ttl-minutes` ran the query and then failed with `Invalid time value`, and
+  `--limit 9007199254740991` failed after connecting with a message about `autoLimit`; both are
+  refused up front, naming the option.
+
+Command line
+- The empty-SQL and read-only checks now run before the `--save`/`--format` checks, so `"" --save`
+  says the statement is empty and a write under `--read-only --save` is refused as a write. SQL of
+  nothing but `;` and comments is empty, not destructive.
+- Under `--read-only`, a `WITH` statement whose CTE list does not parse got the write-backup planner's
+  "WITH write refused"; it now gets a read-only reason of its own.
+- `columns` and `count` sent a blank schema or table name (`" .T"`, `"S. "`) to HANA, and did not
+  accept the SQL-quoted `"S"."T"` form.
+- SQL starting with a `--` comment got the bare `unknown option` error; it now points at the `--`
+  separator. A refused destructive statement names `--allow-destructive` on a second line (not when
+  the flag cannot help, as for two statements or an unclosed parenthesis), and a failed pre-write
+  backup says the write did not run.
+- The row-limit note named the cap and now also mentions `--no-auto-limit`.
+- Explicit selectors are echoed with trimmed parts and a lower-case region, an app name starting with
+  `-` is refused instead of reaching `cf env` as an option, a bare name that differs from the app's
+  only in case names the app Cloud Foundry reports instead of suggesting a retry, and a failed bare
+  `cf env` quotes what cf said. A missing `cf` CLI is reported as such, not as a missing target.
+
+Hints, catalog and suggestions
+- The insufficient-privilege hint compared unquoted names as written, so lower-case SQL got
+  "none uses schema sales_data" instead of the binding to retry with; it also took the schema of the
+  last table in the statement. Names are folded as HANA folds them, and every table the statement
+  reads or writes counts, `UPSERT`/`REPLACE` targets and `MERGE ... USING` sources included.
+- With `--role hdi` on the binding's own schema, the hint said to leave out `--role hdi` and then to try
+  another app; it gives only the role advice now.
+- An empty `tables` or `columns` listing of a schema another binding of the app uses now names that
+  binding. Unknown `--binding` names and indexes list `index name (schema S)` and suggest a name that
+  differs only in case or spaces.
+- `columns` listed nothing for a synonym, which is how HDI containers reach each other's tables; it
+  lists the columns of the object the synonym stands for and names it. Suggestions include synonyms,
+  `count` gives suggestions too, column suggestions look at every table the statement names (aliases
+  included), and names that only share a long prefix are no longer suggested.
+- A syntax error that HANA reports at the `LIMIT` the automatic row cap appended now says so; a padded
+  schema name gets a hint.
+
+Write backups
+- A `--` comment before `SET`, `WHERE` or a MERGE clause swallowed the rest of the pre-image, turning
+  it into a whole-table copy or a SELECT HANA could not run. Pre-images are now built so no comment
+  can, every one is checked offline (balanced parentheses, one value per placeholder), and MERGE
+  parameters line up when `WHEN NOT MATCHED` comes first.
+- A WITH-prefixed write's pre-image dropped the CTE list, so a table named like a CTE would have been
+  backed up instead; the CTE list is kept, and a CTE named like the target is refused. `UPDATE ...
+  FROM` copies the whole target, since its `WHERE` refers to the joined tables.
+- Backup file names could collide within a millisecond, and files were overwritten silently; names are
+  unique and files are created exclusively. The CLI printed the month directory instead of the backup
+  file, and the metadata lacked the schema, binding, host and statements needed for a restore; a
+  `bigint` parameter made writing the metadata fail after the pre-image was read.
+- A write preceded by a `;` (`; DELETE FROM T WHERE ID = 1`, which needs `--allow-destructive`) ran
+  without a backup; it is backed up like its bare form.
+
+SSH tunnel fallback
+- A slow login on a reachable host (the driver's fixed 5 s wait for its first reply) was taken for an
+  unreachable host, so cf-hana opened SSH sessions into unrelated apps; that wait now gets the
+  connect timeout and is not taken for an unreachable host (a direct attempt that runs out of its 15 s
+  cap in `auto` mode still is).
+- A fresh tunnel was thrown away when the caller's `--timeout` was shorter than a tunnelled login, and
+  other apps were then SSHed; a cached half-dead tunnel with a short timeout blocked a healthy direct
+  path and was never retired. Under a shortened timeout a tunnel is now asked for a TLS handshake:
+  one that answers is kept and named in the timeout error, one that does not is stopped, and the run
+  carries on directly or through a fresh tunnel.
+- A tunnel record that was valid JSON but not a record (another cf-hana version's) blocked tunnelling
+  to that host for good; it is taken over after two seconds. The exhaustion error lists only the apps
+  a forward was started through, and says so when none was tried.
+- A forward that had already exited could still be signalled by its pid, which may by then belong to
+  another process, and a fresh tunnel discarded after a long connect attempt was signalled without a
+  check; neither happens now.
+
+API and driver
+- Nothing bounded the wait for a pooled connection (`pool.max: NaN` queued forever, and
+  `client.query()` inside `client.transaction()` on one connection waited for itself); the wait is
+  bounded by the new `pool.acquireTimeoutMs`, the call's `timeoutMs` or `queryTimeoutMs`. A caller
+  queued behind an open that failed waited out that whole bound; it is served at once now.
+- Re-bundling an application that uses the library crashed at import; the version is read lazily and
+  recorded as `unknown` when the package's own `package.json` is not there.
+- `SET SCHEMA` after login ran outside the connect timeout, so a server that stalled there hung the
+  connect forever; login and `SET SCHEMA` now share the connect deadline.
+- `selectFrom`, `insertInto`, `update`, `deleteFrom` and statements run inside `transaction()` were
+  missing from the SQL history.
+- A connection lost before a statement started was reported as failing "before the statement
+  finished"; it now says "before the statement's result arrived". The `autoLimit` refusal states the
+  accepted range.
+
+### Changed
+
+- `--read-only`, `--allow-destructive`, `--timeout` and `--refresh-tunnel` help say what they cover;
+  `--timeout` bounds the connect and each statement, not the whole command.
+- `json` output is no longer called lossless: `TIMESTAMP` values carry milliseconds, the precision the
+  driver reads.
+- The README documents error codes, value types, the API's option checks and history coverage.
+
+### Known limitations
+
+- HANA accepts `24:00:00` as a time (and rolls a timestamp to the next day), but the parameter check
+  refuses it; pass `00:00:00` (of the next day) instead.
+- Outside `--read-only`, `SELECT {call P()} ...` is not refused, although a bare `{call P()}` needs
+  `--allow-destructive`.
+- The pre-write backup is a separate statement read just before the write, not in one transaction
+  with it, and an `UPSERT ... VALUES` without `WHERE` backs up the whole table. The DDL, privilege
+  and unchecked statements that need `--allow-destructive` (`DROP`, `CALL`, `DO`, `IMPORT`, ...) are
+  not backed up at all; an unscoped `UPDATE`/`DELETE` is, as a whole-table copy.
+- At the default timeout, a half-dead cached tunnel still costs the full connect timeout.
+- HANA error messages and column names with characters outside the Basic Multilingual Plane (emoji)
+  come back garbled, because the driver decodes them as UTF-8; only cell values are re-encoded.
+- CSV records are separated by CRLF; strip the `\r` before reading lines in a shell loop. The package
+  is ESM only, and unknown API option keys are ignored.
 
 ## 0.9.0
 
@@ -38,8 +282,9 @@ HANA Cloud 4.00 database (read-only), and was reproduced before it was fixed.
   a routine-definition chain that also runs a `DO` block, now need `--allow-destructive`, like `CALL`.
 - An interrupted run (Ctrl-C, a tool timeout) no longer leaves a temporary CF_HOME holding live CF
   access and refresh tokens, a tunnel log directory, or a `cf ssh` forward that was not yet recorded.
-  They are removed or stopped when the process exits, and on SIGINT, SIGTERM or SIGHUP unless the host
-  program handles that signal itself, in which case the signal is then raised again.
+  They are removed or stopped when the process exits, and on SIGINT, SIGTERM or SIGHUP, after which
+  the signal is raised again so the exit code reflects it. A host program that handles that signal
+  itself keeps control of the shutdown; the cleanup then runs when the process exits.
 - The SSH tunnel process no longer inherits `SAP_EMAIL` and `SAP_PASSWORD`.
 - A recorded tunnel pid is signalled only while its command line (from `/proc`, `ps`, or
   Win32_Process on Windows) still is that tunnel's `cf ssh ... -L <port>:...`. Tunnel records survive

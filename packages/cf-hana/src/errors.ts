@@ -95,11 +95,23 @@ export class ReadOnlyViolationError extends CfHanaError {
   }
 }
 
+export interface DestructiveStatementErrorOptions extends CfHanaErrorOptions {
+  /** False when allowing destructive statements would not lift the refusal; true when unset. */
+  readonly overridable?: boolean;
+}
+
 /** A destructive statement was blocked because it was not explicitly allowed. */
 export class DestructiveStatementError extends CfHanaError {
-  constructor(message: string, options?: CfHanaErrorOptions) {
+  /**
+   * Whether `allowDestructive` / `--allow-destructive` would let the statement
+   * run. It would not for more than one statement or an unclosed parenthesis.
+   */
+  readonly overridable: boolean;
+
+  constructor(message: string, options?: DestructiveStatementErrorOptions) {
     super("DESTRUCTIVE_BLOCKED", message, options);
     this.name = "DestructiveStatementError";
+    this.overridable = options?.overridable ?? true;
   }
 }
 

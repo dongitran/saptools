@@ -85,6 +85,25 @@ describe("shapeArrayRows", () => {
     expect(JSON.stringify(row)).toBe('{"__proto__":1}');
   });
 
+  it("keeps every column named like an Object.prototype member as an own property, a Buffer included", () => {
+    const shaped = shapeArrayRows(
+      [
+        { name: "__proto__", typeName: "BLOB" },
+        { name: "constructor", typeName: "NVARCHAR" },
+        { name: "hasOwnProperty", typeName: "INTEGER" },
+      ],
+      [[Buffer.from([1]), "c", 2]],
+    );
+    const [row] = shaped.rows;
+
+    // Assigned rather than defined, the Buffer would have become the row's prototype.
+    expect(Object.getPrototypeOf(row)).toBe(Object.prototype);
+    expect(Object.keys(row ?? {})).toEqual(["__proto__", "constructor", "hasOwnProperty"]);
+    expect(Object.getOwnPropertyDescriptor(row, "__proto__")?.value).toEqual(Buffer.from([1]));
+    expect(Object.getOwnPropertyDescriptor(row, "constructor")?.value).toBe("c");
+    expect(Object.getOwnPropertyDescriptor(row, "hasOwnProperty")?.value).toBe(2);
+  });
+
   it("re-encodes CESU-8 text LOB bytes as UTF-8 so characters outside the BMP survive", () => {
     const cesu8 = Buffer.concat([
       Buffer.from("xin chào ", "utf8"),
