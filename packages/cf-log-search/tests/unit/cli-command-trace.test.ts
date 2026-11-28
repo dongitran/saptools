@@ -174,6 +174,45 @@ describe("trace command", () => {
     errSpy.mockRestore();
   });
 
+  it("--with-span still joins through the RTR row when the oldest-first row cap left it out", async () => {
+    // The router logs a request when it ends, so its row is usually the newest sharing the id —
+    // the first to fall past an oldest-first cap.
+    vi.resetModules();
+    const searchCalls: { index: string; body: Record<string, unknown> }[] = [];
+    vi.doMock("../../src/cli/client-bootstrap.js", () => ({
+      withOpenSearchClient: vi.fn(async (_opts: unknown, work: (client: unknown) => Promise<void>) => {
+        await work({
+          search: vi.fn(async (index: string, body: Record<string, unknown>) => {
+            searchCalls.push({ index, body });
+            if (index === "otel-v1-apm-span-*") {
+              return { totalHits: 1, hits: [{ _id: "span-1", _source: { traceId: "deaddeaddeaddeaddeaddeaddeaddead", spanId: "beefbeefbeefbeef", startTime: "2026-09-12T06:00:00.100Z" } }] };
+            }
+            if (JSON.stringify(body["query"]).includes('"source_type.keyword":"RTR"')) {
+              return { totalHits: 1, hits: [fakeLogHit("rtr-late", "RTR", { trace_id: "deaddeaddeaddeaddeaddeaddeaddead" })] };
+            }
+            return { totalHits: 61, hits: [fakeLogHit("app-1", "APP/PROC/WEB")] };
+          }),
+        });
+      }),
+    }));
+    const { registerTraceCommand } = await import("../../src/cli/commands/trace.js");
+    const program = new Command();
+    registerTraceCommand(program);
+    const logSpy = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+    const errSpy = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+
+    await program.parseAsync(["node", "cf-log-search", "trace", "11111111-1111-4111-8111-111111111111", "--with-span", "--format", "json"]);
+
+    const rtrLookup = searchCalls.find((call) => call.index === "logs-cfsyslog-*" && JSON.stringify(call.body["query"]).includes('"source_type.keyword":"RTR"'));
+    expect(rtrLookup?.body["query"]).toEqual({
+      bool: { filter: [{ term: { "vcap_request_id.keyword": "11111111-1111-4111-8111-111111111111" } }, { term: { "source_type.keyword": "RTR" } }] },
+    });
+    expect(searchCalls.find((call) => call.index === "otel-v1-apm-span-*")?.body["query"]).toEqual({ term: { traceId: "deaddeaddeaddeaddeaddeaddeaddead" } });
+    expect(errSpy.mock.calls.map((call) => String(call[0])).join("")).not.toMatch(/nothing to join on/);
+    logSpy.mockRestore();
+    errSpy.mockRestore();
+  });
+
   it("prints no truncation notice when every matching log row and span was returned", async () => {
     vi.resetModules();
     vi.doMock("../../src/cli/client-bootstrap.js", () => ({

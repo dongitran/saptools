@@ -2,7 +2,7 @@ import type { Command } from "commander";
 
 import { DEFAULT_INDEX_PATTERN } from "../../config.js";
 import { CfLogSearchError } from "../../errors.js";
-import { buildRtrFilterClauses, routeTermsSource } from "../../rtr-analytics.js";
+import { buildRtrFilterClauses, routeTermsSource, withRouteScriptHint } from "../../rtr-analytics.js";
 import { withOpenSearchClient } from "../client-bootstrap.js";
 import type { LatencyOpts } from "../commandTypes.js";
 import { emitRows, parseFormat, parseNonNegativeIntOption } from "../output.js";
@@ -35,7 +35,7 @@ interface LatencyRow {
   readonly DOC_COUNT: number;
 }
 
-/** Percentiles are t-digest estimates; 0.1 ms matches the precision `search` already shows router latencies with, in every output format. */
+/** Percentiles are t-digest estimates, so digits past 0.1 ms are noise; 0.1 ms is also what the RTR row summary in `search`'s message column shows. */
 function readPercentile(values: Record<string, unknown>, key: string): number | null {
   const value = values[key];
   return typeof value === "number" ? Math.round(value * 10) / 10 : null;
@@ -76,11 +76,14 @@ async function runLatency(opts: LatencyOpts): Promise<void> {
       ...(opts.until === undefined ? {} : { until: opts.until }),
     });
     const size = opts.limit === 0 ? ALL_BUCKETS_TERMS_SIZE : Math.min(opts.limit, ALL_BUCKETS_TERMS_SIZE);
-    const response = await client.search(DEFAULT_INDEX_PATTERN, {
-      size: 0,
-      query: { bool: { filter: clauses } },
-      aggs: { by_bucket: { terms: { ...bucketSource(opts), size }, aggs: { latency_percentiles: { percentiles: { field: "response_time_ms", percents: PERCENTS } } } } },
-    });
+    const usesRouteScript = opts.by === "route" && !opts.withQueryString;
+    const response = await withRouteScriptHint(usesRouteScript, async () =>
+      await client.search(DEFAULT_INDEX_PATTERN, {
+        size: 0,
+        query: { bool: { filter: clauses } },
+        aggs: { by_bucket: { terms: { ...bucketSource(opts), size }, aggs: { latency_percentiles: { percentiles: { field: "response_time_ms", percents: PERCENTS } } } } },
+      }),
+    );
     const rows = parseLatencyBuckets(response.aggregations);
     await emitRows({ command: "latency", format, save: opts.save, rows: rows as unknown as Record<string, unknown>[] });
   });

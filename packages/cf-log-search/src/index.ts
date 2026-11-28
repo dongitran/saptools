@@ -6,5 +6,5 @@ export type { CuratedField } from "./curated-fields.js";
 export { CURATED_FIELDS } from "./curated-fields.js";
 export type { AggregationBucket } from "./aggregations.js";
 export { extractBuckets } from "./aggregations.js";
-export type { NewestHitsOptions, PitPage } from "./pit-pagination.js";
-export { fetchNewestHits, pitSearchAll } from "./pit-pagination.js";
+export type { PitPage } from "./pit-pagination.js";
+export { pitSearchAll } from "./pit-pagination.js";

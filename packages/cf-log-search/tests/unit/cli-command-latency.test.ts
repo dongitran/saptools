@@ -98,6 +98,23 @@ describe("latency command", () => {
     logSpy.mockRestore();
   });
 
+  it("--by route points a timeout of the route script at a narrower window or --with-query-string", async () => {
+    searchMock.mockRejectedValueOnce(new Error("OpenSearch request to logs-cfsyslog-*/_search timed out after 60000ms."));
+    const program = new Command();
+    registerLatencyCommand(program);
+
+    await expect(program.parseAsync(["node", "cf-log-search", "latency", "--by", "route", "--format", "json"])).rejects.toThrow(/timed out.*--since.*--with-query-string/);
+  });
+
+  it("--by app adds no script hint, since no script runs", async () => {
+    const failure = new Error("OpenSearch request to logs-cfsyslog-*/_search timed out after 60000ms.");
+    searchMock.mockRejectedValueOnce(failure);
+    const program = new Command();
+    registerLatencyCommand(program);
+
+    await expect(program.parseAsync(["node", "cf-log-search", "latency", "--format", "json"])).rejects.toBe(failure);
+  });
+
   it("rejects --with-query-string without --by route before any network call", async () => {
     const program = new Command();
     registerLatencyCommand(program);

@@ -1,7 +1,7 @@
 export interface CuratedField {
   readonly field: string;
   readonly type: string;
-  readonly appliesTo: "all" | "RTR only" | "APP-log only";
+  readonly appliesTo: "all" | "all but RTR" | "RTR only" | "APP-log only";
   readonly notes: string;
 }
 
@@ -14,7 +14,7 @@ export const CURATED_FIELDS: readonly CuratedField[] = [
   { field: "organization_name", type: "text (+.keyword)", appliesTo: "all", notes: "" },
   { field: "level", type: "text (+.keyword)", appliesTo: "APP-log only", notes: "RTR rows carry no level field at all" },
   { field: "logger", type: "text (+.keyword)", appliesTo: "APP-log only", notes: "filter with --logger; --exclude-logger drops a chatty logger that drowns out the rest of a level" },
-  { field: "msg", type: "text (+.keyword)", appliesTo: "APP-log only", notes: "the only full-text-searchable field — --query requires every word, --exclude-query drops matches; RTR rows have no msg field at all, already fully decomposed into method/request/response_status/etc." },
+  { field: "msg", type: "text (+.keyword)", appliesTo: "all but RTR", notes: "the only full-text-searchable field, on application and platform (CELL/STG/API/...) rows alike — --query requires every word, --exclude-query drops matches; RTR rows have no msg field at all, already fully decomposed into method/request/response_status/etc." },
   { field: "correlation_id", type: "text (+.keyword)", appliesTo: "all", notes: "coarse: one value spans many requests and many OTel traces, not a per-hop id" },
   { field: "vcap_request_id", type: "text (+.keyword)", appliesTo: "all", notes: "the per-hop join key — use as the input to the trace command; --with-span joins to spans via the matched RTR row's own traceId, not this field as a span attribute (tried and abandoned, see the design doc)" },
   { field: "trace_id", type: "text (+.keyword)", appliesTo: "all", notes: "the REAL OTel trace id only when source_type=RTR (mirrors w3c_trace-id); on every other row it is unreliable — a live sample found ~58% were a de-hyphenated correlation_id and ~42% were a real trace id anyway, with no way to tell which from the document alone — never read this field directly, always call resolveTraceId()" },

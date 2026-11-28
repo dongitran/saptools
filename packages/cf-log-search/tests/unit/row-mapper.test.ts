@@ -127,6 +127,30 @@ describe("LOG_ROW_SOURCE_FIELDS", () => {
     return Object.fromEntries(Object.entries(source).filter(([key]) => LOG_ROW_SOURCE_FIELDS.includes(key)));
   }
 
+  it("names exactly the fields the row mapper reads, for router and application rows alike", () => {
+    // Records every key mapHitToLogRow looks up, so a mapper change that starts reading a field the
+    // list omits (search would then print "" for it) — or a list entry nothing reads — fails here.
+    const read = new Set<string>();
+    function recordingSource(sourceType: string): Record<string, unknown> {
+      return new Proxy<Record<string, unknown>>(
+        {},
+        {
+          get: (_target, key) => {
+            if (typeof key === "string") {
+              read.add(key);
+            }
+            return key === "source_type" ? sourceType : undefined;
+          },
+        },
+      );
+    }
+
+    mapHitToLogRow({ id: "r", source: recordingSource("RTR") });
+    mapHitToLogRow({ id: "a", source: recordingSource("APP/PROC/WEB") });
+
+    expect([...read].sort()).toEqual([...LOG_ROW_SOURCE_FIELDS].sort());
+  });
+
   // `search` asks OpenSearch for only these `_source` fields, so a field the mapper reads but this
   // list omits would silently map to "" on every row. Real documents carry dozens of fields; the extra
   // ones below (instance_id, x_forwarded_for, ...) must not be needed.

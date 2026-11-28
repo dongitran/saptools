@@ -100,6 +100,27 @@ function spanToOutputRow(span: SpanSummary): Record<string, unknown> {
   };
 }
 
+/**
+ * The trace id to join spans on: an RTR row's among the rows shown or, when
+ * the oldest-first row cap cut some rows off, the RTR row's looked up
+ * directly — the router logs a request when it ends, so its row is usually
+ * the newest sharing the id and the first one past the cap.
+ */
+async function findJoinTraceId(client: OpenSearchClient, vcapRequestId: string, logRows: readonly LogRow[], totalHits: number): Promise<string | undefined> {
+  const shown = logRows.find((row) => row.traceId.length > 0);
+  if (shown !== undefined || totalHits <= logRows.length) {
+    return shown?.traceId;
+  }
+  const response = await client.search(DEFAULT_INDEX_PATTERN, {
+    size: 1,
+    query: { bool: { filter: [{ term: { "vcap_request_id.keyword": vcapRequestId } }, { term: { "source_type.keyword": "RTR" } }] } },
+    sort: [{ "@timestamp": "desc" }],
+  });
+  const hit = response.hits[0];
+  const traceId = hit === undefined ? "" : mapHitToLogRow({ id: hit._id, source: hit._source }).traceId;
+  return traceId.length > 0 ? traceId : undefined;
+}
+
 async function runTrace(vcapRequestId: string, opts: TraceOpts): Promise<void> {
   const format = parseFormat(opts.format);
   await withOpenSearchClient(opts, async (client) => {
@@ -120,13 +141,13 @@ async function runTrace(vcapRequestId: string, opts: TraceOpts): Promise<void> {
     const outputRows: Record<string, unknown>[] = logRows.map(logRowToOutputRow);
 
     if (opts.withSpan) {
-      const rtrRow = logRows.find((row) => row.traceId.length > 0);
-      if (rtrRow === undefined) {
+      const traceId = await findJoinTraceId(client, vcapRequestId, logRows, logResponse.totalHits);
+      if (traceId === undefined) {
         if (logRows.length > 0) {
           printNotice("no RTR row with a real trace id was found among the matched log rows — --with-span has nothing to join on (only RTR rows carry a usable trace id; see the SKILL.md's trace_id note).");
         }
       } else {
-        await appendCorrelatedSpans(client, rtrRow.traceId, outputRows);
+        await appendCorrelatedSpans(client, traceId, outputRows);
       }
     }
 

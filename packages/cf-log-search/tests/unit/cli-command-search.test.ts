@@ -175,8 +175,54 @@ describe("search command", () => {
   });
 
   it.each([
+    ["--query", "timeout OR refused", /no AND\/OR\/NOT/],
+    ["--query", "refused AND db", /no AND\/OR\/NOT/],
+    ["--query", "NOT found", /no AND\/OR\/NOT/],
+    ["--exclude-query", "health OR ping", /no AND\/OR\/NOT/],
+    ["--query", "conn*", /wildcard/],
+    ["--exclude-query", "*refused", /wildcard/],
+  ])("rejects operator syntax in %s %j, which would otherwise be searched as literal words", async (flag, text, message) => {
+    // A standalone OR is just one more required word and `*` is dropped by the analyzer, so these
+    // used to come back as a silent empty or partial result rather than what was meant.
+    const program = new Command();
+    registerSearchCommand(program);
+    const errorSpy = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    program.exitOverride();
+
+    await expect(program.parseAsync(["node", "cf-log-search", "search", flag, text])).rejects.toThrow(message);
+    expect(rawMock).not.toHaveBeenCalled();
+
+    errorSpy.mockRestore();
+  });
+
+  it.each(["not found", "SELECT * FROM users", "status 403", "deadline 🔥 exceeded", "🔥"])("accepts plain words %j, including a lower-case not, a standalone * and emoji", async (text) => {
+    await runSearch(["--query", text, "--format", "json"]);
+
+    const query = searchBodies()[0]?.["query"] as { bool: { must: unknown[] } };
+    expect(query.bool.must).toEqual([{ match: { msg: { query: text, operator: "and" } } }]);
+  });
+
+  it.each([
+    ["--query", "refused", "--query", "db"],
+    ["--logger", "audit", "--logger", "remote"],
+    ["--app", "a", "--app", "b"],
+    ["--status", "500", "--status", "404"],
+  ])("rejects %s given twice instead of silently keeping only the last value", async (flag, first, again, second) => {
+    const program = new Command();
+    registerSearchCommand(program);
+    const errorSpy = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    program.exitOverride();
+
+    await expect(program.parseAsync(["node", "cf-log-search", "search", flag, first, again, second])).rejects.toThrow(/more than once/);
+    expect(rawMock).not.toHaveBeenCalled();
+
+    errorSpy.mockRestore();
+  });
+
+  it.each([
     ["--query", "???"],
     ["--query", "   "],
+    ["--query", "²³"],
     ["--exclude-query", "..."],
   ])("rejects %s %j, which has no word to match on, before any network call", async (flag, text) => {
     // Text with no letter or digit analyzes to zero tokens: --query would silently match nothing,

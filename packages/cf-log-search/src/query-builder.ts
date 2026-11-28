@@ -111,7 +111,7 @@ export function resolveTimeRange(sinceRaw: string | undefined, untilRaw: string 
  * Every word must appear, in any order. A bare `match` ORs the words and
  * the rows are sorted by time, not score, so any row holding any one word
  * ("to", "the") matched — verified live: a four-word error message matched
- * thousands of times more rows than the ones that contain it.
+ * far more rows than the ones that contain it.
  */
 function messageMatch(text: string): Record<string, unknown> {
   return { match: { msg: { query: text, operator: "and" } } };
@@ -157,10 +157,11 @@ function buildExclusionClauses(filters: LogSearchFilters): Record<string, unknow
  * sub-field matches — verified present with an `ignore_above: 256`
  * `.keyword` multi-field on `app_name`/`space_name`/`level`/`source_type`/
  * `correlation_id`/`vcap_request_id`/`msg` across all 52 backing-index
- * generations, and on `logger` in every generation checked later).
- * Full-text search goes under `bool.must` as an analyzed `match` against
- * `msg` — the one field only APP-log documents carry — and exclusions under
- * `bool.must_not`, which never drops an RTR row for lacking `logger`/`msg`.
+ * generations). Full-text search goes under `bool.must` as an analyzed
+ * `match` against `msg`, which every row type but RTR carries, and
+ * exclusions under `bool.must_not`, which never drops a row for lacking
+ * `logger`/`msg` — so never an RTR row. `logger.keyword` has the same
+ * `ignore_above: 256` multi-field in every generation checked since.
  * `response_status` is a real mapped number on RTR documents, so it is
  * filtered as a numeric `term`, never a string.
  */

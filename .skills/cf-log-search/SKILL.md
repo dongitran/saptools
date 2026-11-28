@@ -33,14 +33,19 @@ If `cf-log-search` is missing, install it from `@saptools/cf-log-search`:
    default; pass `--raw --index <one-concrete-index>` only if you need the real mapping).
 2. `search` is the core command — time-bounded (`--since`/`--until`, default `--since 1h`),
    filterable by `--app`/`--log-space`/`--level`/`--logger`/`--source-type`, full-text `--query`
-   against the message (application-log rows only — router rows have no message field, they are
-   already fully structured), and exact `--vcap-request-id`/`--correlation-id`/`--status` filters.
-   `--query` is plain words, every one of which must appear, in any order: there is no `OR`/`NOT`,
-   quoting or wildcard syntax (`OR` is just another word to match), and a dotted name such as
-   `com.example.Service` or an IP address is a single word, so a fragment of it does not match.
+   against the message (application-log rows and platform rows such as `CELL`/`STG`/`API` carry
+   one; router rows have none, they are already fully structured), and exact
+   `--vcap-request-id`/`--correlation-id`/`--status` filters. Each of these filters takes one
+   value; giving one twice is an error.
+   `--query` is plain words, every one of which must appear, in any order. There is no
+   `AND`/`OR`/`NOT` or `*` wildcard syntax — such input is rejected with an explanation, because
+   `OR` would otherwise just be one more required word — and quotes are ignored. Letters joined by
+   `.`, `:`, `_` or `'` form a single word (`com.example.Service`, `prefix:name`, `snake_case`, an
+   IP address), so search for the whole token: a fragment of it matches nothing.
    `--exclude-logger <name>` and `--exclude-query <text>` (both repeatable) drop a chatty logger or
-   a recurring message; like `--query` they only ever apply to application-log rows, never to
-   router rows.
+   a recurring message. `--exclude-query` drops every row containing all of its words, anywhere and
+   in any order, so pick words distinctive to the message and check what it removes with `count`.
+   The exclusions never remove router rows, which have no logger or message.
 3. `count` answers "how many", without fetching rows — cheap even over a wide time range. It takes
    exactly the same filters as `search`.
 4. Retention is **not fixed** — it shrinks as ingestion volume grows. Do not assume "logs from N
@@ -54,7 +59,8 @@ Every row has a `source_type`. The two overwhelmingly common ones behave very di
 - **`RTR`** (router access log): fully structured — `method`, `path`, `responseStatus` (a real
   number), `responseTimeMs`. **No message field** — `search --query` never matches an RTR row.
 - **`APP/PROC/WEB`** (application stdout/stderr): a free-text `message` plus the common envelope
-  (`level`, `logger`, `appName`, etc.). This is what `--query` full-text search matches.
+  (`level`, `logger`, `appName`, etc.). This is what `--query` full-text search matches — along
+  with the platform rows (`CELL`, `STG`, `API`, ...), which carry a message too.
 
 ## The `traceId` Field — Read This Before Using It
 
@@ -171,8 +177,11 @@ cf-log-search credential clear
 ## Troubleshooting
 
 **`search --query` returns nothing for a message you can see with `cf logs`**: confirm the row is
-an APP-log row, not RTR — RTR rows have no message field at all, so `--query` can never match one.
-Use `--source-type RTR --status <code>`/`--source-type RTR` filters for router rows instead.
+not an RTR row — RTR rows have no message field at all, so `--query` can never match one. Use
+`--source-type RTR --status <code>`/`--source-type RTR` filters for router rows instead. Then
+check that every word you passed appears in the message as a whole word: a word glued to its
+neighbor by `.`, `:`, `_` or `'` only matches as the whole joined token, and one such word is
+enough to make an otherwise right `--query` match nothing.
 
 **A filter you expect to match returns nothing**: check the field is filtered as `.keyword` (exact
 match), not full text — `--app`/`--log-space`/`--level`/`--logger`/`--source-type` all match the

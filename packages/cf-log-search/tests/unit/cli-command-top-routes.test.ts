@@ -48,7 +48,7 @@ describe("top-routes command", () => {
 
   it("groups by request path, not by the raw request with its query string", async () => {
     // `request` is the full request target: grouping on request.keyword directly ranked every OData
-    // $filter/$select variant as its own route (verified live: thousands of distinct values a day).
+    // $filter/$select variant as its own route (verified live: a very large number of distinct values).
     const program = new Command();
     registerTopRoutesCommand(program);
     const logSpy = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
@@ -73,6 +73,32 @@ describe("top-routes command", () => {
     expect(terms?.field).toBe("request.keyword");
     expect(terms?.script).toBeUndefined();
     logSpy.mockRestore();
+  });
+
+  it("points a cluster's script rejection at --with-query-string", async () => {
+    searchMock.mockRejectedValueOnce(new Error('OpenSearch request to logs-cfsyslog-*/_search failed: HTTP 400 {"error":{"reason":"cannot execute [inline] scripts"}}'));
+    const program = new Command();
+    registerTopRoutesCommand(program);
+
+    await expect(program.parseAsync(["node", "cf-log-search", "top-routes", "--format", "json"])).rejects.toThrow(/cannot execute \[inline\] scripts.*--with-query-string/);
+  });
+
+  it("passes any other failure through untouched, so an auth rejection can still be retried", async () => {
+    const rejection = new Error("OpenSearch request to logs-cfsyslog-*/_search failed: HTTP 401 unauthorized");
+    searchMock.mockRejectedValueOnce(rejection);
+    const program = new Command();
+    registerTopRoutesCommand(program);
+
+    await expect(program.parseAsync(["node", "cf-log-search", "top-routes", "--format", "json"])).rejects.toBe(rejection);
+  });
+
+  it("adds no script hint when --with-query-string already avoids the script", async () => {
+    const failure = new Error("OpenSearch request to logs-cfsyslog-*/_search timed out after 60000ms.");
+    searchMock.mockRejectedValueOnce(failure);
+    const program = new Command();
+    registerTopRoutesCommand(program);
+
+    await expect(program.parseAsync(["node", "cf-log-search", "top-routes", "--with-query-string", "--format", "json"])).rejects.toBe(failure);
   });
 
   it("--limit reaches the query body", async () => {

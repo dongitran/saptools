@@ -92,8 +92,10 @@ async function pitPages<TSource>(client: OpenSearchClient, index: string, query:
     let totalHits = 0;
 
     for (;;) {
+      // The last page asks only for what is still needed, never a full page through the proxy.
+      const size = Math.min(options.pageSize, options.maxTotal - hits.length);
       const response = await client.raw("_search", "POST", {
-        size: options.pageSize,
+        size,
         query,
         pit: { id: currentPitId, keep_alive: keepAlive },
         sort: SORT_TIEBREAKER,
@@ -106,15 +108,12 @@ async function pitPages<TSource>(client: OpenSearchClient, index: string, query:
       totalHits = page.total ?? totalHits;
       hits.push(...page.hits);
 
-      // Checked right after appending a page, not only between pages: a page
-      // can itself carry `hits` past `maxTotal` (e.g. pageSize=2, maxTotal=3
-      // — the second full page pushes the running total from 2 to 4), so the
-      // slice below is required, not defensive-only. Reaching `maxTotal`
-      // exactly at the last match is not a truncation.
+      // Reaching `maxTotal` exactly at the last match is not a truncation. The
+      // slice only guards against a server returning more hits than asked for.
       if (hits.length >= options.maxTotal) {
         return { hits: hits.slice(0, options.maxTotal), totalHits, truncated: Math.max(totalHits, hits.length) > options.maxTotal };
       }
-      if (page.rawCount < options.pageSize || page.lastSort === undefined) {
+      if (page.rawCount < size || page.lastSort === undefined) {
         return { hits, totalHits, truncated: hits.length < totalHits };
       }
       searchAfter = page.lastSort;

@@ -121,6 +121,15 @@ describe("pitSearchAll", () => {
     expect(result.truncated).toBe(false);
   });
 
+  it("asks the last page for only the hits still needed, not a full page", async () => {
+    // --limit 501 used to pull a second full 500-hit page through the proxy to keep one of them.
+    const { client, state } = fakeClient([{ ids: ["a", "b"], total: 10 }, { ids: ["c"], total: 10 }]);
+
+    await pitSearchAll(client, "logs-cfsyslog-*", { match_all: {} }, 2, 3);
+
+    expect(state.searchCalls.map((body) => body["size"])).toEqual([2, 1]);
+  });
+
   it("is not truncated when maxTotal is reached exactly at the last matching hit", async () => {
     // `search --limit 4` over exactly 4 matches used to print "showing 4 of 4 matching rows".
     const { client } = fakeClient([{ ids: ["a", "b"], total: 4 }, { ids: ["c", "d"], total: 4 }]);

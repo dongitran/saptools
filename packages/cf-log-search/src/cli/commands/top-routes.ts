@@ -2,7 +2,7 @@ import type { Command } from "commander";
 
 import { extractBuckets } from "../../aggregations.js";
 import { DEFAULT_INDEX_PATTERN } from "../../config.js";
-import { buildRtrFilterClauses, routeTermsSource } from "../../rtr-analytics.js";
+import { buildRtrFilterClauses, routeTermsSource, withRouteScriptHint } from "../../rtr-analytics.js";
 import { withOpenSearchClient } from "../client-bootstrap.js";
 import type { TopRoutesOpts } from "../commandTypes.js";
 import { emitRows, parseFormat, parsePositiveIntOption } from "../output.js";
@@ -19,11 +19,13 @@ async function runTopRoutes(opts: TopRoutesOpts): Promise<void> {
       ...(opts.since === undefined ? {} : { since: opts.since }),
       ...(opts.until === undefined ? {} : { until: opts.until }),
     });
-    const response = await client.search(DEFAULT_INDEX_PATTERN, {
-      size: 0,
-      query: { bool: { filter: clauses } },
-      aggs: { by_route: { terms: { ...routeTermsSource(opts.withQueryString), size: Math.min(opts.limit, MAX_ROUTES_LIMIT) } } },
-    });
+    const response = await withRouteScriptHint(!opts.withQueryString, async () =>
+      await client.search(DEFAULT_INDEX_PATTERN, {
+        size: 0,
+        query: { bool: { filter: clauses } },
+        aggs: { by_route: { terms: { ...routeTermsSource(opts.withQueryString), size: Math.min(opts.limit, MAX_ROUTES_LIMIT) } } },
+      }),
+    );
     const buckets = extractBuckets(response.aggregations, "by_route");
     const rows = buckets.map((bucket) => ({ ROUTE: bucket.key, DOC_COUNT: bucket.docCount }));
     await emitRows({ command: "top-routes", format, save: opts.save, rows });

@@ -1,3 +1,4 @@
+import { CfLogSearchError, errorMessage } from "./errors.js";
 import { resolveTimeRange } from "./query-builder.js";
 
 export interface RtrAnalyticsFilters {
@@ -11,7 +12,7 @@ export interface RtrAnalyticsFilters {
  * cut off. `request` is the raw request target (path and query), so a terms
  * aggregation on `request.keyword` ranks every distinct OData
  * `$filter`/`$select`/`$top` combination as its own route — verified live:
- * thousands of distinct values a day, and one of the busiest endpoints
+ * a very large number of distinct values, and one of the busiest endpoints
  * missing from the top 20 because no single variant of it was frequent
  * enough. `request.keyword` carries no `ignore_above` in any backing-index
  * generation checked, so long OData targets still get a bucket. The script
@@ -35,6 +36,29 @@ export function routeTermsSource(withQueryString: boolean): Record<string, unkno
     return { field: "request.keyword" };
   }
   return { script: { lang: "painless", source: ROUTE_PATH_SCRIPT } };
+}
+
+/**
+ * Runs a route aggregation and, when it used the route-path script, points a
+ * script rejection or a timeout at the ways around it: an instance can
+ * disallow inline scripts, and a very long window costs the script more than
+ * a plain field aggregation. Any other failure — an auth rejection the
+ * client retries on included — passes through untouched.
+ */
+export async function withRouteScriptHint<T>(usesScript: boolean, work: () => Promise<T>): Promise<T> {
+  try {
+    return await work();
+  } catch (error) {
+    const message = errorMessage(error);
+    if (!usesScript || !/script|timed out/i.test(message)) {
+      throw error;
+    }
+    throw new CfLogSearchError(
+      "OPENSEARCH_REQUEST_FAILED",
+      `${message} — grouping routes by request path runs a Painless script on the cluster: narrow --since/--until, or pass --with-query-string to group by the raw request field instead.`,
+      { cause: error },
+    );
+  }
 }
 
 /**
