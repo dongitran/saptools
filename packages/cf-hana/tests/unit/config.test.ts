@@ -1,9 +1,33 @@
+import { readFileSync } from "node:fs";
+
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { DEFAULT_RESULT_TTL_MINUTES, envName, readEnv, readSapCredentials } from "../../src/config.js";
+import {
+  DEFAULT_RESULT_TTL_MINUTES,
+  cliVersion,
+  envName,
+  libraryVersion,
+  readEnv,
+  readSapCredentials,
+} from "../../src/config.js";
 
 afterEach(() => {
   vi.unstubAllEnvs();
+});
+
+function manifestVersion(): unknown {
+  const manifest: unknown = JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8"));
+  return Reflect.get(Object(manifest), "version");
+}
+
+describe("package version", () => {
+  it("reads the CLI version from package.json", () => {
+    expect(cliVersion()).toBe(manifestVersion());
+  });
+
+  it("reads the library version from package.json when it can be found", () => {
+    expect(libraryVersion()).toBe(manifestVersion());
+  });
 });
 
 describe("config", () => {

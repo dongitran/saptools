@@ -1,7 +1,9 @@
-import { describe, expect, it } from "vitest";
+import { EventEmitter } from "node:events";
 
-import { createInterruptCleanup } from "../../src/interrupt-cleanup.js";
-import type { InterruptHooks } from "../../src/interrupt-cleanup.js";
+import { describe, expect, it, vi } from "vitest";
+
+import { createInterruptCleanup, signalHooks } from "../../src/interrupt-cleanup.js";
+import type { InterruptCleanup, InterruptHooks } from "../../src/interrupt-cleanup.js";
 
 interface Recorded {
   readonly hooks: InterruptHooks;
@@ -21,6 +23,7 @@ function recordingHooks(hostListeners = 0): Recorded {
   const killed: number[] = [];
   const raised: string[] = [];
   const detached: string[] = [];
+  const hostHandlers = Array.from({ length: hostListeners }, () => () => undefined);
   return {
     listeners,
     exitListeners,
@@ -29,13 +32,13 @@ function recordingHooks(hostListeners = 0): Recorded {
     raised,
     detached,
     hooks: {
-      on: (signal, listener) => {
+      prepend: (signal, listener) => {
         listeners.set(signal, listener);
       },
       off: (signal) => {
         detached.push(signal);
       },
-      listenerCount: () => hostListeners + 1,
+      listeners: (signal) => [listeners.get(signal), ...hostHandlers],
       onExit: (listener) => {
         exitListeners.push(listener);
       },
@@ -110,6 +113,27 @@ describe("createInterruptCleanup", () => {
     expect(recorded.raised).toEqual([]);
   });
 
+  it("stops tracked processes before it removes tracked directories", () => {
+    const recorded = recordingHooks();
+    const order: string[] = [];
+    const cleanup = createInterruptCleanup({
+      ...recorded.hooks,
+      removeDir: (path) => {
+        order.push(`remove ${path}`);
+      },
+    });
+    cleanup.trackDir("/tmp/saptools-cf-hana-login");
+    cleanup.trackProcess(() => {
+      order.push("stop cf auth");
+    });
+
+    for (const listener of recorded.exitListeners) {
+      listener();
+    }
+
+    expect(order).toEqual(["stop cf auth", "remove /tmp/saptools-cf-hana-login"]);
+  });
+
   it("installs its listeners only once, on first use", () => {
     const recorded = recordingHooks();
     const cleanup = createInterruptCleanup(recorded.hooks);
@@ -120,5 +144,98 @@ describe("createInterruptCleanup", () => {
 
     expect([...recorded.listeners.keys()]).toEqual(["SIGINT", "SIGTERM", "SIGHUP"]);
     expect(recorded.exitListeners).toHaveLength(1);
+  });
+});
+
+describe("signalHooks over a real emitter", () => {
+  interface Effects {
+    readonly removed: string[];
+    readonly raised: string[];
+  }
+
+  function emitterCleanup(emitter: EventEmitter): { readonly cleanup: InterruptCleanup; readonly effects: Effects } {
+    const effects: Effects = { removed: [], raised: [] };
+    const cleanup = createInterruptCleanup(
+      signalHooks(emitter, {
+        onExit: () => undefined,
+        removeDir: (path) => {
+          effects.removed.push(path);
+        },
+        raise: (signal) => {
+          effects.raised.push(signal);
+        },
+      }),
+    );
+    return { cleanup, effects };
+  }
+
+  it("leaves the signal to a host's once handler registered before cf-hana's", () => {
+    const emitter = new EventEmitter();
+    const graceful = vi.fn();
+    emitter.once("SIGINT", graceful);
+    const { cleanup, effects } = emitterCleanup(emitter);
+    cleanup.trackDir("/tmp/saptools-cf-hana-open");
+
+    emitter.emit("SIGINT");
+
+    expect(graceful).toHaveBeenCalledTimes(1);
+    expect(effects.removed).toEqual([]);
+    expect(effects.raised).toEqual([]);
+  });
+
+  it("leaves the signal to a host's once handler registered after cf-hana's", () => {
+    const emitter = new EventEmitter();
+    const { cleanup, effects } = emitterCleanup(emitter);
+    cleanup.trackDir("/tmp/saptools-cf-hana-open");
+    const graceful = vi.fn();
+    emitter.once("SIGTERM", graceful);
+
+    emitter.emit("SIGTERM");
+
+    expect(graceful).toHaveBeenCalledTimes(1);
+    expect(effects.removed).toEqual([]);
+    expect(effects.raised).toEqual([]);
+  });
+
+  it("cleans up and re-raises once the host's once handler has had its signal", () => {
+    const emitter = new EventEmitter();
+    emitter.once("SIGINT", vi.fn());
+    const { cleanup, effects } = emitterCleanup(emitter);
+    cleanup.trackDir("/tmp/saptools-cf-hana-open");
+
+    emitter.emit("SIGINT");
+    emitter.emit("SIGINT");
+
+    expect(effects.removed).toEqual(["/tmp/saptools-cf-hana-open"]);
+    expect(effects.raised).toEqual(["SIGINT"]);
+    expect(emitter.listenerCount("SIGINT")).toBe(0);
+  });
+
+  it("cleans up and re-raises when nothing else listens, as the CLI needs for exit code 128+n", () => {
+    const emitter = new EventEmitter();
+    const { cleanup, effects } = emitterCleanup(emitter);
+    cleanup.trackDir("/tmp/saptools-cf-hana-open");
+
+    emitter.emit("SIGHUP");
+
+    expect(effects.removed).toEqual(["/tmp/saptools-cf-hana-open"]);
+    expect(effects.raised).toEqual(["SIGHUP"]);
+    expect(emitter.listenerCount("SIGHUP")).toBe(0);
+  });
+
+  it("does not take a second copy of cf-hana in the same process for a host listener", () => {
+    const emitter = new EventEmitter();
+    const first = emitterCleanup(emitter);
+    const second = emitterCleanup(emitter);
+    first.cleanup.trackDir("/tmp/saptools-cf-hana-first");
+    second.cleanup.trackDir("/tmp/saptools-cf-hana-second");
+
+    emitter.emit("SIGINT");
+
+    expect([...first.effects.removed, ...second.effects.removed].sort()).toEqual([
+      "/tmp/saptools-cf-hana-first",
+      "/tmp/saptools-cf-hana-second",
+    ]);
+    expect([...first.effects.raised, ...second.effects.raised]).toEqual(["SIGINT", "SIGINT"]);
   });
 });

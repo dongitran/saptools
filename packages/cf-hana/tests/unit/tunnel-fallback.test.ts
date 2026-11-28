@@ -1,6 +1,6 @@
 import { EventEmitter } from "node:events";
 import { writeSync } from "node:fs";
-import { mkdtemp } from "node:fs/promises";
+import { mkdir, mkdtemp, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -13,7 +13,7 @@ import {
 } from "../../src/config.js";
 import { CfHanaError, QueryError } from "../../src/errors.js";
 import * as cacheModule from "../../src/tunnel/cache.js";
-import { claimEstablishing, readTunnelCacheEntry } from "../../src/tunnel/cache.js";
+import { claimEstablishing, readTunnelCacheEntry, tunnelCacheKey } from "../../src/tunnel/cache.js";
 import type { TunnelCacheOptions } from "../../src/tunnel/cache.js";
 import { connectWithTunnelFallback } from "../../src/tunnel/fallback.js";
 import type { TunnelFallbackConfig, TunnelFallbackOverrides } from "../../src/tunnel/fallback.js";
@@ -86,6 +86,8 @@ function successOverrides(root: string, pid = 4242, port = 39100): TunnelFallbac
       spawnProcess,
       probePort: () => Promise.resolve(true),
       allocatePort: () => Promise.resolve(port),
+      // A discarded fake tunnel must never signal whatever real process has its pid.
+      killProcess: () => undefined,
     },
   };
 }
@@ -210,7 +212,7 @@ describe("connectWithTunnelFallback: direct path (auto mode)", () => {
       process: successOverrides(root, 5555, 39200).process ?? {},
     });
 
-    expect(isTunnelProcess).toHaveBeenCalledWith(4242, 39100);
+    expect(isTunnelProcess).toHaveBeenCalledWith(4242, 39100, config.host);
     expect(killProcess).toHaveBeenCalledWith(4242);
     expect(killProcess).not.toHaveBeenCalledWith(5555);
   });
@@ -629,29 +631,254 @@ describe("connectWithTunnelFallback: shortened direct timeout", () => {
   });
 });
 
+interface TunnelProbeCall {
+  readonly localPort: number;
+  readonly servername: string;
+  readonly certificate: string;
+  readonly timeoutMs: number;
+}
+
+function tunnelProbeRecorder(answers: boolean): {
+  readonly probe: NonNullable<TunnelFallbackOverrides["tunnelReachability"]>;
+  readonly calls: TunnelProbeCall[];
+} {
+  const calls: TunnelProbeCall[] = [];
+  return {
+    probe: (localPort, servername, certificate, timeoutMs) => {
+      calls.push({ localPort, servername, certificate, timeoutMs });
+      return Promise.resolve(answers);
+    },
+    calls,
+  };
+}
+
+function shortTimeout(ms: number): CfHanaError {
+  return new CfHanaError("TIMEOUT", `HANA connection timed out after ${String(ms)}ms`);
+}
+
 describe("connectWithTunnelFallback: cached tunnel and a shortened timeout", () => {
-  it("keeps a cached tunnel when only the caller's shortened timeout ran out through it", async () => {
+  async function primedCache(driver: FakeHanaDriver, root: string, config: TunnelFallbackConfig): Promise<void> {
+    driver.connectErrors.push(connectivityError()); // priming call's direct attempt fails
+    await connectWithTunnelFallback(driver, config, successOverrides(root, 4242, 39100));
+  }
+
+  it("keeps a cached tunnel that still answers, and names it with --timeout and --refresh-tunnel", async () => {
     const driver = new FakeHanaDriver();
     const root = await tempRoot();
     const config = ambientConfig();
-    driver.connectErrors.push(connectivityError()); // priming call's direct attempt fails
-    await connectWithTunnelFallback(driver, config, successOverrides(root, 4242, 39100));
-
-    const timeout = new CfHanaError("TIMEOUT", "HANA connection timed out after 300ms");
+    await primedCache(driver, root, config);
+    const timeout = shortTimeout(300);
     driver.connectErrors.push(timeout); // reuse through 39100 runs out of the shortened timeout
     const killProcess = vi.fn();
-    await expect(
-      connectWithTunnelFallback(driver, { ...config, connectTimeoutMs: 300 }, {
-        cache: cacheOverrides(root, { killProcess, isTunnelProcess: () => true }),
-        process: successOverrides(root, 5555, 39200).process ?? {},
-      }),
-    ).rejects.toBe(timeout);
+    const tunnelProbe = tunnelProbeRecorder(true);
 
+    const error: unknown = await connectWithTunnelFallback(driver, { ...config, connectTimeoutMs: 300 }, {
+      cache: cacheOverrides(root, { killProcess, isTunnelProcess: () => true }),
+      process: successOverrides(root, 5555, 39200).process ?? {},
+      tunnelReachability: tunnelProbe.probe,
+    }).catch((caught: unknown) => caught);
+
+    expect(error).toBeInstanceOf(CfHanaError);
+    expect(error).toMatchObject({
+      code: "TIMEOUT",
+      cause: timeout,
+      message:
+        "HANA connection timed out after 300ms through the cached SSH tunnel via app-demo (127.0.0.1:39100). " +
+        "The tunnel still completes a TLS handshake with the host, so the timeout ran out during connection " +
+        "setup: raise --timeout, or pass --refresh-tunnel to replace the tunnel.",
+    });
+    expect(tunnelProbe.calls).toEqual([
+      { localPort: 39100, servername: config.host, certificate: config.certificate, timeoutMs: 5_000 },
+    ]);
     expect(killProcess).not.toHaveBeenCalled();
+    expect(driver.connectCalls).toHaveLength(3); // priming direct + tunnel, then the reuse alone
     await expect(readTunnelCacheEntry(config.host, cacheOverrides(root))).resolves.toMatchObject({
       localPort: 39100,
       pid: 4242,
     });
+  });
+
+  it("retires a cached tunnel that no longer answers and connects directly in auto mode", async () => {
+    const driver = new FakeHanaDriver();
+    const root = await tempRoot();
+    const config = ambientConfig();
+    await primedCache(driver, root, config);
+    driver.connectErrors.push(shortTimeout(5000)); // the reuse hangs; the direct attempt then succeeds
+    const killProcess = vi.fn();
+    const isTunnelProcess = vi.fn(() => true);
+    const { spawnProcess, calls: spawnCalls } = fakeSpawnProcess(new FakeChild(5555));
+
+    const connection = await connectWithTunnelFallback(driver, { ...config, connectTimeoutMs: 5000 }, {
+      cache: cacheOverrides(root, { killProcess, isTunnelProcess }),
+      process: { spawnProcess },
+      tunnelReachability: tunnelProbeRecorder(false).probe,
+    });
+
+    expect(connection).toBeDefined();
+    expect(isTunnelProcess).toHaveBeenCalledWith(4242, 39100, config.host);
+    expect(killProcess).toHaveBeenCalledWith(4242);
+    expect(driver.connectCalls.slice(2)).toEqual([
+      expect.objectContaining({ host: "127.0.0.1", port: 39100 }),
+      expect.objectContaining({ host: config.host, port: config.port, connectTimeoutMs: 5000 }),
+    ]);
+    expect(spawnCalls).toEqual([]);
+    await expect(readTunnelCacheEntry(config.host, cacheOverrides(root))).resolves.toBeUndefined();
+  });
+
+  it("retires a cached tunnel that no longer answers and opens a fresh one with --tunnel", async () => {
+    const driver = new FakeHanaDriver();
+    const root = await tempRoot();
+    const config = ambientConfig();
+    await primedCache(driver, root, config);
+    driver.connectErrors.push(shortTimeout(5000)); // the reuse hangs; the fresh tunnel then works
+    const killProcess = vi.fn();
+
+    const connection = await connectWithTunnelFallback(
+      driver,
+      { ...config, tunnelMode: "always", connectTimeoutMs: 5000 },
+      {
+        ...successOverrides(root, 5555, 39200),
+        cache: cacheOverrides(root, { killProcess, isTunnelProcess: () => true }),
+        tunnelReachability: tunnelProbeRecorder(false).probe,
+      },
+    );
+
+    expect(connection).toBeDefined();
+    expect(killProcess).toHaveBeenCalledWith(4242);
+    expect(driver.connectCalls.slice(2)).toEqual([
+      expect.objectContaining({ host: "127.0.0.1", port: 39100 }),
+      expect.objectContaining({ host: "127.0.0.1", port: 39200 }),
+    ]);
+    await expect(readTunnelCacheEntry(config.host, cacheOverrides(root))).resolves.toMatchObject({
+      localPort: 39200,
+      pid: 5555,
+    });
+  });
+
+  it("asks a cached tunnel with a real TLS handshake by default", async () => {
+    const driver = new FakeHanaDriver();
+    const root = await tempRoot();
+    const config = ambientConfig();
+    const closedPort = await allocateLocalPort();
+    driver.connectErrors.push(connectivityError()); // priming call's direct attempt fails
+    await connectWithTunnelFallback(driver, config, successOverrides(root, 4242, closedPort));
+    driver.connectErrors.push(shortTimeout(5000));
+
+    const connection = await connectWithTunnelFallback(driver, { ...config, connectTimeoutMs: 5000 }, {
+      cache: cacheOverrides(root),
+    });
+
+    expect(connection).toBeDefined();
+    expect(driver.connectCalls.at(-1)).toMatchObject({ host: config.host, port: config.port });
+    await expect(readTunnelCacheEntry(config.host, cacheOverrides(root))).resolves.toBeUndefined();
+  });
+});
+
+describe("connectWithTunnelFallback: a new tunnel and a shortened timeout", () => {
+  it("keeps a new tunnel that answers, rethrows the timeout and tries no other app", async () => {
+    const driver = new FakeHanaDriver();
+    const timeout = shortTimeout(300);
+    driver.connectErrors.push(timeout); // the connection through the fresh tunnel runs out
+    const root = await tempRoot();
+    const killProcess = vi.fn();
+    const { spawnProcess, calls: spawnCalls } = fakeSpawnProcess(new FakeChild(4242));
+    const tunnelProbe = tunnelProbeRecorder(true);
+    const config = ambientConfig({ tunnelMode: "always", connectTimeoutMs: 300 });
+
+    const error: unknown = await connectWithTunnelFallback(driver, config, {
+      cache: cacheOverrides(root, { killProcess }),
+      process: {
+        spawnProcess,
+        probePort: () => Promise.resolve(true),
+        allocatePort: () => Promise.resolve(39100),
+        killProcess,
+      },
+      tunnelReachability: tunnelProbe.probe,
+    }).catch((caught: unknown) => caught);
+
+    expect(error).toBeInstanceOf(CfHanaError);
+    expect(error).toMatchObject({
+      code: "TIMEOUT",
+      cause: timeout,
+      message:
+        "HANA connection timed out after 300ms through a new SSH tunnel via app-demo (127.0.0.1:39100). " +
+        "The tunnel completes a TLS handshake with the host, so the timeout ran out during connection " +
+        "setup: raise --timeout. The tunnel is kept for the next run.",
+    });
+    expect(tunnelProbe.calls).toEqual([
+      { localPort: 39100, servername: config.host, certificate: config.certificate, timeoutMs: 5_000 },
+    ]);
+    expect(spawnCalls).toHaveLength(1);
+    expect(cf.cfAppsDirect).not.toHaveBeenCalled();
+    expect(killProcess).not.toHaveBeenCalled();
+    await expect(readTunnelCacheEntry(config.host, cacheOverrides(root))).resolves.toMatchObject({
+      status: "ready",
+      app: "app-demo",
+      localPort: 39100,
+      pid: 4242,
+    });
+  });
+
+  it("stops at the first answering tunnel in auto mode too, after a direct timeout", async () => {
+    const driver = new FakeHanaDriver();
+    driver.connectErrors.push(shortTimeout(300), shortTimeout(300)); // direct, then through the tunnel
+    const root = await tempRoot();
+    const { spawnProcess, calls: spawnCalls } = fakeSpawnProcess(new FakeChild(4242));
+
+    const error: unknown = await connectWithTunnelFallback(driver, ambientConfig({ connectTimeoutMs: 300 }), {
+      cache: cacheOverrides(root),
+      process: { spawnProcess, probePort: () => Promise.resolve(true), allocatePort: () => Promise.resolve(39100) },
+      reachability: () => Promise.resolve(false),
+      tunnelReachability: tunnelProbeRecorder(true).probe,
+    }).catch((caught: unknown) => caught);
+
+    expect(error).toMatchObject({ code: "TIMEOUT", message: expect.stringContaining("through a new SSH tunnel") });
+    expect(spawnCalls).toHaveLength(1);
+    expect(cf.cfAppsDirect).not.toHaveBeenCalled();
+  });
+
+  it("discards a new tunnel that does not answer either and moves on, as before", async () => {
+    const driver = new FakeHanaDriver();
+    driver.connectErrors.push(shortTimeout(300));
+    const root = await tempRoot();
+    const killProcess = vi.fn();
+    const { spawnProcess } = fakeSpawnProcess(new FakeChild(4242));
+
+    const error: unknown = await connectWithTunnelFallback(
+      driver,
+      ambientConfig({ tunnelMode: "always", connectTimeoutMs: 300 }),
+      {
+        cache: cacheOverrides(root),
+        process: {
+          spawnProcess,
+          probePort: () => Promise.resolve(true),
+          allocatePort: () => Promise.resolve(39100),
+          killProcess,
+        },
+        tunnelReachability: tunnelProbeRecorder(false).probe,
+      },
+    ).catch((caught: unknown) => caught);
+
+    expect(error).toMatchObject({ code: "CONNECTION", message: expect.stringContaining("(tried: app-demo)") });
+    expect(killProcess).toHaveBeenCalledWith(4242);
+    expect(cf.cfAppsDirect).toHaveBeenCalledTimes(1);
+    await expect(readTunnelCacheEntry("hana.example.internal", cacheOverrides(root))).resolves.toBeUndefined();
+  });
+
+  it("does not ask a new tunnel when the timeout was not shortened", async () => {
+    const driver = new FakeHanaDriver();
+    driver.connectErrors.push(shortTimeout(60_000));
+    const root = await tempRoot();
+    const tunnelProbe = tunnelProbeRecorder(true);
+
+    await connectWithTunnelFallback(driver, ambientConfig({ tunnelMode: "always", connectTimeoutMs: 60_000 }), {
+      ...successOverrides(root),
+      tunnelReachability: tunnelProbe.probe,
+    }).catch(() => {
+      // Exhaustion is expected; only whether the tunnel was asked is under test.
+    });
+
+    expect(tunnelProbe.calls).toEqual([]);
   });
 });
 
@@ -726,6 +953,131 @@ describe("connectWithTunnelFallback: always mode", () => {
     ).rejects.toMatchObject({
       code: "CONNECTION",
       message: expect.stringContaining("Could not establish an SSH tunnel"),
+    });
+  });
+});
+
+describe("connectWithTunnelFallback: unusable records and accurate exhaustion", () => {
+  function exitingSpawn(): { readonly spawnProcess: SpawnTunnelProcessFn; readonly calls: FakeSpawnCall[] } {
+    const calls: FakeSpawnCall[] = [];
+    const spawnProcess: SpawnTunnelProcessFn = (command, args) => {
+      calls.push({ command, args: [...args] });
+      const child = new FakeChild(undefined);
+      queueMicrotask(() => {
+        child.emit("exit", 1);
+      });
+      return child;
+    };
+    return { spawnProcess, calls };
+  }
+
+  it("tunnels to a host whose record file holds JSON that is no valid record", async () => {
+    const driver = new FakeHanaDriver();
+    const root = await tempRoot();
+    const config = ambientConfig({ tunnelMode: "always" });
+    const directory = join(root, "cf-hana", "tunnel");
+    await mkdir(directory, { recursive: true });
+    const recordPath = join(directory, `${tunnelCacheKey(config.host)}.json`);
+    await writeFile(recordPath, "{}\n");
+    const old = new Date(Date.now() - 60_000);
+    await utimes(recordPath, old, old);
+
+    const connection = await connectWithTunnelFallback(driver, config, successOverrides(root));
+
+    expect(connection).toBeDefined();
+    expect(driver.connectCalls).toEqual([expect.objectContaining({ host: "127.0.0.1", port: 39100 })]);
+    await expect(readTunnelCacheEntry(config.host, cacheOverrides(root))).resolves.toMatchObject({
+      status: "ready",
+      localPort: 39100,
+    });
+  });
+
+  it("names only the apps an SSH forward was opened through", async () => {
+    const driver = new FakeHanaDriver();
+    const root = await tempRoot();
+    const { spawnProcess, calls } = exitingSpawn();
+
+    const error: unknown = await connectWithTunnelFallback(driver, ambientConfig({ tunnelMode: "always" }), {
+      cache: cacheOverrides(root),
+      process: { spawnProcess, probePort: () => Promise.resolve(false), allocatePort: () => Promise.resolve(39997) },
+    }).catch((caught: unknown) => caught);
+
+    expect(calls).toHaveLength(1);
+    expect(error).toMatchObject({
+      code: "CONNECTION",
+      message: "Could not establish an SSH tunnel to hana.example.internal through any candidate app (tried: app-demo)",
+    });
+  });
+
+  it("says that no candidate app was tried when another run was establishing the tunnel throughout", async () => {
+    const driver = new FakeHanaDriver();
+    const root = await tempRoot();
+    const config = ambientConfig({ tunnelMode: "always" });
+    const cacheOptions = cacheOverrides(root);
+    await claimEstablishing(
+      config.host,
+      555_555,
+      { apiEndpoint: config.apiEndpoint, orgName: config.orgName },
+      cacheOptions,
+    );
+    vi.spyOn(cacheModule, "waitForEstablishment").mockResolvedValue(undefined);
+    const { spawnProcess, calls } = exitingSpawn();
+
+    const error: unknown = await connectWithTunnelFallback(driver, config, {
+      cache: cacheOptions,
+      process: { spawnProcess, probePort: () => Promise.resolve(false), allocatePort: () => Promise.resolve(39996) },
+    }).catch((caught: unknown) => caught);
+
+    expect(calls).toEqual([]);
+    expect(error).toMatchObject({
+      code: "CONNECTION",
+      message:
+        "Could not establish an SSH tunnel to hana.example.internal: no candidate app was tried, because " +
+        "another cf-hana run was establishing a tunnel to this host and did not finish in time. Retry, or " +
+        "pass --refresh-tunnel to replace its record.",
+    });
+  });
+});
+
+describe("connectWithTunnelFallback: a budget spent before any candidate", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.resetModules();
+  });
+
+  it("says the budget ran out before any candidate app was tried, instead of listing none", async () => {
+    vi.stubEnv("CF_HANA_TUNNEL_FALLBACK_BUDGET_MS", "50");
+    vi.resetModules();
+    const freshCf = await import("../../src/cf.js");
+    vi.spyOn(freshCf, "cfApi").mockResolvedValue(undefined);
+    vi.spyOn(freshCf, "cfAuth").mockImplementation(async () => {
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 150);
+      });
+    });
+    vi.spyOn(freshCf, "cfTargetSpace").mockResolvedValue(undefined);
+    const freshFallback = await import("../../src/tunnel/fallback.js");
+    const root = await tempRoot();
+    const { spawnProcess, calls } = fakeSpawnProcess(new FakeChild(4242));
+
+    const error: unknown = await freshFallback
+      .connectWithTunnelFallback(
+        new FakeHanaDriver(),
+        sampleConnectionConfig({
+          tunnelMode: "always",
+          selectorSource: "explicit",
+          sapCredentials: { email: "user@example.com", password: "secret-value" },
+        }),
+        { cache: cacheOverrides(root), process: { spawnProcess, allocatePort: () => Promise.resolve(39995) } },
+      )
+      .catch((caught: unknown) => caught);
+
+    expect(calls).toEqual([]);
+    expect(error).toMatchObject({
+      code: "CONNECTION",
+      message:
+        "Could not establish an SSH tunnel to hana.example.internal: the 50ms tunnel budget ran out before " +
+        "any candidate app was tried.",
     });
   });
 });

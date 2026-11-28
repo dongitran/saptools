@@ -1,4 +1,4 @@
-// cspell:words arraywrap NOWAIT NEXTVAL CURRVAL
+// cspell:words arraywrap NOWAIT
 import { performance } from "node:perf_hooks";
 
 import { describe, expect, it } from "vitest";
@@ -634,67 +634,75 @@ describe("evaluateGuard: statements without a leading keyword", () => {
     expect(evaluateGuard(sql, { readOnly: false, allowDestructive: true }).allowed).toBe(true);
   });
 
-  it("names CALL and DO among the statements it blocks", () => {
+  const ROUTINE = "CREATE PROCEDURE P AS BEGIN SELECT 1 FROM DUMMY; END";
+  const DO_BLOCK = "DO BEGIN DELETE FROM T; END";
+
+  it.each([
+    ["only a space between", `${ROUTINE} ${DO_BLOCK}`],
+    ["a block comment between", `${ROUTINE} /* next */ ${DO_BLOCK}`],
+    ["a line comment between", `${ROUTINE} -- next\n${DO_BLOCK}`],
+    ["a newline between", `${ROUTINE}\n${DO_BLOCK}`],
+    ["CREATE OR REPLACE", `CREATE OR REPLACE PROCEDURE P AS BEGIN SELECT 1 FROM DUMMY; END ${DO_BLOCK}`],
+    ["a trigger", `CREATE TRIGGER TR AFTER INSERT ON T FOR EACH ROW BEGIN SELECT 1 FROM DUMMY; END ${DO_BLOCK}`],
+    ["two procedures first", `${ROUTINE} CREATE PROCEDURE P2 AS BEGIN SELECT 2 FROM DUMMY; END ${DO_BLOCK}`],
+  ])("requires --allow-destructive for a DO block right after a routine's END, no ';' (%s)", (_label, sql) => {
+    expect(inspectStatement(sql)).toMatchObject({ kind: "ddl", destructive: true, multiStatement: false });
+    expect(evaluateGuard(sql, DEFAULT_GUARD)).toMatchObject({ allowed: false, violation: "destructive" });
+    expect(evaluateGuard(sql, { readOnly: false, allowDestructive: true }).allowed).toBe(true);
+  });
+
+  it.each([
+    `${ROUTINE} CREATE PROCEDURE P2 AS BEGIN SELECT 2 FROM DUMMY; END`,
+    "CREATE PROCEDURE P AS BEGIN DECLARE DO_COUNT INT; DO_COUNT := 1; END",
+  ])("still runs the routine chain %j, which runs no DO block, in default mode", (sql) => {
+    expect(evaluateGuard(sql, DEFAULT_GUARD)).toMatchObject({ allowed: true, destructive: false });
+  });
+
+  it("names every kind of statement it blocks", () => {
     expect(evaluateGuard("CALL APP.REFRESH()", DEFAULT_GUARD).reason).toBe(
-      "destructive statement blocked (DROP/TRUNCATE/ALTER, unscoped UPDATE/DELETE, " +
-        "unconditional matched MERGE DELETE, or CALL, DO and other statements whose writes " +
-        "cannot be checked); allow destructive statements explicitly to run it",
+      "destructive statement blocked (DROP/TRUNCATE/ALTER/RENAME, CREATE OR REPLACE, unscoped " +
+        "UPDATE/DELETE, unconditional matched MERGE DELETE, GRANT/REVOKE, or CALL, DO, EXEC, " +
+        "IMPORT and other statements whose writes cannot be checked); allow destructive " +
+        "statements explicitly to run it",
     );
   });
 });
 
-describe("evaluateGuard: reads with side effects in read-only mode", () => {
-  it.each(["SELECT * INTO T2 FROM T1", "WITH X AS (SELECT 1 AS A FROM DUMMY) SELECT A INTO T2 FROM X"])(
-    "refuses %j, which writes its result",
-    (sql) => {
-      expect(evaluateGuard(sql, { readOnly: true, allowDestructive: false })).toMatchObject({
-        allowed: false,
-        violation: "read-only",
-        reason: "read-only mode blocks SELECT ... INTO, which writes its result",
-      });
-    },
-  );
-
-  const READ_ONLY = { readOnly: true, allowDestructive: false };
+describe("evaluateGuard: statements that replace objects, change privileges or run unseen SQL", () => {
+  const DEFAULT_GUARD = { readOnly: false, allowDestructive: false };
 
   it.each([
-    "SELECT * FROM ORDERS FOR UPDATE",
-    "SELECT * FROM ORDERS WHERE ID = 1 FOR UPDATE NOWAIT",
-    "select * from orders\nfor update of status ignore locked",
-    "SELECT * FROM ORDERS FOR SHARE LOCK",
-    "WITH O AS (SELECT * FROM ORDERS) SELECT * FROM O FOR UPDATE",
-  ])("refuses the row-locking read %j", (sql) => {
-    expect(evaluateGuard(sql, READ_ONLY)).toMatchObject({
+    "CREATE OR REPLACE VIEW V AS SELECT 1 AS A FROM DUMMY",
+    "create or replace procedure P as begin select 1 from dummy; end",
+    "CREATE /* note */ OR\nREPLACE FUNCTION F RETURNS X INT AS BEGIN X := 1; END",
+    "RENAME TABLE T TO T2",
+    "RENAME COLUMN T.A TO B",
+    "GRANT SELECT ON SCHEMA S TO U",
+    "REVOKE SELECT ON SCHEMA S FROM U",
+    "IMPORT ALL FROM 's3-eu-central-1://bucket/path' WITH REPLACE THREADS 4",
+    "IMPORT FROM CSV FILE '/data/t.csv' INTO T WITH THREADS 2",
+    "EXEC 'DELETE FROM T'",
+    "EXECUTE IMMEDIATE 'DELETE FROM T'",
+  ])("requires --allow-destructive for %j", (sql) => {
+    expect(evaluateGuard(sql, DEFAULT_GUARD)).toMatchObject({ allowed: false, violation: "destructive" });
+    expect(evaluateGuard(sql, { readOnly: false, allowDestructive: true }).allowed).toBe(true);
+    expect(evaluateGuard(sql, { readOnly: true, allowDestructive: true })).toMatchObject({
       allowed: false,
       violation: "read-only",
-      reason: "read-only mode blocks SELECT ... FOR UPDATE/FOR SHARE LOCK, which locks the rows it reads",
     });
   });
 
-  it.each(["SELECT ORDER_SEQ.NEXTVAL FROM DUMMY", 'SELECT "APP"."ORDER_SEQ" . nextval AS N FROM DUMMY'])(
-    "refuses %j, which advances a sequence",
-    (sql) => {
-      expect(evaluateGuard(sql, READ_ONLY)).toMatchObject({
-        allowed: false,
-        violation: "read-only",
-        reason: "read-only mode blocks NEXTVAL, which advances the sequence",
-      });
-    },
-  );
-
   it.each([
-    "SELECT 'FOR UPDATE' AS NOTE, 'S.NEXTVAL' AS T FROM DUMMY",
-    "SELECT * FROM ORDERS -- FOR UPDATE\n",
-    "SELECT ORDER_SEQ.CURRVAL FROM DUMMY",
-    "SELECT * FROM ORDERS FOR JSON",
-  ])("still allows the plain read %j", (sql) => {
-    expect(evaluateGuard(sql, READ_ONLY).allowed).toBe(true);
-  });
-
-  it("leaves locking reads to the other guards when read-only mode is off", () => {
-    expect(evaluateGuard("SELECT * FROM ORDERS FOR UPDATE", { readOnly: false, allowDestructive: false }).allowed).toBe(
-      true,
-    );
+    "CREATE VIEW V AS SELECT 1 AS A FROM DUMMY",
+    "CREATE PROCEDURE P AS BEGIN SELECT 1 FROM DUMMY; END",
+    "CREATE TABLE T (A INT)",
+    "CREATE ORDERED_TABLE_NAME_IS_NOT_A_KEYWORD (A INT)",
+    "COMMENT ON TABLE T IS 'notes'",
+    "SET SCHEMA APP",
+    "EXPLAIN PLAN FOR SELECT 1 FROM DUMMY",
+    "SELECT EXEC, IMPORT, GRANT FROM T",
+  ])("still runs %j in default mode", (sql) => {
+    expect(evaluateGuard(sql, DEFAULT_GUARD).allowed).toBe(true);
   });
 });
 

@@ -7,7 +7,7 @@ import {
   formatResult,
   formatTable,
 } from "../../src/format.js";
-import type { QueryResult } from "../../src/types.js";
+import type { QueryResult, QueryRow } from "../../src/types.js";
 
 function selectResult(): QueryResult {
   return {
@@ -127,6 +127,36 @@ describe("formatCsv", () => {
   });
 });
 
+describe("a single-column row whose value is NULL or empty", () => {
+  const status: QueryResult = {
+    rows: [{ STATUS: null }, { STATUS: "processing" }, { STATUS: "" }],
+    columns: [{ name: "STATUS", typeName: "NVARCHAR" }],
+    rowCount: 3,
+    statement: "select",
+    truncated: false,
+    elapsedMs: 0,
+  };
+
+  it("is written as an empty quoted field, so CSV readers keep the row", () => {
+    expect(formatCsv(status)).toBe('STATUS\r\n""\r\nprocessing\r\n""');
+    expect(formatCompactCsv(status, 128).text).toBe('STATUS\r\n""\r\nprocessing\r\n""');
+  });
+
+  it("leaves empty fields of wider rows unquoted", () => {
+    const wide: QueryResult = {
+      ...status,
+      rows: [{ A: null, B: "" }],
+      columns: [
+        { name: "A", typeName: "NVARCHAR" },
+        { name: "B", typeName: "NVARCHAR" },
+      ],
+      rowCount: 1,
+    };
+    expect(formatCsv(wide)).toBe("A,B\r\n,");
+    expect(formatCompactCsv(wide, 128).text).toBe("A,B\r\n,");
+  });
+});
+
 describe("formatCompactCsv", () => {
   it("bounds every data cell and reports the truncated-cell count", () => {
     const result: QueryResult = {
@@ -201,6 +231,135 @@ describe("formatCompactCsv", () => {
     };
 
     expect(formatCompactCsv(result, 128).text).toBe('CONTENT\r\n"a,""b"""');
+  });
+});
+
+function singleRowResult(row: QueryRow, names: readonly string[]): QueryResult {
+  return {
+    rows: [row],
+    columns: names.map((name) => ({ name, typeName: "INTEGER" })),
+    rowCount: 1,
+    statement: "select",
+    truncated: false,
+    elapsedMs: 0,
+  };
+}
+
+describe("column names that are also Object.prototype members", () => {
+  // How the driver builds a row: every column is an own property, `__proto__` included.
+  const protoRow = Object.fromEntries([["__proto__", 1], ["B", 2]]);
+
+  it("keeps a column aliased __proto__ in JSON and json-compact output", () => {
+    const result = singleRowResult(protoRow, ["__proto__", "B"]);
+
+    expect(formatJson(result)).toBe('[\n  {\n    "__proto__": 1,\n    "B": 2\n  }\n]');
+    expect(formatResult(result, "json-compact")).toBe(formatJson(result));
+    expect(formatResult(singleRowResult(protoRow, ["__proto__"]), "json-compact")).toBe("[\n  1\n]");
+  });
+
+  it("prints a column the row does not hold as NULL, never as an inherited member", () => {
+    const result = singleRowResult({ B: 2 }, ["__proto__", "constructor", "B"]);
+
+    expect(formatCsv(result)).toBe("__proto__,constructor,B\r\n,,2");
+    expect(formatCompactCsv(result, 128).text).toBe("__proto__,constructor,B\r\n,,2");
+    expect(formatTable(result)).toContain("NULL      | NULL        | 2");
+    expect(formatJson(result)).toBe('[\n  {\n    "__proto__": null,\n    "constructor": null,\n    "B": 2\n  }\n]');
+  });
+});
+
+describe("JSON key order", () => {
+  const result: QueryResult = {
+    rows: [{ A: "a", "2": 2, "1": 1, Z: "z" }],
+    columns: [
+      { name: "A", typeName: "NVARCHAR" },
+      { name: "2", typeName: "INTEGER" },
+      { name: "1", typeName: "INTEGER" },
+      { name: "Z", typeName: "NVARCHAR" },
+    ],
+    rowCount: 1,
+    statement: "select",
+    truncated: false,
+    elapsedMs: 0,
+  };
+
+  it("writes row members in column order, even integer-like names an object would sort first", () => {
+    expect(formatJson(result)).toBe('[\n  {\n    "A": "a",\n    "2": 2,\n    "1": 1,\n    "Z": "z"\n  }\n]');
+    expect(formatResult(result, "json-compact")).toBe(formatJson(result));
+  });
+
+  it("keeps the exact layout JSON.stringify gives ordinary rows", () => {
+    expect(formatJson(selectResult())).toBe(
+      JSON.stringify([{ ID: 1, NAME: "Alice" }, { ID: 2, NAME: "Bob" }], null, 2),
+    );
+    expect(formatJson({ ...selectResult(), rows: [], rowCount: 0 })).toBe("[]");
+    expect(formatJson(dmlResult())).toBe("[]");
+  });
+
+  it("writes a repeated column name once, and keeps members the columns do not list", () => {
+    const repeated: QueryResult = {
+      ...result,
+      rows: [{ ID: 7, EXTRA: "kept" }],
+      columns: [
+        { name: "ID", typeName: "INTEGER" },
+        { name: "ID", typeName: "INTEGER" },
+      ],
+    };
+
+    expect(formatJson(repeated)).toBe('[\n  {\n    "ID": 7,\n    "EXTRA": "kept"\n  }\n]');
+  });
+
+  it("escapes column names and values as JSON", () => {
+    const quoted = singleRowResult({ 'a"b\n': "x\ty" }, ['a"b\n']);
+
+    expect(JSON.parse(formatJson(quoted))).toEqual([{ 'a"b\n': "x\ty" }]);
+  });
+});
+
+describe("formatCompactCsv compaction report", () => {
+  it("counts a cell whose line breaks or tabs it printed as spaces, since its text is not the exact value", () => {
+    const result: QueryResult = {
+      rows: [{ ID: 1, NOTE: "line one\nline two" }, { ID: 2, NOTE: "tab\there" }, { ID: 3, NOTE: "plain" }],
+      columns: [
+        { name: "ID", typeName: "INTEGER" },
+        { name: "NOTE", typeName: "NVARCHAR" },
+      ],
+      rowCount: 3,
+      statement: "select",
+      truncated: false,
+      elapsedMs: 0,
+    };
+
+    const compact = formatCompactCsv(result, 128);
+
+    expect(compact.text).toBe("ID,NOTE\r\n1,line one line two\r\n2,tab here\r\n3,plain");
+    expect(compact.truncatedCells).toBe(2);
+    expect(compact.compactedCells.map((cell) => [cell.row, cell.column, cell.preview.flattened])).toEqual([
+      [1, "NOTE", true],
+      [2, "NOTE", true],
+    ]);
+  });
+
+  it("names each cut cell with its row, column, and how much of it was shown", () => {
+    const result: QueryResult = {
+      rows: [{ ID: 1, BLOB: Buffer.from([0, 0xed, 1]), TEXT: "x".repeat(10) }],
+      columns: [
+        { name: "ID", typeName: "INTEGER" },
+        { name: "BLOB", typeName: "BLOB" },
+        { name: "TEXT", typeName: "NVARCHAR" },
+      ],
+      rowCount: 1,
+      statement: "select",
+      truncated: false,
+      elapsedMs: 0,
+    };
+
+    const compact = formatCompactCsv(result, 5);
+
+    expect(compact.truncatedCells).toBe(2);
+    expect(compact.compactedCells).toEqual([
+      expect.objectContaining({ row: 1, column: "BLOB", preview: expect.objectContaining({ shownLength: 1, originalLength: 3, unit: "bytes" }) }),
+      expect.objectContaining({ row: 1, column: "TEXT", preview: expect.objectContaining({ shownLength: 5, originalLength: 10, unit: "chars" }) }),
+    ]);
   });
 });
 

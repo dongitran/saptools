@@ -69,16 +69,30 @@ export interface SelectedConnectionTarget {
   readonly databaseId: string;
 }
 
+/** The cf CLI reads an argument that starts with `-` as an option, so such an app name never reaches `cf env`. */
+function assertAppNameIsNotAnOption(appName: string): void {
+  if (appName.startsWith("-")) {
+    throw new CfHanaError(
+      "CONFIG",
+      `App name "${appName}" starts with "-", which the cf CLI reads as an option`,
+    );
+  }
+}
+
 function parseExplicitTarget(selector: string): ResolvedAppTarget {
-  const [regionKey, orgName, spaceName, appName, extra] = selector
+  const [rawRegionKey, orgName, spaceName, appName, extra] = selector
     .split("/")
     .map((part) => part.trim());
-  if (extra !== undefined || !regionKey || !orgName || !spaceName || !appName) {
+  if (extra !== undefined || !rawRegionKey || !orgName || !spaceName || !appName) {
     throw new CfHanaError(
       "CONFIG",
       `Invalid selector "${selector}". Use region/org/space/app or a bare app name.`,
     );
   }
+  assertAppNameIsNotAnOption(appName);
+  // Region keys are lower case; the canonical form keeps one cache, history
+  // and backup name per target however the selector was typed.
+  const regionKey = rawRegionKey.toLowerCase();
   const apiEndpoint = getApiEndpointForRegion(regionKey);
   if (apiEndpoint === undefined) {
     throw new CfHanaError(
@@ -88,7 +102,7 @@ function parseExplicitTarget(selector: string): ResolvedAppTarget {
   }
   try {
     return {
-      selector,
+      selector: [regionKey, orgName, spaceName, appName].join("/"),
       apiEndpoint: normalizeSapCfApiEndpoint(apiEndpoint),
       orgName,
       spaceName,
@@ -106,6 +120,7 @@ async function resolveTarget(selector: string): Promise<ResolvedAppTarget> {
   if (selector.includes("/")) {
     return parseExplicitTarget(selector);
   }
+  assertAppNameIsNotAnOption(selector);
   const current = await readCurrentCfTarget();
   if (current === undefined) {
     throw new CfHanaError(
@@ -134,6 +149,20 @@ function commandErrorText(error: unknown): string {
     return error.stderr;
   }
   return "message" in error && typeof error.message === "string" ? error.message : "";
+}
+
+const MAX_CF_REASON_LENGTH = 200;
+
+/** The first line of a failed cf command's error that says something (cf prints a bare "FAILED" first). */
+function cfFailureReason(errorText: string): string {
+  const line = errorText
+    .split(/\r?\n/)
+    .map((text) => text.trim())
+    .find((text) => text !== "" && text !== "FAILED");
+  if (line === undefined) {
+    return "";
+  }
+  return line.length > MAX_CF_REASON_LENGTH ? `${line.slice(0, MAX_CF_REASON_LENGTH)}...` : line;
 }
 
 function isSameTarget(
@@ -174,12 +203,20 @@ function assertCfEnvApplicationMatchesTarget(
   target: ResolvedAppTarget,
   application: CfEnvApplicationIdentity,
 ): void {
-  const matches =
+  const sameSpace =
     application.apiEndpoint === target.apiEndpoint &&
     application.orgName === target.orgName &&
-    application.spaceName === target.spaceName &&
-    application.appName === target.appName;
-  if (matches) {return;}
+    application.spaceName === target.spaceName;
+  if (sameSpace && application.appName === target.appName) {return;}
+  // cf env finds an app whatever the case of its name, but the identity check
+  // compares exactly; say so instead of suggesting a retry that cannot help.
+  if (sameSpace && application.appName.toLowerCase() === target.appName.toLowerCase()) {
+    throw new CfHanaError(
+      "CONFIG",
+      `Cloud Foundry names this app "${application.appName}", not "${target.appName}"; app names are ` +
+        `matched exactly, so pass "${application.appName}". No database connection was opened.`,
+    );
+  }
   throw new CfHanaError(
     "CONFIG",
     "CF env application identity did not match the resolved ambient target; no database connection was opened. " +
@@ -207,12 +244,14 @@ async function readBareBindings(
   try {
     stdout = await cfEnvDirect(target.appName);
   } catch (directError) {
-    const classified = classifyCfError(commandErrorText(directError));
+    const errorText = commandErrorText(directError);
+    const classified = classifyCfError(errorText);
     if (!classified.isAuthError) {
+      const reason = cfFailureReason(errorText);
       throw new CfHanaError(
         "CONFIG",
         `Failed to get HANA bindings for bare app "${target.appName}" using current target (org=${target.orgName}, space=${target.spaceName}). ` +
-          `Verify with "cf target" and "cf env ${target.appName}".`,
+          `Verify with "cf target" and "cf env ${target.appName}".${reason === "" ? "" : ` cf said: ${reason}`}`,
         { cause: directError },
       );
     }
@@ -284,13 +323,14 @@ function schemaLabel(schema: string): string {
   return schema === "" ? "no schema" : `schema ${schema}`;
 }
 
+/** `0 name (schema S)`: the binding at `index`, the way the CLI flags address it. */
+function describeBinding(binding: HanaBinding, index: number): string {
+  return `${String(index)} ${binding.name ?? "unnamed"} (${schemaLabel(binding.credentials.schema)})`;
+}
+
 /** `0 name (schema S), 1 unnamed (schema T)`: what tells same-app bindings apart. */
 function bindingsByIndex(bindings: readonly HanaBinding[]): string {
-  return bindings
-    .map((binding, index) =>
-      `${String(index)} ${binding.name ?? "unnamed"} (${schemaLabel(binding.credentials.schema)})`,
-    )
-    .join(", ");
+  return bindings.map((binding, index) => describeBinding(binding, index)).join(", ");
 }
 
 function validIndexRange(bindings: readonly HanaBinding[]): string {
@@ -298,33 +338,86 @@ function validIndexRange(bindings: readonly HanaBinding[]): string {
   return last <= 0 ? "0" : `0-${String(last)}`;
 }
 
+/** A binding name that `requested` differs from only by case or surrounding spaces. */
+function nearBindingName(bindings: readonly HanaBinding[], requested: string): string | undefined {
+  const wanted = requested.trim();
+  if (wanted === "") {
+    return undefined;
+  }
+  const names = bindings.flatMap((binding) => (binding.name === undefined ? [] : [binding.name]));
+  return (
+    names.find((name) => name.trim() === wanted) ??
+    names.find((name) => name.trim().toUpperCase() === wanted.toUpperCase())
+  );
+}
+
+function bindingNamed(bindings: readonly HanaBinding[], name: string): HanaBinding {
+  const match = bindings.find((binding) => binding.name === name);
+  if (match !== undefined) {
+    return match;
+  }
+  const near = nearBindingName(bindings, name);
+  const suggestion = near === undefined ? "" : `; did you mean "${near}"?`;
+  throw new CfHanaError(
+    "AMBIGUOUS_BINDING",
+    `No HANA binding named "${name}"; available: ${bindingsByIndex(bindings)}${suggestion}`,
+  );
+}
+
+function bindingAtIndex(bindings: readonly HanaBinding[], index: number): HanaBinding {
+  const match = bindings[index];
+  if (match !== undefined) {
+    return match;
+  }
+  throw new CfHanaError(
+    "AMBIGUOUS_BINDING",
+    `No HANA binding at index ${String(index)}; valid indexes: ${validIndexRange(bindings)}; ` +
+      `available: ${bindingsByIndex(bindings)}`,
+  );
+}
+
+/**
+ * A name and an index together must pick the same binding. The binding at the
+ * index is checked for the name, rather than compared with the first binding
+ * of that name, so an index can still tell same-named bindings apart.
+ */
+function bindingNamedAtIndex(
+  bindings: readonly HanaBinding[],
+  name: string,
+  index: number,
+): HanaBinding {
+  const named = bindingNamed(bindings, name);
+  const indexed = bindingAtIndex(bindings, index);
+  if (indexed.name === name) {
+    return indexed;
+  }
+  throw new CfHanaError(
+    "AMBIGUOUS_BINDING",
+    `HANA binding name "${name}" and index ${String(index)} select different bindings: ` +
+      `${describeBinding(named, bindings.indexOf(named))} and ${describeBinding(indexed, index)}; ` +
+      "pass only one of --binding and --binding-index (bindingName and bindingIndex in the API)",
+  );
+}
+
 /** Pick a single HANA binding from an app's bindings. */
 export function selectBinding(
   bindings: readonly HanaBinding[],
   selector: BindingSelector,
 ): HanaBinding {
-  if (selector.bindingName !== undefined) {
-    const match = bindings.find((binding) => binding.name === selector.bindingName);
-    if (match === undefined) {
-      throw new CfHanaError(
-        "AMBIGUOUS_BINDING",
-        `No HANA binding named "${selector.bindingName}"; available: ${bindingLabels(bindings)}`,
-      );
-    }
-    return match;
+  const { bindingName, bindingIndex } = selector;
+  if (bindingName !== undefined && bindingIndex !== undefined) {
+    return bindingNamedAtIndex(bindings, bindingName, bindingIndex);
   }
-
-  if (selector.bindingIndex !== undefined) {
-    const match = bindings[selector.bindingIndex];
-    if (match === undefined) {
-      throw new CfHanaError(
-        "AMBIGUOUS_BINDING",
-        `No HANA binding at index ${String(selector.bindingIndex)}; valid indexes: ${validIndexRange(bindings)}`,
-      );
-    }
-    return match;
+  if (bindingName !== undefined) {
+    return bindingNamed(bindings, bindingName);
   }
+  if (bindingIndex !== undefined) {
+    return bindingAtIndex(bindings, bindingIndex);
+  }
+  return onlyBinding(bindings);
+}
 
+function onlyBinding(bindings: readonly HanaBinding[]): HanaBinding {
   const first = bindings[0];
   if (first === undefined) {
     throw new CredentialsNotFoundError("No HANA bindings are available for this app");

@@ -18,7 +18,7 @@ If `cf-hana` is missing, install it from `@saptools/cf-hana`: `npm install -g @s
 1. Identify whether the user wants SQL data, schema discovery, connectivity debugging, saved-ref inspection, or an explicit write.
 2. When the user gives only a bare app name, pass it directly and verify the stderr target notice. The CLI fails closed if `cf env` identity differs from the ambient target. Prefer a full `region/org/space/app` selector for writes. If the tool cannot find an active context, ask for the full selector.
 3. Use live HANA access only when current database state is needed and the target plus credentials are available.
-4. For `SELECT` or `WITH`, use `--read-only --save` when follow-up inspection is likely, or `--format json` for lossless machine output.
+4. For `SELECT` or `WITH`, use `--read-only --save` when follow-up inspection is likely, or `--format json` for full-value machine output (it keeps `NULL` apart from empty text; `TIMESTAMP` values carry milliseconds).
 5. With explicit `--save`, treat the first output line as the ref (`ref=q...`) and the remaining output as compact CSV. `result` commands accept that line as is.
 
 ## Safe Live Usage
@@ -111,16 +111,24 @@ Key options:
 - `--refresh`: deprecated compatibility flag; binding discovery is already live. Use `--refresh-metadata` only for the table/view suggestion cache.
 - `--role runtime|hdi`: choose the binding user.
 - `--binding <name>` or `--binding-index <n>`: disambiguate HANA bindings.
-- `--timeout <ms>`: set connection and query timeout.
+- `--timeout <ms>`: set the connect timeout and each statement's timeout. It is not a
+  deadline for the whole command: Cloud Foundry lookups and the SSH tunnel fallback take
+  extra time.
 - `--limit <n>`: request more than the default 100 rows for bare reads.
 - `--cell-limit <n>`: change visible cell length for compact CSV.
 - `--no-auto-save`: do not retain exact rows when compact output truncates cells.
 - `--format table|json|json-compact|csv`: request full-value query output or catalog formats (only `json` keeps `NULL` apart from empty text).
 - `--result-ttl-minutes <n>`: change explicit or automatic saved-result expiry.
-- `--read-only`: block every write, and reads that change state (`FOR UPDATE`,
-  `FOR SHARE LOCK`, `NEXTVAL`, `SELECT ... INTO`). A read must start with `SELECT` or `WITH`.
-- `--allow-destructive`: only for explicit user-requested destructive work; `CALL`
-  and `DO` blocks need it too.
+- `--read-only`: block every write, and reads that change state anywhere in the
+  statement, subqueries included (`FOR UPDATE`, `FOR SHARE LOCK`, `NEXTVAL`,
+  `SELECT ... INTO`, `{call ...}`). A read must start with `SELECT` or `WITH`.
+- `--param <value>`: values are checked against each placeholder's type. Dates take
+  `YYYY-MM-DD` (also `YYYY/MM/DD`, `YYYYMMDD`; a date alone works for a TIMESTAMP),
+  times `HH:MM[:SS]`, binary values `0x<hex>`; to pass a fraction where HANA typed
+  the `?` as an integer, write `CAST(? AS DECIMAL(p,s))`.
+- `--allow-destructive`: only for explicit user-requested destructive work. `CALL`,
+  `DO` blocks, `EXEC`, `IMPORT`, `GRANT`/`REVOKE`, `RENAME` and `CREATE OR REPLACE` need
+  it too, and none of those (nor `DROP`/`TRUNCATE`/`ALTER`) is backed up before it runs.
 - `--tunnel`: skip the direct connection attempt and connect via an SSH
   tunnel through the target app or another app in the same org/space immediately.
 - `--refresh-tunnel`: stop the cached SSH tunnel so the next tunnel this command

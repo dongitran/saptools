@@ -1,5 +1,6 @@
 // cspell:words NEXTVAL
 import { DestructiveStatementError, ReadOnlyViolationError } from "./errors.js";
+import { chainRunsAnonymousBlock } from "./routine-carve-out.js";
 import {
   isIdentifierChar,
   keywordAt,
@@ -17,17 +18,29 @@ import {
   resolveWithStatement,
   skipBlockComment,
   skipQuotedText,
-  splitTopLevelStatements,
 } from "./statements.js";
 import type { StatementKind } from "./types.js";
 
-const DESTRUCTIVE_DDL_KEYWORDS = new Set(["DROP", "TRUNCATE", "ALTER"]);
+/** DDL that destroys or renames what exists: dependents break and nothing is backed up. */
+const DESTRUCTIVE_DDL_KEYWORDS = new Set(["DROP", "TRUNCATE", "ALTER", "RENAME"]);
 const UNSCOPED_WRITE_KEYWORDS = new Set(["UPDATE", "DELETE"]);
 /**
- * Statements that run other statements the guard cannot inspect or back up:
- * a procedure call, and an anonymous `DO BEGIN ... END` block.
+ * Statements whose effect the guard cannot inspect or back up: a procedure
+ * call, an anonymous `DO BEGIN ... END` block, dynamic SQL (`EXEC`,
+ * `EXECUTE IMMEDIATE`), an `IMPORT` (which can replace whole objects), and a
+ * privilege change (`GRANT`, `REVOKE`).
  */
-const OPAQUE_WRITE_KEYWORDS = new Set(["CALL", "DO"]);
+const OPAQUE_WRITE_KEYWORDS = new Set(["CALL", "DO", "EXEC", "EXECUTE", "IMPORT", "GRANT", "REVOKE"]);
+
+/** `CREATE OR REPLACE ...` drops whatever object already has that name. */
+function replacesExistingObject(sql: string): boolean {
+  const create = keywordAt(sql, 0);
+  if (create.keyword !== "CREATE") {
+    return false;
+  }
+  const or = keywordAt(sql, create.end);
+  return or.keyword === "OR" && keywordAt(sql, or.end).keyword === "REPLACE";
+}
 
 /** `(SELECT ...)` or `((WITH ...))`: a read wrapped in parentheses, whose leading keyword is inside them. */
 function isParenthesizedRead(sql: string): boolean {
@@ -50,11 +63,6 @@ function isParenthesizedRead(sql: string): boolean {
  */
 function hasNoReadableKeyword(sql: string, keyword: string): boolean {
   return keyword === "" && !isParenthesizedRead(sql);
-}
-
-/** A routine-definition chain that also runs an anonymous block, which writes what it likes. */
-function chainRunsDoBlock(sql: string): boolean {
-  return splitTopLevelStatements(sql).some((segment) => firstKeyword(segment) === "DO");
 }
 
 export type GuardViolation = "read-only" | "destructive" | "multi-statement";
@@ -180,9 +188,13 @@ export function inspectStatement(sql: string): StatementInspection {
   const tail = withResolved === undefined ? sql : sql.slice(withResolved.index);
 
   if (kind === "ddl") {
+    // A routine chain that also runs an anonymous block writes what it likes.
     return {
       kind,
-      destructive: DESTRUCTIVE_DDL_KEYWORDS.has(keyword) || chainRunsDoBlock(sql),
+      destructive:
+        DESTRUCTIVE_DDL_KEYWORDS.has(keyword) ||
+        replacesExistingObject(tail) ||
+        chainRunsAnonymousBlock(sql),
       multiStatement: false,
     };
   }
@@ -218,27 +230,85 @@ export function inspectStatement(sql: string): StatementInspection {
   return { kind, destructive: false, multiStatement: false };
 }
 
+function isLockClause(words: readonly string[], index: number): boolean {
+  if (words[index] !== "FOR") {
+    return false;
+  }
+  const next = words[index + 1];
+  return next === "UPDATE" || (next === "SHARE" && words[index + 2] === "LOCK");
+}
+
+function previousNonSpaceIndex(masked: string, end: number): number {
+  let index = end - 1;
+  while (index >= 0 && /\s/.test(masked.charAt(index))) {
+    index -= 1;
+  }
+  return index;
+}
+
+/**
+ * `{call P()}` or `{?= call F()}`: an ODBC escape the server turns into a
+ * procedure call. Only spacing and punctuation may stand between the `{` and
+ * CALL, so `{fn ...}`, `{d ...}` and `{ts ...}` escapes never match.
+ */
+function isCallEscape(masked: string, entry: SqlWord): boolean {
+  if (entry.word !== "CALL") {
+    return false;
+  }
+  let index = entry.start - 1;
+  while (index >= 0) {
+    const char = masked.charAt(index);
+    if (char === "{") {
+      return true;
+    }
+    if (char === "}" || isIdentifierChar(char)) {
+      return false;
+    }
+    index -= 1;
+  }
+  return false;
+}
+
+/** `seq.NEXTVAL`, as a whole word: `NEXTVAL$` and `NEXTVAL#` are other HANA identifiers. */
+function isNextval(masked: string, entry: SqlWord): boolean {
+  return entry.word === "NEXTVAL" && masked.charAt(previousNonSpaceIndex(masked, entry.start)) === ".";
+}
+
 /**
  * A read that still changes database state: `FOR UPDATE`/`FOR SHARE LOCK`
- * takes row locks other sessions' writes wait for, and `NEXTVAL` advances a
- * sequence. Read-only mode promises neither happens.
+ * takes row locks other sessions' writes wait for, `SELECT ... INTO` writes
+ * its result, a `{call ...}` escape runs a procedure, and `NEXTVAL` advances a
+ * sequence. Read-only mode promises none of this happens, so every depth is
+ * checked: a subquery, CTE, or set-operation branch does it just the same.
  */
 function readSideEffect(sql: string): string | undefined {
   const masked = maskIgnoredSqlText(sql);
-  const words = topLevelWords(masked).map((item) => item.word);
-  const locks = words.some(
-    (word, index) =>
-      word === "FOR" &&
-      (words[index + 1] === "UPDATE" ||
-        (words[index + 1] === "SHARE" && words[index + 2] === "LOCK")),
-  );
-  if (locks) {
+  const entries = maskedWords(masked);
+  const words = entries.map((entry) => entry.word);
+  if (words.some((_word, index) => isLockClause(words, index))) {
     return "SELECT ... FOR UPDATE/FOR SHARE LOCK, which locks the rows it reads";
   }
   if (words.includes("INTO")) {
     return "SELECT ... INTO, which writes its result";
   }
-  return /\.\s*NEXTVAL\b/i.test(masked) ? "NEXTVAL, which advances the sequence" : undefined;
+  if (entries.some((entry) => isCallEscape(masked, entry))) {
+    return "an ODBC {call ...} escape, which runs a procedure";
+  }
+  return entries.some((entry) => isNextval(masked, entry))
+    ? "NEXTVAL, which advances the sequence"
+    : undefined;
+}
+
+const UNRESOLVED_WITH_REASON =
+  "read-only mode cannot tell whether this WITH statement is a read because its CTE list does not parse";
+
+function readOnlyRefusal(sql: string, kind: StatementKind): string {
+  if (kind !== "unknown") {
+    return `read-only mode blocks ${kind.toUpperCase()} statements`;
+  }
+  return firstKeyword(sql) === "WITH" && resolveWithStatement(sql) === undefined
+    ? UNRESOLVED_WITH_REASON
+    : "read-only mode only permits SELECT/WITH statements";
 }
 
 /** Decide whether a statement may run under the given safety configuration. */
@@ -262,10 +332,7 @@ export function evaluateGuard(sql: string, config: GuardConfig): GuardDecision {
       allowed: false,
       destructive: inspection.destructive,
       violation: "read-only",
-      reason:
-        inspection.kind === "unknown"
-          ? "read-only mode only permits SELECT/WITH statements"
-          : `read-only mode blocks ${inspection.kind.toUpperCase()} statements`,
+      reason: readOnlyRefusal(sql, inspection.kind),
     };
   }
 
@@ -285,9 +352,10 @@ export function evaluateGuard(sql: string, config: GuardConfig): GuardDecision {
       destructive: true,
       violation: "destructive",
       reason:
-        "destructive statement blocked (DROP/TRUNCATE/ALTER, unscoped UPDATE/DELETE, " +
-        "unconditional matched MERGE DELETE, or CALL, DO and other statements whose writes " +
-        "cannot be checked); allow destructive statements explicitly to run it",
+        "destructive statement blocked (DROP/TRUNCATE/ALTER/RENAME, CREATE OR REPLACE, unscoped " +
+        "UPDATE/DELETE, unconditional matched MERGE DELETE, GRANT/REVOKE, or CALL, DO, EXEC, " +
+        "IMPORT and other statements whose writes cannot be checked); allow destructive " +
+        "statements explicitly to run it",
     };
   }
 
@@ -311,15 +379,17 @@ export function assertGuardAllows(sql: string, config: GuardConfig): void {
   throw new DestructiveStatementError(decision.reason ?? "destructive statement blocked");
 }
 
-interface TopLevelWord {
+interface SqlWord {
   readonly word: string;
   readonly start: number;
   readonly end: number;
+  /** How many parentheses enclose the word; 0 at the top level. */
+  readonly depth: number;
 }
 
-/** Upper-cased words at parenthesis depth 0 of already-masked SQL. */
-function topLevelWords(masked: string): readonly TopLevelWord[] {
-  const words: TopLevelWord[] = [];
+/** Upper-cased words, each a run of HANA identifier characters, of already-masked SQL. */
+function maskedWords(masked: string): readonly SqlWord[] {
+  const words: SqlWord[] = [];
   let depth = 0;
   let index = 0;
   while (index < masked.length) {
@@ -342,12 +412,15 @@ function topLevelWords(masked: string): readonly TopLevelWord[] {
     while (end < masked.length && isIdentifierChar(masked.charAt(end))) {
       end += 1;
     }
-    if (depth === 0) {
-      words.push({ word: masked.slice(index, end).toUpperCase(), start: index, end });
-    }
+    words.push({ word: masked.slice(index, end).toUpperCase(), start: index, end, depth });
     index = end;
   }
   return words;
+}
+
+/** Upper-cased words at parenthesis depth 0 of already-masked SQL. */
+function topLevelWords(masked: string): readonly SqlWord[] {
+  return maskedWords(masked).filter((entry) => entry.depth === 0);
 }
 
 function nextNonSpaceChar(masked: string, start: number): string {
@@ -358,7 +431,7 @@ const SET_OPERATORS = new Set(["UNION", "INTERSECT", "EXCEPT", "MINUS"]);
 const LOCK_CLAUSE_WORDS = new Set(["UPDATE", "SHARE"]);
 const DOCUMENT_CLAUSE_WORDS = new Set(["JSON", "XML"]);
 
-function isTopCap(masked: string, words: readonly TopLevelWord[], index: number): boolean {
+function isTopCap(masked: string, words: readonly SqlWord[], index: number): boolean {
   const entry = words[index];
   if (entry?.word !== "TOP" || words[index - 1]?.word !== "SELECT") {
     return false;
@@ -373,7 +446,7 @@ function isTopCap(masked: string, words: readonly TopLevelWord[], index: number)
  * only that subquery or CTE, and a `TOP` in one branch of a set operation caps
  * only that branch; neither caps the rows this statement returns.
  */
-function hasTopLevelRowCap(masked: string, words: readonly TopLevelWord[]): boolean {
+function hasTopLevelRowCap(masked: string, words: readonly SqlWord[]): boolean {
   if (words.some((entry) => entry.word === "LIMIT")) {
     return true;
   }
@@ -397,7 +470,7 @@ interface TrailingClause {
  */
 function trailingClause(
   masked: string,
-  words: readonly TopLevelWord[],
+  words: readonly SqlWord[],
   bodyStart: number,
 ): TrailingClause | undefined {
   for (let index = 0; index < words.length; index += 1) {

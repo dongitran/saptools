@@ -246,6 +246,36 @@ export function isAnonymousBlock(sql: string): boolean {
   return header !== undefined && isCompleteBody(sql, masked, header);
 }
 
+/** A routine definition only defines; an anonymous block runs as soon as it is sent. */
+type ChainChunkKind = "routine" | "block";
+
+/**
+ * The kind of each chunk of `sql`, in order, when `sql` is a routine/block
+ * chain (see `isRoutineOrBlockChain`), or `undefined` when it is not one.
+ */
+function chainChunkKinds(sql: string): readonly ChainChunkKind[] | undefined {
+  const masked = maskIgnoredSqlText(sql);
+  const kinds: ChainChunkKind[] = [];
+  let position = 0;
+  for (;;) {
+    position = skipInertBetweenChunks(sql, masked, position);
+    if (position >= sql.length) {
+      return kinds.length > 0 ? kinds : undefined;
+    }
+    const routineHeader = routineHeaderEnd(sql, masked, position);
+    const header = routineHeader ?? blockHeaderEnd(sql, position);
+    if (header === undefined) {
+      return undefined;
+    }
+    const bodyEnd = routineBodyEnd(masked, header.end, header.isTrigger);
+    if (bodyEnd === undefined) {
+      return undefined;
+    }
+    kinds.push(routineHeader === undefined ? "block" : "routine");
+    position = bodyEnd;
+  }
+}
+
 /**
  * Whether `sql` consists of one or more complete routine-definition/
  * anonymous-block chunks (see `isRoutineDefinition`/`isAnonymousBlock`),
@@ -262,23 +292,15 @@ export function isAnonymousBlock(sql: string): boolean {
  * single-definition public contract.
  */
 export function isRoutineOrBlockChain(sql: string): boolean {
-  const masked = maskIgnoredSqlText(sql);
-  let position = 0;
-  let matchedAny = false;
-  for (;;) {
-    position = skipInertBetweenChunks(sql, masked, position);
-    if (position >= sql.length) {
-      return matchedAny;
-    }
-    const header = routineHeaderEnd(sql, masked, position) ?? blockHeaderEnd(sql, position);
-    if (header === undefined) {
-      return false;
-    }
-    const bodyEnd = routineBodyEnd(masked, header.end, header.isTrigger);
-    if (bodyEnd === undefined) {
-      return false;
-    }
-    position = bodyEnd;
-    matchedAny = true;
-  }
+  return chainChunkKinds(sql) !== undefined;
+}
+
+/**
+ * Whether `sql` is a routine/block chain with a `DO` anonymous block among
+ * its chunks. It walks the same chunks `isRoutineOrBlockChain` accepts, so a
+ * block placed right after a routine's `END`, with no `;` before it, counts
+ * too, while a body statement that merely starts with "DO" never does.
+ */
+export function chainRunsAnonymousBlock(sql: string): boolean {
+  return chainChunkKinds(sql)?.includes("block") ?? false;
 }

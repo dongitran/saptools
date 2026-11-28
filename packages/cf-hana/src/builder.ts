@@ -7,11 +7,46 @@ interface WhereClause {
   readonly params: readonly SqlParam[];
 }
 
-function buildWhere(where: Readonly<Record<string, SqlParam>> | undefined): WhereClause {
+/** A filter as it can arrive at run time: an untyped caller can leave a column's value undefined. */
+type FilterInput = Readonly<Record<string, SqlParam | undefined>>;
+
+/**
+ * An undefined value would be bound as a parameter that matches no row, so a
+ * read would silently find nothing; `null` is the value that means IS NULL.
+ */
+function filterEntries(where: FilterInput): readonly (readonly [string, SqlParam])[] {
+  return Object.entries(where).map(([column, value]) => {
+    if (value === undefined) {
+      throw new QueryError(
+        `WHERE filter value for ${JSON.stringify(column)} is undefined; ` +
+          "use null to match NULL, or leave the column out",
+      );
+    }
+    return [column, value] as const;
+  });
+}
+
+/** Column values for INSERT/UPDATE; an undefined one would silently be written as NULL. */
+function valueEntries(
+  statement: "INSERT" | "UPDATE",
+  values: FilterInput,
+): readonly (readonly [string, SqlParam])[] {
+  return Object.entries(values).map(([column, value]) => {
+    if (value === undefined) {
+      throw new QueryError(
+        `${statement} value for ${JSON.stringify(column)} is undefined; ` +
+          "use null to write NULL, or leave the column out",
+      );
+    }
+    return [column, value] as const;
+  });
+}
+
+function buildWhere(where: FilterInput | undefined): WhereClause {
   if (where === undefined) {
     return { clause: "", params: [] };
   }
-  const entries = Object.entries(where);
+  const entries = filterEntries(where);
   if (entries.length === 0) {
     return { clause: "", params: [] };
   }
@@ -82,7 +117,7 @@ export function buildInsert(
   table: string,
   values: Readonly<Record<string, SqlParam>>,
 ): BuiltStatement {
-  const entries = Object.entries(values);
+  const entries = valueEntries("INSERT", values);
   if (entries.length === 0) {
     throw new QueryError("INSERT requires at least one column value");
   }
@@ -101,20 +136,20 @@ export function buildUpdate(
   values: Readonly<Record<string, SqlParam>>,
   where: Readonly<Record<string, SqlParam>>,
 ): BuiltStatement {
-  const valueEntries = Object.entries(values);
-  if (valueEntries.length === 0) {
+  const assigned = valueEntries("UPDATE", values);
+  if (assigned.length === 0) {
     throw new QueryError("UPDATE requires at least one column value");
   }
   const whereClause = buildWhere(where);
   if (whereClause.clause === "") {
     throw new QueryError("UPDATE requires a non-empty WHERE filter to avoid a full-table write");
   }
-  const assignments = valueEntries
+  const assignments = assigned
     .map(([column]) => `${quoteIdentifier(column)} = ?`)
     .join(", ");
   return {
     sql: `UPDATE ${qualifiedName(schema, table)} SET ${assignments}${whereClause.clause}`,
-    params: [...valueEntries.map(([, value]) => value), ...whereClause.params],
+    params: [...assigned.map(([, value]) => value), ...whereClause.params],
   };
 }
 

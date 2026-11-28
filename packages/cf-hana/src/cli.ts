@@ -1,35 +1,39 @@
+// cspell:words NEXTVAL
 import { attachSelfUpdate, registerSelfUpdateCommand } from "@saptools/core";
 import { Command } from "commander";
 
 import { connect } from "./api.js";
-import { buildWriteBackupPlan } from "./backup.js";
 import { ignoreBrokenPipe } from "./cli-broken-pipe.js";
-import { printEmptyColumnsHint, printEmptyTablesHint } from "./cli-catalog-hints.js";
+import {
+  enrichAndRethrowCountError,
+  printColumnsListingHint,
+  printEmptyTablesHint,
+} from "./cli-catalog-hints.js";
+import { persistCompactResult, printCompactionHint } from "./cli-compact-output.js";
 import { exitOnUncaughtError } from "./cli-last-resort.js";
-import { integerOption } from "./cli-options.js";
+import { formatUsageError, integerOption, parseQualifiedName } from "./cli-options.js";
 import {
   enrichAndRethrowQueryError,
   renamedColumnsNote,
   rethrowWithPrivilegeHint,
 } from "./cli-query-hints.js";
 import { registerResultCommands } from "./cli-results.js";
+import { assertStatementRunnable } from "./cli-statement-checks.js";
 import type { HanaClient } from "./client.js";
 import {
   CLI_NAME,
-  CLI_VERSION,
+  cliVersion,
   DEFAULT_AUTO_LIMIT,
   DEFAULT_CELL_LIMIT,
   ENV_PREFIX,
   MAX_CELL_LIMIT,
+  MAX_RESULT_TTL_MINUTES,
   PACKAGE_NAME,
 } from "./config.js";
-import { BackupRequiredError, CfHanaError, errorMessage } from "./errors.js";
+import { CfHanaError, DestructiveStatementError, errorMessage } from "./errors.js";
 import { formatCompactCsv, formatResult, formatTable } from "./format.js";
-import { createResultSession, tryCreateResultSession } from "./result-store.js";
-import type { ResultSession } from "./result-store.js";
-import { assertGuardAllows, inspectStatement, skipsAutoLimitForDocument } from "./safety.js";
-import { skipWhitespaceAndComments } from "./sql-scan.js";
-import { assertParamArity, classifyStatement } from "./statements.js";
+import { skipsAutoLimitForDocument } from "./safety.js";
+import { classifyStatement } from "./statements.js";
 import type {
   ConnectOptions,
   DbUserRole,
@@ -69,6 +73,8 @@ interface QueryCliOptions extends ConnectionCliOptions {
 
 /** The longest delay a Node.js timer supports; a larger one fires at once. */
 const MAX_TIMEOUT_MS = 2_147_483_647;
+/** The row cap fetches one row more than `--limit` to tell a capped result from an exact one. */
+const MAX_AUTO_LIMIT = Number.MAX_SAFE_INTEGER - 1;
 
 function print(text: string): void {
   process.stdout.write(`${text}\n`);
@@ -104,8 +110,14 @@ async function connectForCli(selector: string, options: ConnectOptions): Promise
   return client;
 }
 
-function fail(message: string): never {
-  process.stderr.write(`${CLI_NAME}: ${message}\n`);
+function fail(error: unknown): never {
+  process.stderr.write(`${CLI_NAME}: ${errorMessage(error)}\n`);
+  if (error instanceof DestructiveStatementError) {
+    process.stderr.write(
+      `${CLI_NAME}: on the command line that is --allow-destructive; ` +
+        "use it only when this exact statement is intended\n",
+    );
+  }
   process.exit(1);
 }
 
@@ -147,16 +159,11 @@ function parseFormat(format: string): OutputFormat {
   );
 }
 
-function parseQualifiedName(value: string): { readonly schema: string; readonly table: string } {
-  const dot = value.indexOf(".");
-  if (dot <= 0 || dot >= value.length - 1) {
-    throw new CfHanaError("CONFIG", `Expected schema.table but received "${value}"`);
-  }
-  return { schema: value.slice(0, dot), table: value.slice(dot + 1) };
-}
-
 function toConnectOptions(opts: ConnectionCliOptions): ConnectOptions {
   assertPositiveOption("--limit", opts.limit);
+  if (opts.limit !== undefined && opts.limit > MAX_AUTO_LIMIT) {
+    throw new CfHanaError("CONFIG", `--limit must be at most ${String(MAX_AUTO_LIMIT)}`);
+  }
   assertPositiveOption("--timeout", opts.timeout);
   if (opts.timeout !== undefined && opts.timeout > MAX_TIMEOUT_MS) {
     throw new CfHanaError(
@@ -194,9 +201,19 @@ function resolveCellLimit(value: number | undefined): number {
   return limit;
 }
 
-function assertQueryOptions(sql: string, opts: QueryCliOptions): void {
+function assertQueryOptionValues(opts: QueryCliOptions): void {
   resolveCellLimit(opts.cellLimit);
   assertPositiveOption("--result-ttl-minutes", opts.resultTtlMinutes);
+  if (opts.resultTtlMinutes !== undefined && opts.resultTtlMinutes > MAX_RESULT_TTL_MINUTES) {
+    throw new CfHanaError(
+      "CONFIG",
+      `--result-ttl-minutes must be at most ${String(MAX_RESULT_TTL_MINUTES)} (365 days)`,
+    );
+  }
+}
+
+/** `--save` and `--format` apply to reads only; checked once the statement itself is known to be runnable. */
+function assertQueryOptionsFit(sql: string, opts: QueryCliOptions): void {
   const isSelect = classifyStatement(sql) === "select";
   if (opts.save && !isSelect) {
     throw new CfHanaError("CONFIG", "--save is only available for SELECT/WITH statements");
@@ -209,48 +226,6 @@ function assertQueryOptions(sql: string, opts: QueryCliOptions): void {
   }
 }
 
-async function persistCompactResult(
-  result: QueryResult,
-  info: HanaClientInfo,
-  opts: QueryCliOptions,
-  truncatedCells: number,
-): Promise<ResultSession | undefined> {
-  const input = {
-    result,
-    info,
-    ...(opts.resultTtlMinutes === undefined ? {} : { ttlMinutes: opts.resultTtlMinutes }),
-  };
-  if (opts.save) {
-    const session = await createResultSession(input);
-    print(`ref=${session.ref}`);
-    return session;
-  }
-  if (!opts.autoSave || truncatedCells === 0) {
-    return void 0;
-  }
-  return await tryCreateResultSession(input);
-}
-
-function printCompactionHint(
-  truncatedCells: number,
-  session: ResultSession | undefined,
-  explicitlySaved: boolean,
-): void {
-  const prefix = `${CLI_NAME}: compacted ${String(truncatedCells)} cell(s);`;
-  if (session === undefined) {
-    process.stderr.write(`${prefix} rerun with --save or increase --cell-limit\n`);
-    return;
-  }
-  const saved = explicitlySaved ? "" : ` exact values auto-saved as ${session.ref};`;
-  process.stderr.write(
-    `${prefix}${saved} read a cell with ` +
-      `'${CLI_NAME} result show ${session.ref} --row <r> --column <c> --length <n>', ` +
-      "write one exactly with " +
-      `'${CLI_NAME} result export ${session.ref} --row <r> --column <c> --output <file>', ` +
-      "or increase --cell-limit\n",
-  );
-}
-
 async function printSelectResult(
   result: QueryResult,
   info: HanaClientInfo,
@@ -260,10 +235,13 @@ async function printSelectResult(
 ): Promise<void> {
   if (format === undefined) {
     const compact = formatCompactCsv(result, cellLimit);
-    const session = await persistCompactResult(result, info, opts, compact.truncatedCells);
+    const save = await persistCompactResult(result, info, opts, {
+      truncatedCells: compact.truncatedCells,
+      cellLimit,
+    });
     print(compact.text);
     if (compact.truncatedCells > 0) {
-      printCompactionHint(compact.truncatedCells, session, opts.save);
+      printCompactionHint(compact, save, opts.save);
     }
   } else {
     print(formatResult(result, format));
@@ -273,7 +251,10 @@ async function printSelectResult(
     process.stderr.write(`${renamedNote}\n`);
   }
   if (result.truncated) {
-    process.stderr.write(`${CLI_NAME}: row limit reached; rerun with --limit for more rows\n`);
+    process.stderr.write(
+      `${CLI_NAME}: row limit of ${String(opts.limit ?? DEFAULT_AUTO_LIMIT)} reached; rerun with ` +
+        "a larger --limit, or with --no-auto-limit, for more rows\n",
+    );
   }
 }
 
@@ -288,7 +269,8 @@ function printUncappedDocumentNote(sql: string, opts: QueryCliOptions): void {
 }
 
 const TABLE_LISTING_COLUMNS = ["SCHEMA", "TABLE", "TYPE"];
-const COLUMN_LISTING_COLUMNS = ["COLUMN", "TYPE", "LENGTH", "NULLABLE", "POSITION"];
+/** SCALE comes last so the original columns keep their positions. */
+const COLUMN_LISTING_COLUMNS = ["COLUMN", "TYPE", "LENGTH", "NULLABLE", "POSITION", "SCALE"];
 
 /** Catalog listings keep their header even when empty, so an empty listing never reads as a DML count. */
 function rowsToResult(rows: readonly QueryRow[], columnNames: readonly string[]): QueryResult {
@@ -341,65 +323,38 @@ function formatInfo(info: HanaClientInfo): string {
   ].join("\n");
 }
 
-/**
- * Refuse a statement the safety guard, the parameter count, or the
- * write-backup planner would reject, before any Cloud Foundry lookup or
- * database session. The guard goes first: under --read-only a write is
- * refused as a write whatever its parameters, rather than after the user
- * has fixed a parameter count for a statement that can never run. The
- * client repeats every check, so this only moves the failure earlier.
- */
-function assertStatementRunnable(
-  sql: string,
-  params: readonly string[],
-  options: ConnectOptions,
-): void {
-  if (skipWhitespaceAndComments(sql, 0) >= sql.length) {
-    throw new CfHanaError("CONFIG", "the SQL statement is empty");
-  }
-  try {
-    assertGuardAllows(sql, {
-      readOnly: options.readOnly ?? false,
-      allowDestructive: options.allowDestructive ?? false,
-    });
-  } catch (error) {
-    throwUnclassifiedStatementRefusal(sql, params);
-    throw error;
-  }
-  assertParamArity(sql, params);
-  buildWriteBackupPlan(sql, params);
-}
-
-/**
- * The guard refuses a statement it cannot classify (an unresolvable WITH,
- * for one) with a generic reason; the write-backup planner can say what is
- * actually wrong with it, so its refusal is the one reported.
- */
-function throwUnclassifiedStatementRefusal(sql: string, params: readonly string[]): void {
-  if (inspectStatement(sql).kind !== "unknown") {
-    return;
-  }
-  try {
-    buildWriteBackupPlan(sql, params);
-  } catch (error) {
-    if (error instanceof BackupRequiredError) {
-      throw error;
-    }
-  }
-}
-
 function withConnectionOptions(command: Command): Command {
   return command
     .option("--refresh", "deprecated compatibility flag; binding discovery is already live", false)
     .option("--role <role>", "HANA user role: runtime or hdi", "runtime")
     .option("--binding <name>", "select a HANA binding by service name")
     .option("--binding-index <n>", "select a HANA binding by index", integerOption("--binding-index"))
-    .option("--read-only", "block every DML and DDL statement", false)
-    .option("--allow-destructive", "permit destructive statements", false)
-    .option("--timeout <ms>", "connection and query timeout in milliseconds", integerOption("--timeout"))
+    .option(
+      "--read-only",
+      "run reads only: refuse everything but SELECT/WITH, and reads that lock rows " +
+        "(FOR UPDATE, FOR SHARE LOCK), write (SELECT ... INTO) or advance a sequence (NEXTVAL)",
+      false,
+    )
+    .option(
+      "--allow-destructive",
+      "run statements the guard blocks as destructive: DROP/TRUNCATE/ALTER, unscoped " +
+        "UPDATE/DELETE, unconditional MERGE DELETE, CALL, DO, ODBC escapes, and statements " +
+        "without a leading keyword",
+      false,
+    )
+    .option(
+      "--timeout <ms>",
+      "connect timeout and per-statement timeout in milliseconds (Cloud Foundry lookups and " +
+        "the SSH tunnel fallback take extra time)",
+      integerOption("--timeout"),
+    )
     .option("--limit <n>", "row cap auto-applied to bare SELECT statements", integerOption("--limit"))
     .option("--no-auto-limit", "disable the automatic SELECT row cap")
-    .option("--refresh-metadata", "bypass the 30-minute table/view metadata suggestion cache", false)
+    .option(
+      "--refresh-metadata",
+      "bypass the 30-minute table/view/synonym metadata suggestion cache",
+      false,
+    )
     .option(
       "--tunnel",
       "skip the direct connection attempt and connect via an SSH tunnel immediately",
@@ -407,7 +362,8 @@ function withConnectionOptions(command: Command): Command {
     )
     .option(
       "--refresh-tunnel",
-      "bypass a cached/live SSH tunnel and force a fresh establishment attempt",
+      "stop a cached SSH tunnel first, then connect as usual: directly with a fresh-tunnel " +
+        "fallback, or through a fresh tunnel at once with --tunnel",
       false,
     );
 }
@@ -422,26 +378,29 @@ function withFormattedConnectionOptions(command: Command): Command {
 
 async function runQuery(selector: string, sql: string, command: Command): Promise<void> {
   const opts = command.opts<QueryCliOptions>();
-  assertQueryOptions(sql, opts);
+  assertQueryOptionValues(opts);
   const cellLimit = resolveCellLimit(opts.cellLimit);
   const format = opts.format === undefined ? void 0 : parseFormat(opts.format);
   const connectOptions = toConnectOptions(opts);
   const params = opts.param ?? [];
   assertStatementRunnable(sql, params, connectOptions);
+  assertQueryOptionsFit(sql, opts);
   const client = await connectForCli(selector, connectOptions);
   try {
     let backup: Awaited<ReturnType<HanaClient["backupWriteStatement"]>>;
     try {
       backup = await client.backupWriteStatement(sql, params);
     } catch (error) {
-      await enrichAndRethrowQueryError(error, client, sql, opts.refreshMetadata);
+      // The failing SQL is the derived pre-image SELECT, not the user's write.
+      process.stderr.write(`${CLI_NAME}: the pre-write backup failed, so the write was not run\n`);
+      await enrichAndRethrowQueryError(error, client, sql, opts.refreshMetadata, connectOptions.autoLimit);
     }
     if (backup !== undefined) {
-      process.stderr.write(`${CLI_NAME}: backup saved to ${backup.directory}\n`);
+      process.stderr.write(`${CLI_NAME}: backup saved to ${backup.backupPath}\n`);
     }
     const result = await client.query(sql, params).catch(
       async (error: unknown): Promise<QueryResult> =>
-        await enrichAndRethrowQueryError(error, client, sql, opts.refreshMetadata),
+        await enrichAndRethrowQueryError(error, client, sql, opts.refreshMetadata, connectOptions.autoLimit),
     );
     if (result.statement === "select") {
       await printSelectResult(result, client.info, opts, cellLimit, format);
@@ -493,20 +452,19 @@ async function runColumns(selector: string, target: string, command: Command): P
   const format = parseFormat(opts.format);
   const client = await connectForCli(selector, toConnectOptions(opts));
   try {
-    const columns = await client.listColumns(schema, table).catch((error: unknown): never =>
+    const listing = await client.describeColumns(schema, table).catch((error: unknown): never =>
       rethrowWithPrivilegeHint(error, client, schema),
     );
-    const rows: readonly QueryRow[] = columns.map((column) => ({
+    const rows: readonly QueryRow[] = listing.columns.map((column) => ({
       COLUMN: column.name,
       TYPE: column.dataType,
       LENGTH: column.length ?? null,
       NULLABLE: column.nullable,
       POSITION: column.position,
+      SCALE: column.scale ?? null,
     }));
     print(formatResult(rowsToResult(rows, COLUMN_LISTING_COLUMNS), format, "COLUMN"));
-    if (rows.length === 0) {
-      await printEmptyColumnsHint(client, schema, table);
-    }
+    await printColumnsListingHint(client, schema, table, listing);
   } finally {
     await client.close();
   }
@@ -517,8 +475,9 @@ async function runCount(selector: string, target: string, command: Command): Pro
   const { schema, table } = parseQualifiedName(target);
   const client = await connectForCli(selector, toConnectOptions(opts));
   try {
-    const total = await client.count({ schema, table }).catch((error: unknown): never =>
-      rethrowWithPrivilegeHint(error, client, schema),
+    const total = await client.count({ schema, table }).catch(
+      async (error: unknown): Promise<never> =>
+        await enrichAndRethrowCountError(error, client, schema, table, opts.refreshMetadata),
     );
     print(String(total));
   } finally {
@@ -563,7 +522,8 @@ async function runInfo(selector: string, command: Command): Promise<void> {
 const QUERY_OUTPUT_HELP = `
 Output shapes:
   default SELECT: compact CSV (cells may be shortened to --cell-limit)
-  --format json: [{COLUMN: value, ...}] (lossless; NULL, '' and 'NULL' stay apart)
+  --format json: [{COLUMN: value, ...}] (full values; NULL, '' and 'NULL' stay apart;
+                 TIMESTAMP carries milliseconds, the precision the driver reads)
   --format json-compact: [value, ...] for one column; multiple columns use objects
   --format csv: RFC 4180 CSV with full values (NULL is an empty field)
   --format table: aligned table with full values (NULL prints as NULL)
@@ -575,8 +535,9 @@ JSON shapes:
 `;
 const COLUMNS_OUTPUT_HELP = `
 JSON shapes:
-  json: [{COLUMN,TYPE,LENGTH,NULLABLE,POSITION}]
+  json: [{COLUMN,TYPE,LENGTH,NULLABLE,POSITION,SCALE}]
   json-compact: [COLUMN, ...]
+A synonym lists the columns of the object it stands for, named on stderr.
 `;
 
 function registerQueryCommand(program: Command): void {
@@ -638,12 +599,18 @@ function registerConnectionCommands(program: Command): void {
 
 function buildProgram(): Command {
   // Every command first checks npm (at most once an hour) and re-runs itself on a newer release; see `@saptools/core`.
-  const selfUpdate = { packageName: PACKAGE_NAME, currentVersion: CLI_VERSION, binName: CLI_NAME, envPrefix: ENV_PREFIX };
+  const version = cliVersion();
+  const selfUpdate = { packageName: PACKAGE_NAME, currentVersion: version, binName: CLI_NAME, envPrefix: ENV_PREFIX };
   const program = new Command();
   program
     .name(CLI_NAME)
     .description("Run SQL against SAP HANA Cloud databases bound to a Cloud Foundry app")
-    .version(CLI_VERSION);
+    .version(version)
+    .configureOutput({
+      outputError: (text, write) => {
+        write(formatUsageError(text));
+      },
+    });
   attachSelfUpdate(program, selfUpdate);
   registerQueryCommand(program);
   registerCatalogCommands(program);
@@ -658,5 +625,5 @@ exitOnUncaughtError();
 try {
   await buildProgram().parseAsync(process.argv);
 } catch (error) {
-  fail(errorMessage(error));
+  fail(error);
 }

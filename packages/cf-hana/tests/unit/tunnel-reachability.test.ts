@@ -11,7 +11,7 @@ import type { TLSSocket } from "node:tls";
 import { afterAll, afterEach, describe, expect, it } from "vitest";
 
 import { allocateLocalPort } from "../../src/tunnel/process.js";
-import { probeTlsEndpoint } from "../../src/tunnel/reachability.js";
+import { probeTlsEndpoint, probeTunnelTls } from "../../src/tunnel/reachability.js";
 import type { ProbeSocketOptions } from "../../src/tunnel/reachability.js";
 
 const servers: Server[] = [];
@@ -144,5 +144,46 @@ describe("probeTlsEndpoint", () => {
 
       await expect(probeTlsEndpoint("localhost", port, otherAuthority.cert, 2_000)).resolves.toBe(false);
     });
+
+    it("through a local forward, resolves true when the certificate names the host the forward leads to", async () => {
+      const server = selfSignedLocalhost("forwarded");
+      const port = await tlsServerWith(server);
+
+      await expect(probeTunnelTls(port, "localhost", server.cert, 2_000)).resolves.toBe(true);
+    });
+
+    it("through a local forward, resolves false when the certificate does not name that host", async () => {
+      const server = selfSignedLocalhost("forwarded-b");
+      const port = await tlsServerWith(server);
+
+      await expect(probeTunnelTls(port, "db.example.internal", server.cert, 2_000)).resolves.toBe(false);
+    });
+  });
+});
+
+describe("probeTunnelTls", () => {
+  it("opens its socket to the local forward, sending the host it leads to as SNI and certificate name", async () => {
+    const seen: ProbeSocketOptions[] = [];
+    const port = await allocateLocalPort();
+
+    await probeTunnelTls(port, "db.example.internal", "binding-ca", 100, (options, _onSecure) => {
+      seen.push({ ...options });
+      throw new Error("not connecting in this test");
+    });
+
+    expect(seen).toEqual([
+      { host: "127.0.0.1", port, ca: "binding-ca", useTLS: true, servername: "db.example.internal" },
+    ]);
+  });
+
+  it("resolves false when the forward accepts TCP but never answers the TLS handshake, like a hung tunnel", async () => {
+    const hung = createServer((socket) => {
+      sockets.push(socket);
+    });
+    const port = await listen(hung);
+    const started = Date.now();
+
+    await expect(probeTunnelTls(port, "db.example.internal", "", 300)).resolves.toBe(false);
+    expect(Date.now() - started).toBeLessThan(2_000);
   });
 });

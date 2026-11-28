@@ -1,3 +1,4 @@
+// cspell:words unpartitioned
 import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, extname, join } from "node:path";
@@ -11,6 +12,8 @@ import {
 } from "../../src/backup.js";
 import type { SqlBackupWriteInput } from "../../src/backup.js";
 import { BackupRequiredError } from "../../src/errors.js";
+
+const BACKUP_SUFFIX = "[0-9a-f]{8}";
 
 let rootDir: string;
 
@@ -296,56 +299,55 @@ describe("write backup planning", () => {
   });
 
   describe("WITH-prefixed writes", () => {
-    it("derives the same SELECT for a WITH-prefixed DELETE as the non-WITH equivalent", () => {
-      const plainPlan = buildWriteBackupPlan("DELETE FROM ORDERS WHERE STATUS = ?", ["OPEN"]);
-      const withPlan = buildWriteBackupPlan(
-        "WITH x AS (SELECT 1 FROM DUMMY) DELETE FROM ORDERS WHERE STATUS = ?",
-        ["OPEN"],
-      );
-      expect(withPlan?.operation).toBe("delete");
-      expect(withPlan?.selectSql).toBe(plainPlan?.selectSql);
-      expect(withPlan?.selectParams).toEqual(plainPlan?.selectParams);
-      // The audit-trail statementSql keeps the full original, WITH included.
-      expect(withPlan?.statementSql).toBe(
-        "WITH x AS (SELECT 1 FROM DUMMY) DELETE FROM ORDERS WHERE STATUS = ?",
-      );
+    // The backup SELECT keeps the CTE list: the write's WHERE (or MERGE
+    // source) can read a CTE, and without the list that name would read a
+    // real table of the same name instead, or fail on HANA.
+    it("keeps the CTE list in front of a WITH-prefixed DELETE's backup SELECT", () => {
+      expect(
+        buildWriteBackupPlan(
+          "WITH x AS (SELECT 1 FROM DUMMY) DELETE FROM ORDERS WHERE STATUS = ?",
+          ["OPEN"],
+        ),
+      ).toEqual({
+        operation: "delete",
+        // The audit-trail statementSql keeps the full original, WITH included.
+        statementSql: "WITH x AS (SELECT 1 FROM DUMMY) DELETE FROM ORDERS WHERE STATUS = ?",
+        selectSql: "WITH x AS (SELECT 1 FROM DUMMY) SELECT * FROM ORDERS WHERE STATUS = ?",
+        selectParams: ["OPEN"],
+      });
     });
 
-    it("derives the same SELECT for a WITH-prefixed UPDATE as the non-WITH equivalent", () => {
-      const plainPlan = buildWriteBackupPlan(
-        "UPDATE ORDERS SET STATUS = ? WHERE ID = ?",
-        ["DONE", 7],
-      );
-      const withPlan = buildWriteBackupPlan(
-        "WITH x AS (SELECT 1 FROM DUMMY) UPDATE ORDERS SET STATUS = ? WHERE ID = ?",
-        ["DONE", 7],
-      );
-      expect(withPlan?.operation).toBe("update");
-      expect(withPlan?.selectSql).toBe(plainPlan?.selectSql);
-      expect(withPlan?.selectParams).toEqual(plainPlan?.selectParams);
+    it("keeps the CTE list in front of a WITH-prefixed UPDATE's backup SELECT", () => {
+      expect(
+        buildWriteBackupPlan(
+          "WITH x AS (SELECT 1 FROM DUMMY) UPDATE ORDERS SET STATUS = ? WHERE ID = ?",
+          ["DONE", 7],
+        ),
+      ).toMatchObject({
+        operation: "update",
+        selectSql: "WITH x AS (SELECT 1 FROM DUMMY) SELECT * FROM ORDERS WHERE ID = ?",
+        selectParams: [7],
+      });
     });
 
-    it("derives the same SELECT for a WITH-prefixed UPSERT as the non-WITH equivalent", () => {
-      const plainPlan = buildWriteBackupPlan("UPSERT ORDERS VALUES (?, ?) WHERE ID = ?", [
-        7,
-        "DONE",
-        7,
-      ]);
-      const withPlan = buildWriteBackupPlan(
-        "WITH x AS (SELECT 1 FROM DUMMY) UPSERT ORDERS VALUES (?, ?) WHERE ID = ?",
-        [7, "DONE", 7],
-      );
-      expect(withPlan?.operation).toBe("upsert");
-      expect(withPlan?.selectSql).toBe(plainPlan?.selectSql);
-      expect(withPlan?.selectParams).toEqual(plainPlan?.selectParams);
+    it("keeps the CTE list in front of a WITH-prefixed UPSERT's backup SELECT", () => {
+      expect(
+        buildWriteBackupPlan(
+          "WITH x AS (SELECT 1 FROM DUMMY) UPSERT ORDERS VALUES (?, ?) WHERE ID = ?",
+          [7, "DONE", 7],
+        ),
+      ).toMatchObject({
+        operation: "upsert",
+        selectSql: "WITH x AS (SELECT 1 FROM DUMMY) SELECT * FROM ORDERS WHERE ID = ?",
+        selectParams: [7],
+      });
     });
 
-    it("derives the same exact matched-row pre-image for a WITH-prefixed MERGE INTO", () => {
-      // This is the case that specifically requires slicing to a substring
-      // starting at the real keyword rather than passing the full WITH-
-      // prefixed string through: the MERGE builder locates its INTO/DELTA
-      // branch by an absolute token position (token[1]), which only lines
-      // up correctly when the string actually starts at MERGE.
+    it("derives the exact matched-row pre-image for a WITH-prefixed MERGE INTO", () => {
+      // The MERGE builder locates its INTO/DELTA branch by an absolute token
+      // position (token[1]), which only lines up when the string it reads
+      // starts at MERGE, so the CTE list is cut off before that builder runs
+      // and put back in front of the SELECT it returns.
       const mergeSql =
         "MERGE INTO ORDERS target USING SOURCE_ROWS source ON target.ID = source.ID " +
         "WHEN MATCHED THEN DELETE";
@@ -354,12 +356,14 @@ describe("write backup planning", () => {
       const withPlan = buildWriteBackupPlan(withSql);
 
       expect(withPlan?.operation).toBe("merge");
-      expect(withPlan?.selectSql).toBe(plainPlan?.selectSql);
+      expect(withPlan?.selectSql).toBe(
+        `WITH x AS (SELECT 1 FROM DUMMY) ${plainPlan?.selectSql ?? "<no plain plan>"}`,
+      );
       expect(withPlan?.selectParams).toEqual(plainPlan?.selectParams);
       expect(withPlan?.statementSql).toBe(withSql);
     });
 
-    it("resolves the real keyword past multiple CTE definitions", () => {
+    it("resolves the real keyword past multiple CTE definitions and keeps them all", () => {
       const withPlan = buildWriteBackupPlan(
         "WITH a AS (SELECT 1 FROM DUMMY), b AS (SELECT 2 FROM DUMMY) " +
           "DELETE FROM ORDERS WHERE STATUS = ?",
@@ -367,20 +371,22 @@ describe("write backup planning", () => {
       );
       expect(withPlan).toMatchObject({
         operation: "delete",
-        selectSql: "SELECT * FROM ORDERS WHERE STATUS = ?",
+        selectSql:
+          "WITH a AS (SELECT 1 FROM DUMMY), b AS (SELECT 2 FROM DUMMY) " +
+          "SELECT * FROM ORDERS WHERE STATUS = ?",
         selectParams: ["OPEN"],
       });
     });
 
-    it("re-slices parameters correctly when the CTE itself uses a placeholder", () => {
+    it("keeps a CTE placeholder's value, in front of the WHERE values", () => {
       const plan = buildWriteBackupPlan(
         "WITH x AS (SELECT * FROM T2 WHERE Y = ?) DELETE FROM ORDERS WHERE ID = ?",
         ["cte-value", 7],
       );
       expect(plan).toMatchObject({
         operation: "delete",
-        selectSql: "SELECT * FROM ORDERS WHERE ID = ?",
-        selectParams: [7],
+        selectSql: "WITH x AS (SELECT * FROM T2 WHERE Y = ?) SELECT * FROM ORDERS WHERE ID = ?",
+        selectParams: ["cte-value", 7],
       });
     });
 
@@ -397,17 +403,17 @@ describe("write backup planning", () => {
     });
 
     it("derives a correct backup plan for a quoted-CTE-name write, matching its unquoted equivalent", () => {
-      const plainPlan = buildWriteBackupPlan("DELETE FROM ORDERS WHERE STATUS = ?", ["OPEN"]);
-      const quotedPlan = buildWriteBackupPlan(
-        'WITH "x" AS (SELECT 1 FROM DUMMY) DELETE FROM ORDERS WHERE STATUS = ?',
-        ["OPEN"],
-      );
-      expect(quotedPlan?.operation).toBe("delete");
-      expect(quotedPlan?.selectSql).toBe(plainPlan?.selectSql);
-      expect(quotedPlan?.selectParams).toEqual(plainPlan?.selectParams);
-      expect(quotedPlan?.statementSql).toBe(
-        'WITH "x" AS (SELECT 1 FROM DUMMY) DELETE FROM ORDERS WHERE STATUS = ?',
-      );
+      expect(
+        buildWriteBackupPlan(
+          'WITH "x" AS (SELECT 1 FROM DUMMY) DELETE FROM ORDERS WHERE STATUS = ?',
+          ["OPEN"],
+        ),
+      ).toEqual({
+        operation: "delete",
+        statementSql: 'WITH "x" AS (SELECT 1 FROM DUMMY) DELETE FROM ORDERS WHERE STATUS = ?',
+        selectSql: 'WITH "x" AS (SELECT 1 FROM DUMMY) SELECT * FROM ORDERS WHERE STATUS = ?',
+        selectParams: ["OPEN"],
+      });
     });
 
     it("refuses (rather than silently skipping) the backup for a genuinely unparseable WITH-led statement", () => {
@@ -479,8 +485,17 @@ describe("writeSqlBackup", () => {
 
     expect(record.directory).toBe(join(cfHanaBackupRoot(saptoolsRoot), "202606"));
     expect(dirname(record.backupPath)).toBe(record.directory);
+    // The random suffix keeps two backups of the same selector and millisecond apart.
     expect(basename(record.backupPath)).toMatch(
-      /^eu10-example-org-space-demo-app-demo-update-2026-06-23T120000000Z\.sql$/,
+      new RegExp(
+        `^eu10-example-org-space-demo-app-demo-update-2026-06-23T120000000Z-${BACKUP_SUFFIX}\\.sql$`,
+      ),
+    );
+    expect(basename(record.statementPath)).toBe(
+      basename(record.backupPath).replace(/\.sql$/, ".statement.sql"),
+    );
+    expect(basename(record.metadataPath)).toBe(
+      basename(record.backupPath).replace(/\.sql$/, ".json"),
     );
     expect(extname(record.backupPath)).toBe(".sql");
     await expect(readFile(record.statementPath, "utf8")).resolves.toBe(

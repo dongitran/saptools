@@ -4,6 +4,25 @@ import type { QueryResultColumn, SqlParam } from "./types.js";
 type Row = Record<string, SqlParam>;
 type CellNormalizer = (value: SqlParam) => SqlParam;
 
+/**
+ * Build a row whose every column is an own data property. Assigning
+ * `row[name] = value` instead runs the inherited `__proto__` setter for a
+ * column aliased `__proto__`, which drops a scalar and turns a Buffer into the
+ * row's prototype.
+ */
+export function createRow(entries: Iterable<readonly [string, SqlParam]>): Row {
+  return Object.fromEntries(entries);
+}
+
+/**
+ * The value of one column of a row, read from an own property only: a column
+ * the row does not hold is NULL, never an inherited member such as
+ * `constructor` or `Object.prototype` itself.
+ */
+export function rowCell(row: Readonly<Row>, name: string): SqlParam {
+  return Object.hasOwn(row, name) ? (row[name] ?? null) : null;
+}
+
 function normalizeBooleanCell(value: SqlParam): SqlParam {
   if (value === 0) {
     return false;
@@ -114,16 +133,22 @@ function normalizeRow(
 ): Row {
   let normalizedRow: Row | undefined;
   for (const [name, normalize] of normalizers) {
-    const value = row[name];
-    if (value === undefined) {
+    if (!Object.hasOwn(row, name)) {
       continue;
     }
+    const value = rowCell(row, name);
     const normalizedValue = normalize(value);
     if (normalizedValue === value) {
       continue;
     }
     normalizedRow ??= { ...row };
-    normalizedRow[name] = normalizedValue;
+    // Defined rather than assigned, for the same reason as in `createRow`.
+    Object.defineProperty(normalizedRow, name, {
+      value: normalizedValue,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
   }
   return normalizedRow ?? row;
 }

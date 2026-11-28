@@ -1,5 +1,5 @@
+// cspell:words REGEXPR
 import { QueryError } from "./errors.js";
-import type { CatalogObjectInfo } from "./metadata-cache.js";
 import { skipLineComment } from "./sql-scan.js";
 
 export interface MissingObjectName {
@@ -13,7 +13,6 @@ const INVALID_OBJECT_PATTERNS = [
   /could\s+not\s+find\s+(?:table|view|object)/i,
 ];
 
-const REF_KEYWORDS = new Set(["FROM", "JOIN", "UPDATE", "INTO", "TABLE"]);
 const STOP_WORDS = new Set([
   "AS",
   "ON",
@@ -30,7 +29,33 @@ const STOP_WORDS = new Set([
   "CROSS",
   "JOIN",
 ]);
+/** Words that end a FROM entry, so a table they follow has no alias. */
+const NOT_AN_ALIAS = new Set([
+  ...STOP_WORDS,
+  "GROUP",
+  "ORDER",
+  "HAVING",
+  "LIMIT",
+  "OFFSET",
+  "UNION",
+  "INTERSECT",
+  "EXCEPT",
+  "MINUS",
+  "FOR",
+  "WITH",
+  "INTO",
+  "SELECT",
+]);
 const CTE_FOLLOWERS = new Set(["AS"]);
+/** Functions that take a FROM in their argument list (`EXTRACT(YEAR FROM D)`), which names no table. */
+const FROM_ARGUMENT_FUNCTIONS = new Set([
+  "EXTRACT",
+  "TRIM",
+  "SUBSTRING_REGEXPR",
+  "LOCATE_REGEXPR",
+  "OCCURRENCES_REGEXPR",
+  "REPLACE_REGEXPR",
+]);
 
 type TokenKind = "word" | "quoted" | "dot" | "comma" | "open" | "close" | "other";
 
@@ -149,46 +174,58 @@ function tokenize(sql: string): readonly Token[] {
   return tokens;
 }
 
-function upper(token: Token | undefined): string {
-  return token?.text.toUpperCase() ?? "";
+/** The keyword a token spells; a quoted identifier is never a keyword. */
+function keyword(token: Token | undefined): string {
+  return token?.kind === "word" ? token.text.toUpperCase() : "";
 }
 
 function isIdentifier(token: Token | undefined): token is Token {
   return token?.kind === "word" || token?.kind === "quoted";
 }
 
-function readName(
+/** HANA upper-cases an unquoted identifier and keeps a quoted one exactly as written. */
+function resolvedIdentifier(token: Token): string {
+  return token.kind === "word" ? token.text.toUpperCase() : token.text;
+}
+
+interface NameTokens {
+  readonly schema: Token | undefined;
+  readonly object: Token;
+  readonly next: number;
+}
+
+function readNameTokens(
   tokens: readonly Token[],
   start: number,
   allowFollowingParens = false,
-): { readonly name: MissingObjectName; readonly next: number } | undefined {
+): NameTokens | undefined {
   const first = tokens[start];
   if (!isIdentifier(first)) {
     return undefined;
   }
-
-  let next = start + 1;
-  let schema: string | undefined;
-  let name = first.text;
-  const maybeObject = tokens[next + 1];
-  if (tokens[next]?.kind === "dot" && isIdentifier(maybeObject)) {
-    schema = name;
-    name = maybeObject.text;
-    next += 2;
-  }
-  if (!allowFollowingParens && tokens[next]?.kind === "open") {
+  const second = tokens[start + 2];
+  const read: NameTokens =
+    tokens[start + 1]?.kind === "dot" && isIdentifier(second)
+      ? { schema: first, object: second, next: start + 3 }
+      : { schema: undefined, object: first, next: start + 1 };
+  if (!allowFollowingParens && tokens[read.next]?.kind === "open") {
     return undefined;
   }
-  return { name: schema === undefined ? { name } : { schema, name }, next };
+  return read;
 }
 
+function spellName(read: NameTokens, spell: (token: Token) => string): MissingObjectName {
+  const name = spell(read.object);
+  return read.schema === undefined ? { name } : { schema: spell(read.schema), name };
+}
 
+/** HANA prints the names in its own error text as stored, so they are kept as printed. */
 function firstNameFromText(text: string): MissingObjectName | undefined {
   const tokens = tokenize(text);
   for (let index = 0; index < tokens.length; index += 1) {
-    const read = readName(tokens, index, true);
+    const read = readNameTokens(tokens, index, true);
     if (read !== undefined) {
-      return read.name;
+      return spellName(read, (token) => token.text);
     }
   }
   return undefined;
@@ -247,20 +284,21 @@ export function extractMissingObjectNameFromError(error: unknown): MissingObject
   return undefined;
 }
 
+/** CTE names as HANA resolves them, so a reference matches only the CTE HANA would use. */
 function cteNames(tokens: readonly Token[]): ReadonlySet<string> {
   const names = new Set<string>();
-  if (upper(tokens[0]) !== "WITH") {
+  if (keyword(tokens[0]) !== "WITH") {
     return names;
   }
 
   let depth = 0;
   for (let index = 1; index < tokens.length; index += 1) {
     const token = tokens[index];
-    if (depth === 0 && upper(token) === "SELECT") {
+    if (depth === 0 && keyword(token) === "SELECT") {
       break;
     }
-    if (depth === 0 && isIdentifier(token) && CTE_FOLLOWERS.has(upper(tokens[index + 1]))) {
-      names.add(token.text.toUpperCase());
+    if (depth === 0 && isIdentifier(token) && CTE_FOLLOWERS.has(keyword(tokens[index + 1]))) {
+      names.add(resolvedIdentifier(token));
     }
     if (token?.kind === "open") {
       depth += 1;
@@ -271,187 +309,261 @@ function cteNames(tokens: readonly Token[]): ReadonlySet<string> {
   return names;
 }
 
-export function extractMissingObjectName(sql: string): MissingObjectName | undefined {
+/** The FROM keywords that sit directly inside `EXTRACT(...)`, `TRIM(...)` and the like. */
+function argumentFromIndexes(tokens: readonly Token[]): ReadonlySet<number> {
+  const indexes = new Set<number>();
+  const enclosingTakesFrom: boolean[] = [];
+  for (let index = 0; index < tokens.length; index += 1) {
+    const token = tokens[index];
+    if (token?.kind === "open") {
+      enclosingTakesFrom.push(FROM_ARGUMENT_FUNCTIONS.has(keyword(tokens[index - 1])));
+    } else if (token?.kind === "close") {
+      enclosingTakesFrom.pop();
+    } else if (enclosingTakesFrom.at(-1) === true && keyword(token) === "FROM") {
+      indexes.add(index);
+    }
+  }
+  return indexes;
+}
+
+function introducesTable(tokens: readonly Token[], index: number): boolean {
+  const word = keyword(tokens[index]);
+  const previous = keyword(tokens[index - 1]);
+  switch (word) {
+    case "FROM":
+    case "JOIN":
+      return true;
+    case "UPDATE":
+      return previous !== "FOR";
+    case "INTO":
+      return previous === "INSERT" || previous === "MERGE";
+    case "TABLE":
+      return previous === "TRUNCATE";
+    default:
+      return false;
+  }
+}
+
+interface AliasRead {
+  readonly alias: string | undefined;
+  readonly next: number;
+}
+
+/** A table's `AS alias` or bare alias, as HANA resolves it, and the index after it. */
+function readAlias(tokens: readonly Token[], index: number): AliasRead {
+  const token = tokens[index];
+  if (keyword(token) === "AS") {
+    const alias = tokens[index + 1];
+    return isIdentifier(alias)
+      ? { alias: resolvedIdentifier(alias), next: index + 2 }
+      : { alias: undefined, next: index };
+  }
+  if (!isIdentifier(token) || NOT_AN_ALIAS.has(keyword(token))) {
+    return { alias: undefined, next: index };
+  }
+  return { alias: resolvedIdentifier(token), next: index + 1 };
+}
+
+/** The index after the parenthesized group that opens at `open`. */
+function afterGroup(tokens: readonly Token[], open: number): number {
+  let depth = 0;
+  for (let index = open; index < tokens.length; index += 1) {
+    const kind = tokens[index]?.kind;
+    if (kind === "open") {
+      depth += 1;
+    } else if (kind === "close") {
+      depth -= 1;
+      if (depth === 0) {
+        return index + 1;
+      }
+    }
+  }
+  return tokens.length;
+}
+
+interface TableReference {
+  readonly position: number;
+  readonly name: MissingObjectName;
+  readonly alias: string | undefined;
+}
+
+interface ListEntry {
+  readonly reference: TableReference | undefined;
+  readonly next: number;
+}
+
+/**
+ * One entry of a FROM list: a table, or a derived table or table function,
+ * which is stepped over (a FROM inside it is read where it appears).
+ */
+function readListEntry(
+  tokens: readonly Token[],
+  start: number,
+  allowFollowingParens: boolean,
+): ListEntry | undefined {
+  const read = readNameTokens(tokens, start, allowFollowingParens);
+  if (read !== undefined) {
+    if (read.schema === undefined && STOP_WORDS.has(keyword(read.object))) {
+      return undefined;
+    }
+    const alias = readAlias(tokens, read.next);
+    const reference = { position: start, name: spellName(read, resolvedIdentifier), alias: alias.alias };
+    return { reference, next: alias.next };
+  }
+  const open = readNameTokens(tokens, start, true)?.next ?? start;
+  if (tokens[open]?.kind !== "open") {
+    return undefined;
+  }
+  return { reference: undefined, next: readAlias(tokens, afterGroup(tokens, open)).next };
+}
+
+/** The tables named right after FROM, JOIN, UPDATE, INTO or TABLE, through a comma list. */
+function referenceList(tokens: readonly Token[], keywordIndex: number): readonly TableReference[] {
+  const references: TableReference[] = [];
+  const isInto = keyword(tokens[keywordIndex]) === "INTO";
+  let entry = readListEntry(tokens, keywordIndex + 1, isInto);
+  while (entry !== undefined) {
+    if (entry.reference !== undefined) {
+      references.push(entry.reference);
+    }
+    entry =
+      tokens[entry.next]?.kind === "comma" ? readListEntry(tokens, entry.next + 1, false) : undefined;
+  }
+  return references;
+}
+
+function tableReferences(sql: string): readonly TableReference[] {
   const tokens = tokenize(sql.replace(/^;+|;+$/g, ""));
   const ctes = cteNames(tokens);
-  let candidate: MissingObjectName | undefined;
+  const argumentFromKeywords = argumentFromIndexes(tokens);
+  const references: TableReference[] = [];
   for (let index = 0; index < tokens.length; index += 1) {
-    const word = upper(tokens[index]);
-    if (!REF_KEYWORDS.has(word)) {
+    if (argumentFromKeywords.has(index) || !introducesTable(tokens, index)) {
       continue;
     }
-    if (word === "TABLE" && upper(tokens[index - 1]) !== "TRUNCATE") {
-      continue;
-    }
-    if (
-      word === "INTO" &&
-      !(upper(tokens[index - 1]) === "INSERT" || upper(tokens[index - 1]) === "MERGE")
-    ) {
-      continue;
-    }
-    const read = readName(tokens, index + 1, word === "INTO");
-    if (read === undefined) {
-      continue;
-    }
-    if (read.name.schema === undefined && ctes.has(read.name.name.toUpperCase())) {
-      continue;
-    }
-    if (STOP_WORDS.has(read.name.name.toUpperCase())) {
-      continue;
-    }
-    candidate = read.name;
-    let next = read.next;
-    if (isIdentifier(tokens[next]) && !STOP_WORDS.has(upper(tokens[next]))) {
-      next += 1;
-    }
-    while (tokens[next]?.kind === "comma") {
-      const commaRead = readName(tokens, next + 1);
-      if (commaRead === undefined) {
-        break;
-      }
-      if (!(commaRead.name.schema === undefined && ctes.has(commaRead.name.name.toUpperCase()))) {
-        candidate = commaRead.name;
-      }
-      next = commaRead.next;
-      if (isIdentifier(tokens[next]) && !STOP_WORDS.has(upper(tokens[next]))) {
-        next += 1;
+    for (const reference of referenceList(tokens, index)) {
+      if (reference.name.schema !== undefined || !ctes.has(reference.name.name)) {
+        references.push(reference);
       }
     }
   }
-  return candidate;
+  return references.sort((left, right) => left.position - right.position);
 }
 
-function singular(value: string): string {
-  if (value.endsWith("ES")) {
-    return value.slice(0, -2);
+/**
+ * Every table or view a statement names, in order of appearance, as HANA
+ * resolves the names (unquoted ones upper-cased). CTE references are left out;
+ * an unqualified name has no schema, which means the connection's schema.
+ */
+export function extractReferencedObjectNames(sql: string): readonly MissingObjectName[] {
+  return tableReferences(sql).map((reference) => reference.name);
+}
+
+export interface ReferencedTable extends MissingObjectName {
+  /** The alias the statement gives the table, as HANA resolves it. */
+  readonly alias?: string;
+}
+
+/** {@link extractReferencedObjectNames} with the alias each table is given. */
+export function extractReferencedTables(sql: string): readonly ReferencedTable[] {
+  return tableReferences(sql).map(({ name, alias }) => (alias === undefined ? name : { ...name, alias }));
+}
+
+function tableName(table: MissingObjectName): MissingObjectName {
+  return table.schema === undefined ? { name: table.name } : { schema: table.schema, name: table.name };
+}
+
+/** The table a column qualifier names: `schema.table`, else an alias, then a table name, exactly and then in any case. */
+function qualifiedTable(
+  tables: readonly ReferencedTable[],
+  qualifier: readonly string[],
+): MissingObjectName | undefined {
+  const [first, second] = qualifier.slice(-2);
+  if (first === undefined) {
+    return undefined;
   }
-  if (value.endsWith("S")) {
-    return value.slice(0, -1);
+  if (second !== undefined) {
+    return { schema: first, name: second };
   }
-  return value;
+  const folded = first.toUpperCase();
+  return (
+    tables.find((table) => table.alias === first) ??
+    tables.find((table) => table.name === first) ??
+    tables.find((table) => table.alias?.toUpperCase() === folded) ??
+    tables.find((table) => table.name.toUpperCase() === folded)
+  );
 }
 
-function norm(value: string): string {
-  return value.toUpperCase().replace(/[^A-Z0-9]+/g, "");
-}
-
-function distance(a: string, b: string): number {
-  const previous = Array.from({ length: b.length + 1 }, (_value, index) => index);
-  for (let leftIndex = 1; leftIndex <= a.length; leftIndex += 1) {
-    let last = leftIndex - 1;
-    previous[0] = leftIndex;
-    for (let rightIndex = 1; rightIndex <= b.length; rightIndex += 1) {
-      const old = previous[rightIndex] ?? 0;
-      previous[rightIndex] = Math.min(
-        (previous[rightIndex] ?? 0) + 1,
-        (previous[rightIndex - 1] ?? 0) + 1,
-        last + (a.charAt(leftIndex - 1) === b.charAt(rightIndex - 1) ? 0 : 1),
-      );
-      last = old;
+/**
+ * The tables an invalid column can belong to: the one its qualifier names (an
+ * alias, a table, or `schema.table`), else every table the statement names,
+ * each once, in order.
+ */
+export function tablesForColumn(sql: string, qualifier: readonly string[]): readonly MissingObjectName[] {
+  const tables = extractReferencedTables(sql);
+  const named = qualifiedTable(tables, qualifier);
+  if (named !== undefined) {
+    return [tableName(named)];
+  }
+  const distinct: MissingObjectName[] = [];
+  for (const table of tables) {
+    if (!distinct.some((seen) => seen.schema === table.schema && seen.name === table.name)) {
+      distinct.push(tableName(table));
     }
   }
-  return previous[b.length] ?? 0;
+  return distinct;
 }
 
-function score(requested: MissingObjectName, candidate: CatalogObjectInfo): number {
-  const requestedName = norm(requested.name);
-  const candidateName = norm(candidate.name);
-  if (requested.schema !== undefined && norm(requested.schema) !== norm(candidate.schema)) {
-    return 0;
-  }
-  if (requestedName === candidateName) {
-    return 100;
-  }
-  if (singular(requestedName) === singular(candidateName)) {
-    return 92;
-  }
-  let value = 0;
-  if (candidateName.startsWith(requestedName) || requestedName.startsWith(candidateName)) {
-    value = Math.max(value, 80 - Math.abs(candidateName.length - requestedName.length));
-  }
-  if (candidateName.endsWith(requestedName) || requestedName.endsWith(candidateName)) {
-    value = Math.max(value, 70 - Math.abs(candidateName.length - requestedName.length));
-  }
-  const editDistance = distance(requestedName, candidateName);
-  const max = Math.max(requestedName.length, candidateName.length, 1);
-  if (editDistance <= Math.max(3, Math.floor(max * 0.35))) {
-    value = Math.max(value, Math.round(75 * (1 - editDistance / max)));
-  }
-  return value;
+/** The last table a statement names: the one a failing statement most likely got wrong. */
+export function extractMissingObjectName(sql: string): MissingObjectName | undefined {
+  return extractReferencedObjectNames(sql).at(-1);
 }
 
-export interface NameSuggestion {
+export interface InvalidColumnReference {
+  /** What the statement wrote before the column, as HANA printed it: an alias, a table, or schema and table. */
+  readonly qualifier: readonly string[];
   readonly name: string;
 }
 
-export function extractInvalidColumnNameFromError(error: unknown): string | undefined {
+const INVALID_COLUMN_PATTERN = /invalid\s+column\s+name\s*:\s*/i;
+
+/** The parts of `A.B.C`, any of them quoted, or `undefined` for any other text. */
+function dottedName(text: string): readonly string[] | undefined {
+  const tokens = tokenize(text);
+  const parts = tokens.filter((_token, index) => index % 2 === 0);
+  const dots = tokens.filter((_token, index) => index % 2 === 1);
+  const wellFormed =
+    parts.length === dots.length + 1 && parts.every(isIdentifier) && dots.every((dot) => dot.kind === "dot");
+  return wellFormed ? parts.map((part) => part.text) : undefined;
+}
+
+/**
+ * HANA error 260 names the column as the statement wrote it, qualifier and
+ * all (`invalid column name: M.IDD: line 1 col 8 (at pos 7)`). A name HANA
+ * prints raw that is no dotted name (`my col`) is kept whole.
+ */
+export function extractInvalidColumnReferenceFromError(error: unknown): InvalidColumnReference | undefined {
   if (!(error instanceof QueryError)) {
     return undefined;
   }
-  const match = /invalid column name:\s*([^:]+)/i.exec(error.message);
-  const name = match?.[1]?.trim();
-  return name === undefined || name.length === 0 ? undefined : name;
-}
-
-export function rankCatalogSuggestions(
-  requested: MissingObjectName,
-  candidates: readonly CatalogObjectInfo[],
-  limit = 5,
-): readonly CatalogObjectInfo[] {
-  return candidates
-    .map((candidate) => ({ candidate, score: score(requested, candidate) }))
-    .filter((item) => item.score >= 45)
-    .sort(
-      (left, right) =>
-        right.score - left.score ||
-        left.candidate.schema.localeCompare(right.candidate.schema) ||
-        (left.candidate.type === right.candidate.type
-          ? 0
-          : left.candidate.type === "TABLE"
-            ? -1
-            : 1) ||
-        left.candidate.name.localeCompare(right.candidate.name),
-    )
-    .slice(0, limit)
-    .map((item) => item.candidate);
-}
-
-export function formatSuggestions(suggestions: readonly CatalogObjectInfo[]): string | undefined {
-  if (suggestions.length === 0) {
+  const prefix = INVALID_COLUMN_PATTERN.exec(error.message);
+  if (prefix === null) {
     return undefined;
   }
-  return [
-    "Did you mean:",
-    ...suggestions.map((item) => `  ${item.schema}.${item.name} (${item.type})`),
-  ].join("\n");
-}
-
-export function rankNameSuggestions<T extends NameSuggestion>(
-  requested: string,
-  candidates: readonly T[],
-  limit = 5,
-): readonly T[] {
-  const requestedName = { name: requested };
-  return candidates
-    .map((candidate) => ({
-      candidate,
-      score: score(requestedName, { schema: "", name: candidate.name, type: "TABLE" }),
-    }))
-    .filter((item) => item.score >= 45)
-    .sort(
-      (left, right) =>
-        right.score - left.score || left.candidate.name.localeCompare(right.candidate.name),
-    )
-    .slice(0, limit)
-    .map((item) => item.candidate);
-}
-
-export function formatColumnSuggestions(suggestions: readonly NameSuggestion[]): string | undefined {
-  if (suggestions.length === 0) {
+  const rest = error.message.slice(prefix.index + prefix[0].length);
+  const suffixIndex = rest.search(CLOUD_POSITION_SUFFIX_PATTERN);
+  const text = (suffixIndex === -1 ? (rest.split(":")[0] ?? "") : rest.slice(0, suffixIndex)).trim();
+  if (text.length === 0) {
     return undefined;
   }
-  return [
-    "Did you mean column:",
-    ...suggestions.map((item) => `  ${item.name}`),
-  ].join("\n");
+  const parts = dottedName(text);
+  const name = parts?.at(-1);
+  return parts === undefined || name === undefined
+    ? { qualifier: [], name: text }
+    : { qualifier: parts.slice(0, -1), name };
+}
+
+/** The invalid column's own name, without the alias or table written before it. */
+export function extractInvalidColumnNameFromError(error: unknown): string | undefined {
+  return extractInvalidColumnReferenceFromError(error)?.name;
 }

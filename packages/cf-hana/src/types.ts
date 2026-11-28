@@ -42,8 +42,16 @@ export interface QueryResult<TRow = QueryRow> {
 }
 
 export interface PoolOptions {
+  /** Most connections open at once: a positive whole number. Defaults to 4. */
   readonly max?: number;
+  /** Milliseconds an idle connection stays reusable; 0 keeps it until `close()`. Defaults to 60000. */
   readonly idleTimeoutMs?: number;
+  /**
+   * Milliseconds a call waits for a free connection while all `max` are in use, from 1 to
+   * 2147483647, before it fails with a TIMEOUT. Defaults to that call's statement timeout
+   * (its `timeoutMs`, else `queryTimeoutMs`).
+   */
+  readonly acquireTimeoutMs?: number;
 }
 
 export interface ConnectOptions {
@@ -59,7 +67,9 @@ export interface ConnectOptions {
   readonly allowDestructive?: boolean;
   /** Row cap auto-applied to bare SELECT statements. `false` disables it. */
   readonly autoLimit?: number | false;
+  /** Per-statement timeout in milliseconds, from 1 to 2147483647. Defaults to 60000. */
   readonly queryTimeoutMs?: number;
+  /** HANA login timeout in milliseconds, from 1 to 2147483647. Defaults to 60000. */
   readonly connectTimeoutMs?: number;
   /** Deprecated compatibility flag. Binding discovery is already live. */
   readonly refresh?: boolean;
@@ -78,6 +88,11 @@ export interface ConnectOptions {
 }
 
 export interface QueryOptions {
+  /**
+   * This statement's timeout in milliseconds, from 1 to 2147483647, instead of `queryTimeoutMs`.
+   * Unless `pool.acquireTimeoutMs` is set, a call that finds every pooled connection in use
+   * also waits at most this long for one.
+   */
   readonly timeoutMs?: number;
   readonly autoLimit?: number | false;
   readonly allowDestructive?: boolean;

@@ -7,6 +7,61 @@ import {
   buildSelect,
   buildUpdate,
 } from "../../src/builder.js";
+import { QueryError } from "../../src/errors.js";
+import type { SqlParam } from "../../src/types.js";
+
+/** A filter as an untyped caller can build it: `column` is present but undefined. */
+function filterWithUndefined(column: string, rest: Record<string, SqlParam> = {}): Record<string, SqlParam> {
+  const where: Record<string, SqlParam> = { ...rest };
+  Reflect.set(where, column, undefined);
+  return where;
+}
+
+const UNDEFINED_STATUS_FILTER =
+  'WHERE filter value for "STATUS" is undefined; use null to match NULL, or leave the column out';
+
+describe("undefined filter values", () => {
+  it.each([
+    ["buildSelect", () => buildSelect({ schema: "APP", table: "ORDERS", where: filterWithUndefined("STATUS") })],
+    ["buildCount", () => buildCount({ schema: "APP", table: "ORDERS", where: filterWithUndefined("STATUS") })],
+    ["buildUpdate", () => buildUpdate("APP", "ORDERS", { NOTE: "x" }, filterWithUndefined("STATUS", { ID: 1 }))],
+    ["buildDelete", () => buildDelete("APP", "ORDERS", filterWithUndefined("STATUS", { ID: 1 }))],
+  ])("%s refuses one, naming the column, instead of matching nothing", (_name, build) => {
+    expect(build).toThrow(QueryError);
+    expect(build).toThrow(UNDEFINED_STATUS_FILTER);
+  });
+
+  it("names a column whose name needs quoting exactly as written", () => {
+    expect(() => buildDelete("APP", "ORDERS", filterWithUndefined('odd "name"'))).toThrow(
+      'WHERE filter value for "odd \\"name\\"" is undefined',
+    );
+  });
+});
+
+describe("undefined column values", () => {
+  const undefinedNote =
+    'value for "NOTE" is undefined; use null to write NULL, or leave the column out';
+
+  it("buildInsert refuses one, naming the column, instead of binding it", () => {
+    const insert = (): unknown => buildInsert("APP", "ORDERS", filterWithUndefined("NOTE", { ID: 1 }));
+    expect(insert).toThrow(QueryError);
+    expect(insert).toThrow(`INSERT ${undefinedNote}`);
+  });
+
+  it("buildUpdate refuses one, naming the column, instead of binding it", () => {
+    const update = (): unknown =>
+      buildUpdate("APP", "ORDERS", filterWithUndefined("NOTE", { STATUS: "x" }), { ID: 1 });
+    expect(update).toThrow(QueryError);
+    expect(update).toThrow(`UPDATE ${undefinedNote}`);
+  });
+
+  it("still writes null as NULL", () => {
+    expect(buildInsert("APP", "ORDERS", { ID: 1, NOTE: null })).toEqual({
+      sql: 'INSERT INTO "APP"."ORDERS" ("ID", "NOTE") VALUES (?, ?)',
+      params: [1, null],
+    });
+  });
+});
 
 describe("buildSelect", () => {
   it("builds SELECT * with an equality WHERE filter", () => {

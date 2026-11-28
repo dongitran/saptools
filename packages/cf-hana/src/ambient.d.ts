@@ -62,6 +62,11 @@ declare module "hdb" {
     readonly servername?: string;
     /** Disables HANA Cloud's reactive `dbConnectInfo`-based redirect during auth. */
     readonly disableCloudRedirect?: boolean;
+    /**
+     * How long hdb waits for the reply to its first request, which it sends
+     * once the TLS handshake is done (lib/protocol/Connection.js); 5000 ms when unset.
+     */
+    readonly initializationTimeout?: number;
   }
 
   export function createClient(options: HdbClientOptions): HdbClient;

@@ -1,21 +1,48 @@
+// cspell:words unbackable
 import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { inspect } from "node:util";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import * as cf from "../../src/cf.js";
 import type { CurrentCfTarget } from "../../src/cf.js";
 import { HanaClient, buildConnectionConfig } from "../../src/client.js";
+import { Connection } from "../../src/connection.js";
 import type { ConnectionConfig } from "../../src/connection.js";
 import type { ResolvedBindings, SelectedConnectionTarget } from "../../src/credentials.js";
+import { DestructiveStatementError, QueryError, ReadOnlyViolationError } from "../../src/errors.js";
 import { ConnectionPool } from "../../src/pool.js";
 import { classifyStatement } from "../../src/statements.js";
-import type { HanaClientInfo } from "../../src/types.js";
+import type { HanaClientInfo, PoolOptions, SqlParam } from "../../src/types.js";
 
 import { FakeHanaDriver } from "./fixtures/fake-driver.js";
 import type { FakeResponder } from "./fixtures/fake-driver.js";
 import { sampleConnectionConfig } from "./fixtures/samples.js";
+
+/** Every credential value the client could hold: the binding's, and the SAP login's. */
+const SECRET_VALUES = [
+  "db-password",
+  "test-certificate",
+  "DB_USER",
+  "HDI_USER",
+  "HDI_PASSWORD",
+  "sap-user@example.com",
+  "sap-password-value",
+] as const;
+
+function expectNoSecrets(dump: string): void {
+  for (const secret of SECRET_VALUES) {
+    expect(dump).not.toContain(secret);
+  }
+}
+
+async function packageVersion(): Promise<string> {
+  const manifest: unknown = JSON.parse(await readFile(new URL("../../package.json", import.meta.url), "utf8"));
+  const version: unknown = Reflect.get(Object(manifest), "version");
+  return typeof version === "string" ? version : "";
+}
 
 const sampleTarget: CurrentCfTarget = {
   apiEndpoint: "https://api.cf.eu10.hana.ondemand.com",
@@ -55,10 +82,20 @@ const clientResponder: FakeResponder = (sql) => {
 function makeClient(
   responder: FakeResponder = clientResponder,
   overrides?: Partial<ConnectionConfig>,
+  poolOptions?: PoolOptions,
 ) {
   const driver = new FakeHanaDriver(responder);
-  const pool = new ConnectionPool(driver, sampleConnectionConfig(overrides));
-  return { driver, client: new HanaClient(pool, SAMPLE_INFO) };
+  const config = sampleConnectionConfig(overrides);
+  const pool = new ConnectionPool(driver, config, poolOptions);
+  const safety = { readOnly: config.readOnly, allowDestructive: config.allowDestructive };
+  return { driver, client: new HanaClient(pool, SAMPLE_INFO, "", safety) };
+}
+
+/** A filter as an untyped caller can build it: `column` is present but undefined. */
+function filterWithUndefined(column: string, rest: Record<string, SqlParam> = {}): Record<string, SqlParam> {
+  const where: Record<string, SqlParam> = { ...rest };
+  Reflect.set(where, column, undefined);
+  return where;
 }
 
 async function readHistoryEntries(): Promise<readonly Record<string, unknown>[]> {
@@ -184,6 +221,209 @@ describe("buildConnectionConfig", () => {
     });
     expect(config.sapCredentials).toEqual({ email: "flag@example.com", password: "flag-secret" });
   });
+
+  it("carries no SAP credentials for an ambient selector, whose tunnel reuses the current cf session", () => {
+    expect(buildConnectionConfig(RESOLVED_AMBIENT, TARGET, {})).not.toHaveProperty("sapCredentials");
+    expect(
+      buildConnectionConfig(RESOLVED_AMBIENT, TARGET, { email: "flag@example.com", password: "flag-secret" }),
+    ).not.toHaveProperty("sapCredentials");
+  });
+
+  it("omits sapCredentials for an explicit selector when no SAP identity is available", () => {
+    vi.stubEnv("SAP_EMAIL", "");
+    vi.stubEnv("SAP_PASSWORD", "");
+    expect(buildConnectionConfig(RESOLVED_EXPLICIT, TARGET, {})).not.toHaveProperty("sapCredentials");
+  });
+});
+
+describe("HanaClient: secrets stay out of logs", () => {
+  beforeEach(() => {
+    vi.stubEnv("SAP_EMAIL", "sap-user@example.com");
+    vi.stubEnv("SAP_PASSWORD", "sap-password-value");
+    vi.stubEnv("CF_HANA_DRIVER", "fake");
+  });
+
+  it("keeps credentials out of inspect and JSON output of a connected client", async () => {
+    const client = await HanaClient.connect("app-demo");
+    try {
+      await client.query("SELECT 1 FROM DUMMY");
+
+      expectNoSecrets(inspect(client));
+      expectNoSecrets(inspect(client, { depth: null, showHidden: true }));
+      expectNoSecrets(JSON.stringify(client));
+      expect(inspect(client)).toContain("eu10/example-org/space-demo/app-demo");
+      expect(client.databaseUser).toBe("DB_USER");
+    } finally {
+      await client.close();
+    }
+  });
+
+  it("keeps an explicit selector's SAP login out of inspect and JSON output", async () => {
+    const { client } = makeClient(clientResponder, {
+      password: "db-password",
+      certificate: "test-certificate",
+      user: "DB_USER",
+      sapCredentials: { email: "sap-user@example.com", password: "sap-password-value" },
+    });
+    await client.query("SELECT 1 FROM DUMMY");
+
+    expectNoSecrets(inspect(client, { depth: null, showHidden: true }));
+    expectNoSecrets(JSON.stringify(client));
+  });
+
+  it("keeps credentials out of inspect and JSON output of a transaction", async () => {
+    const client = await HanaClient.connect("app-demo");
+    try {
+      const dumps = await client.transaction(async (tx) => {
+        await tx.query("SELECT 1 FROM DUMMY");
+        return [inspect(tx), inspect(tx, { depth: null, showHidden: true }), JSON.stringify(tx)];
+      });
+      for (const dump of dumps) {
+        expectNoSecrets(dump);
+      }
+    } finally {
+      await client.close();
+    }
+  });
+});
+
+describe("HanaClient: waiting for a pooled connection", () => {
+  it("fails client.query() inside client.transaction() on a single connection instead of waiting for itself", async () => {
+    vi.stubEnv("CF_HANA_DRIVER", "fake");
+    const client = await HanaClient.connect("app-demo", { pool: false, queryTimeoutMs: 40 });
+    try {
+      const started = Date.now();
+      await expect(
+        client.transaction(async () => await client.query("SELECT 1 FROM DUMMY")),
+      ).rejects.toMatchObject({
+        code: "TIMEOUT",
+        message: expect.stringContaining("Timed out after 40ms waiting for a free pooled connection (pool.max 1"),
+      });
+      expect(Date.now() - started).toBeLessThan(2000);
+    } finally {
+      await client.close();
+    }
+  });
+
+  it("rolls the transaction back after that wait fails", async () => {
+    const { driver, client } = makeClient(clientResponder, undefined, { max: 1 });
+
+    await expect(
+      client.transaction(async (tx) => {
+        await tx.execute("INSERT INTO ORDERS VALUES (1)");
+        await client.query("SELECT * FROM ORDERS", [], { timeoutMs: 30 });
+      }),
+    ).rejects.toMatchObject({ code: "TIMEOUT" });
+
+    expect(driver.connections[0]?.rollbackCount).toBe(1);
+    expect(driver.connections[0]?.commitCount).toBe(0);
+  });
+
+  it("bounds the wait for a busy pool by the call's own timeoutMs", async () => {
+    const { client } = makeClient(
+      (sql) => (sql.includes("SLOW") ? { rows: [], delayMs: 400 } : { rows: [{ ID: 1 }] }),
+      undefined,
+      { max: 1 },
+    );
+    const slow = client.query("SELECT * FROM SLOW_TABLE");
+    const started = Date.now();
+
+    await expect(client.query("SELECT * FROM ORDERS", [], { timeoutMs: 30 })).rejects.toThrow(
+      /^Timed out after 30ms waiting for a free pooled connection/,
+    );
+    expect(Date.now() - started).toBeLessThan(300);
+    await expect(slow).resolves.toMatchObject({ statement: "select" });
+  });
+
+  it("refuses an invalid per-call timeout before borrowing a connection", async () => {
+    const { driver, client } = makeClient();
+
+    await expect(client.query("SELECT 1 FROM DUMMY", [], { timeoutMs: Infinity })).rejects.toMatchObject({
+      code: "CONFIG",
+      message: "timeoutMs must be a whole number from 1 to 2147483647; received Infinity",
+    });
+    expect(driver.connectCount).toBe(0);
+  });
+});
+
+describe("HanaClient: SQL history", () => {
+  it("records selectFrom, insertInto, update and deleteFrom without parameter values", async () => {
+    const { client } = makeClient();
+
+    await client.selectFrom({ schema: "APP_SCHEMA", table: "ORDERS", where: { TOKEN: "hidden-select-value" } });
+    await client.insertInto("APP_SCHEMA", "ORDERS", { ID: 1, TOKEN: "hidden-insert-value" });
+    await client.update("APP_SCHEMA", "ORDERS", { TOKEN: "hidden-update-value" }, { ID: 1 });
+    await client.deleteFrom("APP_SCHEMA", "ORDERS", { TOKEN: "hidden-delete-value" });
+
+    const entries = await readHistoryEntries();
+    expect(entries.map((entry) => [entry["operation"], entry["statement"], entry["paramCount"]])).toEqual([
+      ["query", "select", 1],
+      ["execute", "dml", 2],
+      ["execute", "dml", 2],
+      ["execute", "dml", 1],
+    ]);
+    const statements = entries.map((entry) => String(entry["sql"]));
+    expect(statements.map((sql) => sql.split(" ")[0])).toEqual(["SELECT", "INSERT", "UPDATE", "DELETE"]);
+    expect(statements.every((sql) => sql.includes('"APP_SCHEMA"."ORDERS"'))).toBe(true);
+    expect(JSON.stringify(entries)).not.toContain("hidden-");
+  });
+
+  it("records statements inside transaction() without parameter values", async () => {
+    const { client } = makeClient();
+
+    await client.transaction(async (tx) => {
+      await tx.query("SELECT * FROM ORDERS WHERE TOKEN = ?", ["hidden-tx-select"]);
+      await tx.execute("UPDATE ORDERS SET STATUS = ? WHERE ID = ?", ["hidden-tx-update", 1]);
+    });
+
+    const entries = await readHistoryEntries();
+    expect(entries).toEqual([
+      expect.objectContaining({
+        operation: "query",
+        statement: "select",
+        sql: "SELECT * FROM ORDERS WHERE TOKEN = ?",
+        paramCount: 1,
+        rowCount: 1,
+      }),
+      expect.objectContaining({
+        operation: "execute",
+        statement: "dml",
+        sql: "UPDATE ORDERS SET STATUS = ? WHERE ID = ?",
+        paramCount: 2,
+        rowCount: 2,
+      }),
+    ]);
+    expect(JSON.stringify(entries)).not.toContain("hidden-tx");
+  });
+
+  it("keeps the entry of a statement that ran in a transaction that later rolled back", async () => {
+    const { client } = makeClient();
+
+    await expect(
+      client.transaction(async (tx) => {
+        await tx.execute("UPDATE ORDERS SET STATUS = 'X' WHERE ID = 1");
+        throw new Error("abandon the transaction");
+      }),
+    ).rejects.toThrow("abandon the transaction");
+
+    await expect(readHistoryEntries()).resolves.toEqual([
+      expect.objectContaining({ operation: "execute", sql: "UPDATE ORDERS SET STATUS = 'X' WHERE ID = 1" }),
+    ]);
+  });
+
+  it("keeps count() helper SQL out of history", async () => {
+    const { client } = makeClient();
+    await client.count({ schema: "APP_SCHEMA", table: "ORDERS" });
+    await expect(readHistoryEntries()).resolves.toEqual([]);
+  });
+
+  it("records the package version from package.json", async () => {
+    const { client } = makeClient();
+    await client.query("SELECT * FROM ORDERS");
+
+    const entries = await readHistoryEntries();
+    expect(entries[0]?.["version"]).toBe(await packageVersion());
+  });
 });
 
 describe("HanaClient", () => {
@@ -292,6 +532,26 @@ describe("HanaClient", () => {
       "UPDATE ORDERS SET STATUS = ? WHERE ID = ?",
     ]);
     await expect(readBackupCsvFiles()).resolves.toEqual(["ID,STATUS\r\n7,OPEN"]);
+  });
+
+  it("records the schema, binding, host and both statements with their values in the backup metadata", async () => {
+    const { client } = makeClient((sql, params) =>
+      sql === "SELECT * FROM ORDERS WHERE ID = ?"
+        ? { rows: [{ ID: params[0] as number }], columns: [{ name: "ID", typeName: "INTEGER" }] }
+        : { affectedRows: 1 },
+    );
+
+    const backup = await client.backupWriteStatement("UPDATE ORDERS SET STATUS = ? WHERE ID = ?", ["DONE", 7]);
+    const metadata: unknown = JSON.parse(await readFile(backup?.metadataPath ?? "", "utf8"));
+
+    expect(metadata).toMatchObject({
+      schema: client.info.schema,
+      host: client.info.host,
+      bindingName: client.info.bindingName ?? null,
+      statementSql: "UPDATE ORDERS SET STATUS = ? WHERE ID = ?",
+      selectSql: "SELECT * FROM ORDERS WHERE ID = ?",
+    });
+    expect(JSON.stringify(metadata)).toContain('"DONE"');
   });
 
   it("backs up rows for an UPSERT statement before callers execute it", async () => {
@@ -472,12 +732,12 @@ describe("HanaClient", () => {
     ).toBe(true);
   });
 
-  it("does not explain DML on a read-only client", async () => {
+  it("does not explain DML on a read-only client, and opens no connection for it", async () => {
     const { driver, client } = makeClient(clientResponder, { readOnly: true });
     await expect(client.explain("DELETE FROM ORDERS WHERE ID = ?", [1])).rejects.toThrow(
       /read-only/,
     );
-    expect(driver.connections[0]?.execCalls).toHaveLength(0);
+    expect(driver.connectCount).toBe(0);
   });
 
   it("commits a transaction on success", async () => {
@@ -506,5 +766,97 @@ describe("HanaClient", () => {
     expect(client.info.role).toBe("runtime");
     expect(client.info.credentialSource).toBe("live");
     await client.close();
+  });
+});
+
+describe("HanaClient: refusals that need no database connection", () => {
+  it.each([
+    [
+      "selectFrom",
+      (client: HanaClient) =>
+        client.selectFrom({ schema: "APP_SCHEMA", table: "ORDERS", where: filterWithUndefined("STATUS") }),
+    ],
+    [
+      "count",
+      (client: HanaClient) =>
+        client.count({ schema: "APP_SCHEMA", table: "ORDERS", where: filterWithUndefined("STATUS") }),
+    ],
+    [
+      "update",
+      (client: HanaClient) =>
+        client.update("APP_SCHEMA", "ORDERS", { NOTE: "x" }, filterWithUndefined("STATUS", { ID: 1 })),
+    ],
+    [
+      "deleteFrom",
+      (client: HanaClient) => client.deleteFrom("APP_SCHEMA", "ORDERS", filterWithUndefined("STATUS", { ID: 1 })),
+    ],
+  ])("%s refuses an undefined filter value instead of matching nothing", async (_name, run) => {
+    const { driver, client } = makeClient();
+
+    await expect(run(client)).rejects.toThrow(QueryError);
+    await expect(run(client)).rejects.toThrow(
+      'WHERE filter value for "STATUS" is undefined; use null to match NULL, or leave the column out',
+    );
+    expect(driver.connectCount).toBe(0);
+  });
+
+  it("refuses a write on a read-only client before borrowing a connection", async () => {
+    const { driver, client } = makeClient(clientResponder, { readOnly: true });
+
+    await expect(client.query("DELETE FROM ORDERS WHERE ID = ?", [1])).rejects.toBeInstanceOf(
+      ReadOnlyViolationError,
+    );
+    await expect(client.execute("UPDATE ORDERS SET STATUS = 'X' WHERE ID = 1")).rejects.toBeInstanceOf(
+      ReadOnlyViolationError,
+    );
+    await expect(
+      client.backupWriteStatement("UPDATE ORDERS SET STATUS = ? WHERE ID = ?", ["X", 1]),
+    ).rejects.toBeInstanceOf(ReadOnlyViolationError);
+    expect(driver.connectCount).toBe(0);
+  });
+
+  it("refuses a destructive statement before borrowing a connection unless it is allowed", async () => {
+    const { driver, client } = makeClient();
+
+    await expect(client.execute("DROP TABLE ORDERS")).rejects.toBeInstanceOf(DestructiveStatementError);
+    await expect(client.query("DELETE FROM ORDERS")).rejects.toBeInstanceOf(DestructiveStatementError);
+    expect(driver.connectCount).toBe(0);
+    await expect(client.execute("DROP TABLE ORDERS", [], { allowDestructive: true })).resolves.toMatchObject({
+      statement: "ddl",
+    });
+  });
+
+  it("runs a destructive statement on a client that allows them", async () => {
+    const { client } = makeClient(clientResponder, { allowDestructive: true });
+
+    await expect(client.execute("DROP TABLE ORDERS")).resolves.toMatchObject({ statement: "ddl" });
+  });
+
+  it("refuses a parameter-count mismatch before borrowing a connection", async () => {
+    const { driver, client } = makeClient();
+
+    await expect(client.query("SELECT * FROM ORDERS WHERE ID = ?")).rejects.toThrow(
+      "SQL expects 1 bound parameter(s) but received 0 value(s)",
+    );
+    expect(driver.connectCount).toBe(0);
+  });
+
+  it("reports a read-only refusal ahead of the parameter count", async () => {
+    const { client } = makeClient(clientResponder, { readOnly: true });
+
+    await expect(client.query("DELETE FROM ORDERS WHERE ID = ?")).rejects.toBeInstanceOf(ReadOnlyViolationError);
+  });
+
+  it("connect() gives the client its safety settings, so a refused write opens no connection", async () => {
+    vi.stubEnv("CF_HANA_DRIVER", "fake");
+    const open = vi.spyOn(Connection, "open");
+    const client = await HanaClient.connect("app-demo", { readOnly: true });
+    try {
+      await expect(client.query("DELETE FROM ORDERS WHERE ID = 1")).rejects.toBeInstanceOf(ReadOnlyViolationError);
+      expect(open).not.toHaveBeenCalled();
+    } finally {
+      open.mockRestore();
+      await client.close();
+    }
   });
 });

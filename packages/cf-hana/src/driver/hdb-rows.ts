@@ -1,5 +1,6 @@
 // cspell:words CESU
 import { isTextLobType } from "../lob.js";
+import { createRow } from "../result-normalize.js";
 import type { QueryResultColumn, SqlParam } from "../types.js";
 
 type ResultRow = Record<string, SqlParam>;
@@ -88,12 +89,6 @@ function cellValue(value: SqlParam | undefined, textLob: boolean): SqlParam {
 }
 
 /**
- * Turn rows that hdb returned as arrays into keyed rows. Reading by position
- * keeps every value of same-named columns (`A.ID, B.ID`), which keyed rows from
- * hdb would collapse into the last one; a renamed column records the name HANA
- * reported in `sourceName`. Text LOB bytes are re-encoded as UTF-8.
- */
-/**
  * The reported columns, plus a `COLUMN_<n>` entry for every cell a row has
  * beyond them, so a result whose metadata is short loses no values.
  */
@@ -115,6 +110,13 @@ function coveringColumns(
   return [...columns, ...extra];
 }
 
+/**
+ * Turn rows that hdb returned as arrays into keyed rows. Reading by position
+ * keeps every value of same-named columns (`A.ID, B.ID`), which keyed rows from
+ * hdb would collapse into the last one; a renamed column records the name HANA
+ * reported in `sourceName`. Text LOB bytes are re-encoded as UTF-8, and every
+ * column, `__proto__` included, becomes an own property of its row.
+ */
 export function shapeArrayRows(
   reportedColumns: readonly QueryResultColumn[],
   rows: readonly (readonly SqlParam[])[],
@@ -129,7 +131,7 @@ export function shapeArrayRows(
   return {
     columns: shapedColumns,
     rows: rows.map((row) =>
-      Object.fromEntries(
+      createRow(
         shapedColumns.map((column, index) => [
           column.name,
           cellValue(row[index], textLobColumns[index] === true),

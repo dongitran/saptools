@@ -42,15 +42,32 @@ function isOurTunnel(): boolean {
 }
 
 /** An unreadable record, as an interrupted write or an unknown format leaves it. */
-async function writeUnreadableRecord(root: string, ageMs: number): Promise<string> {
+async function writeUnreadableRecord(root: string, ageMs: number, content = ""): Promise<string> {
   const directory = join(root, "cf-hana", "tunnel");
   await mkdir(directory, { recursive: true });
   const path = join(directory, `${tunnelCacheKey(HOST)}.json`);
-  await writeFile(path, "");
+  await writeFile(path, content);
   const at = new Date(Date.now() - ageMs);
   await utimes(path, at, at);
   return path;
 }
+
+/** JSON that parses but is no record this version can use. */
+const INVALID_JSON_RECORDS = [
+  ["an empty object", "{}\n"],
+  ["another version's record", `${JSON.stringify({ version: 2, status: "ready", host: HOST, pid: 1 })}\n`],
+  [
+    "a record for another host",
+    `${JSON.stringify({
+      version: 1,
+      status: "establishing",
+      host: "other.example.internal",
+      startedAt: new Date().toISOString(),
+      ownerPid: 1,
+      orgKey: ORG_A,
+    })}\n`,
+  ],
+] as const;
 
 describe("tunnel cache: write/read round-trip", () => {
   it("keys the cache file by sha256(host) only", async () => {
@@ -204,17 +221,28 @@ describe("claimEstablishing with an unreadable record", () => {
     });
   });
 
-  it("leaves a well-formed record in a format this version does not know to the version that wrote it", async () => {
+  it.each(INVALID_JSON_RECORDS)(
+    "takes over %s once it is older than the grace period, as it would block the host for good",
+    async (_label, content) => {
+      const root = await tempRoot();
+      await writeUnreadableRecord(root, 60_000, content);
+
+      await expect(claimEstablishing(HOST, 222, ORG_A, { saptoolsRoot: root })).resolves.toEqual({
+        outcome: "claimed",
+      });
+      await expect(readTunnelCacheEntry(HOST, { saptoolsRoot: root })).resolves.toMatchObject({
+        status: "establishing",
+        ownerPid: 222,
+      });
+    },
+  );
+
+  it.each(INVALID_JSON_RECORDS)("waits on %s that is younger than the grace period", async (_label, content) => {
     const root = await tempRoot();
-    const path = await writeUnreadableRecord(root, 60_000);
-    await writeFile(path, `${JSON.stringify({ version: 2, status: "ready", host: HOST, pid: 1 })}\n`);
-    const old = new Date(Date.now() - 60_000);
-    await utimes(path, old, old);
+    const path = await writeUnreadableRecord(root, 0, content);
 
     await expect(claimEstablishing(HOST, 222, ORG_A, { saptoolsRoot: root })).resolves.toEqual({ outcome: "wait" });
-    await reapStaleAndCrossOrgTunnels(ORG_A, { saptoolsRoot: root, killProcess: vi.fn() });
-
-    await expect(readFile(path, "utf8")).resolves.toContain('"version":2');
+    await expect(readFile(path, "utf8")).resolves.toBe(content);
   });
 
   it("waits on an unreadable record that another process may still be writing", async () => {
@@ -413,7 +441,7 @@ describe("reapStaleAndCrossOrgTunnels", () => {
     });
 
     await expect(readTunnelCacheEntry(HOST, { saptoolsRoot: root })).resolves.toBeUndefined();
-    expect(isTunnelProcess).toHaveBeenCalledWith(111, 39001);
+    expect(isTunnelProcess).toHaveBeenCalledWith(111, 39001, HOST);
     expect(killProcess).not.toHaveBeenCalled();
   });
 
@@ -429,6 +457,29 @@ describe("reapStaleAndCrossOrgTunnels", () => {
   it("leaves an unreadable record alone while it may still be being written", async () => {
     const root = await tempRoot();
     await writeUnreadableRecord(root, 0);
+
+    await reapStaleAndCrossOrgTunnels(ORG_A, { saptoolsRoot: root, killProcess: vi.fn() });
+
+    await expect(readdir(join(root, "cf-hana", "tunnel"))).resolves.toHaveLength(1);
+  });
+
+  it.each(INVALID_JSON_RECORDS.slice(0, 2))(
+    "removes %s once it is older than the grace period, without signalling anything",
+    async (_label, content) => {
+      const root = await tempRoot();
+      await writeUnreadableRecord(root, 60_000, content);
+      const killProcess = vi.fn();
+
+      await reapStaleAndCrossOrgTunnels(ORG_A, { saptoolsRoot: root, killProcess });
+
+      await expect(readdir(join(root, "cf-hana", "tunnel"))).resolves.toEqual([]);
+      expect(killProcess).not.toHaveBeenCalled();
+    },
+  );
+
+  it("leaves a young JSON file that is not a valid record alone", async () => {
+    const root = await tempRoot();
+    await writeUnreadableRecord(root, 0, "{}\n");
 
     await reapStaleAndCrossOrgTunnels(ORG_A, { saptoolsRoot: root, killProcess: vi.fn() });
 

@@ -1,18 +1,39 @@
 import { execFile } from "node:child_process";
+import type { ChildProcess } from "node:child_process";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { promisify } from "node:util";
 
+import { CfHanaError } from "./errors.js";
 import { interruptCleanup } from "./interrupt-cleanup.js";
 import type { HanaBinding } from "./types.js";
-
-const execFileAsync = promisify(execFile);
 
 const MAX_BUFFER = 16 * 1024 * 1024;
 const DEFAULT_TIMEOUT_MS = 60_000;
 const CF_RETRY_ATTEMPTS = 3;
 const CF_RETRY_BASE_DELAY_MS = 500;
+const CF_BIN_ENV = "CF_HANA_CF_BIN";
+const CF_NOT_ON_PATH_MESSAGE =
+  "The cf CLI was not found on PATH. Install the Cloud Foundry CLI, or add the folder that holds cf to PATH.";
+
+/**
+ * There is no `cf` executable to run. Every cf command fails the same way,
+ * so this is neither retried nor reworded as the failure of one command, and
+ * `readCurrentCfTarget` does not mistake it for a missing CF target.
+ */
+class CfCliNotFoundError extends CfHanaError {
+  constructor(cause: unknown) {
+    const configured = process.env[CF_BIN_ENV];
+    super(
+      "CONFIG",
+      configured === undefined
+        ? CF_NOT_ON_PATH_MESSAGE
+        : `The cf CLI set in ${CF_BIN_ENV} was not found: ${configured}`,
+      { cause },
+    );
+    this.name = "CfCliNotFoundError";
+  }
+}
 
 /** Minimal context for an isolated CF CLI invocation. */
 export interface CfExecContext {
@@ -159,7 +180,7 @@ export async function withCfSession<T>(work: (ctx: CfExecContext) => Promise<T>)
 }
 
 export function resolveCfBin(): { bin: string; argsPrefix: readonly string[] } {
-  const raw = process.env["CF_HANA_CF_BIN"] ?? "cf";
+  const raw = process.env[CF_BIN_ENV] ?? "cf";
   if (/\.(?:c|m)?js$/i.test(raw)) {
     return { bin: process.execPath, argsPrefix: [raw] };
   }
@@ -174,6 +195,56 @@ function buildEnv(ctx: CfExecContext, overrides: Record<string, string> = {}): N
   return env;
 }
 
+/**
+ * One `cf` command, tracked for interrupt cleanup until it exits. A signal
+ * sent to this process alone leaves its children running, and a `cf auth` or
+ * `cf target` past its last output could still write its login into the
+ * temporary CF_HOME, recreating it after cleanup removed it. Cleanup stops
+ * the command first, with SIGKILL so it runs no further, and then removes the
+ * directory. Rejects with the error shape `util.promisify(execFile)` gives,
+ * the command's output attached, which the retry policy and messages read;
+ * an executable that does not exist (ENOENT) rejects with a CfCliNotFoundError.
+ */
+function execCf(
+  bin: string,
+  args: readonly string[],
+  env: NodeJS.ProcessEnv,
+  timeoutMs: number,
+): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const command: { child?: ChildProcess } = {};
+    const untrack = interruptCleanup.trackProcess(() => {
+      command.child?.kill("SIGKILL");
+    });
+    try {
+      command.child = execFile(
+        bin,
+        args,
+        { env, encoding: "utf8", maxBuffer: MAX_BUFFER, timeout: timeoutMs, killSignal: "SIGKILL" },
+        (error, stdout, stderr) => {
+          untrack();
+          if (error === null) {
+            resolve(stdout);
+            return;
+          }
+          if (error.code === "ENOENT") {
+            reject(new CfCliNotFoundError(error));
+            return;
+          }
+          const failure: Error = Object.assign(error, {
+            stdout: error.stdout ?? stdout,
+            stderr: error.stderr ?? stderr,
+          });
+          reject(failure);
+        },
+      );
+    } catch (error) {
+      untrack();
+      throw error;
+    }
+  });
+}
+
 async function execWithRetries(
   bin: string,
   args: readonly string[],
@@ -184,16 +255,13 @@ async function execWithRetries(
   let lastErr: unknown;
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     try {
-      const { stdout } = await execFileAsync(bin, args, {
-        env,
-        maxBuffer: MAX_BUFFER,
-        timeout: timeoutMs,
-        killSignal: "SIGKILL",
-      });
-      return stdout;
+      return await execCf(bin, args, env, timeoutMs);
     } catch (err) {
+      if (err instanceof CfCliNotFoundError) {
+        throw err;
+      }
       lastErr = err;
-      
+
       const e = err as { killed?: boolean; code?: number | string; stderr?: string | Buffer; message?: string };
       const output = `${e.message ?? ""} ${e.stderr ? String(e.stderr) : ""}`.toLowerCase();
       
@@ -209,10 +277,9 @@ async function execWithRetries(
         output.includes("504 gateway timeout") ||
         output.includes("dial tcp") ||
         output.includes("no such host");
-        
-      const isEnoent = e.code === "ENOENT";
-      if (isEnoent || (!isTimeout && !isNetworkFlake)) {
-        throw err; // Fail fast for user errors or missing binary
+
+      if (!isTimeout && !isNetworkFlake) {
+        throw err; // Fail fast for user errors
       }
 
       if (attempt < maxAttempts - 1) {
@@ -246,6 +313,9 @@ async function runCf(
       execOptions.maxAttempts,
     );
   } catch (lastErr) {
+    if (lastErr instanceof CfCliNotFoundError) {
+      throw lastErr;
+    }
     const e = lastErr as { stderr?: string | Buffer; message?: string } | undefined;
     const detail = e?.stderr ? String(e.stderr) : (e?.message ?? "");
     const cmd = args[0] === "auth" ? "cf auth" : `cf ${args.join(" ")}`;
@@ -324,6 +394,11 @@ export async function cfAppsDirect(timeoutMs?: number): Promise<string> {
   );
 }
 
+/**
+ * The current `cf target`, or undefined when cf reports none it can use. A
+ * missing cf CLI throws instead: "no current target" would send the user to
+ * run `cf target`, which cannot work either.
+ */
 export async function readCurrentCfTarget(): Promise<CurrentCfTarget | undefined> {
   const { bin, argsPrefix } = resolveCfBin();
   const env = { ...process.env };
@@ -333,7 +408,10 @@ export async function readCurrentCfTarget(): Promise<CurrentCfTarget | undefined
   try {
     const stdout = await execWithRetries(bin, [...argsPrefix, "target"], env);
     return parseCfTargetOutput(stdout);
-  } catch {
+  } catch (error) {
+    if (error instanceof CfCliNotFoundError) {
+      throw error;
+    }
     return undefined;
   }
 }

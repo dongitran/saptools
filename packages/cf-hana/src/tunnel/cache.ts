@@ -10,8 +10,9 @@ import { isRecordedTunnelProcess, killTunnelProcess, probeLocalPort } from "./pr
 const DEFAULT_ESTABLISHING_STALE_MS = 2 * DEFAULT_TUNNEL_FALLBACK_BUDGET_MS;
 /**
  * An establishing marker is created and written in one call, so it can be
- * read empty only for an instant. One still not valid JSON after this long
- * was left by an interrupted write or a full disk, and is treated as abandoned.
+ * read empty only for an instant. One still not a valid record after this
+ * long was left by an interrupted write, a full disk or another cf-hana
+ * version, and is treated as abandoned.
  */
 const UNREADABLE_RECORD_GRACE_MS = 2_000;
 const DEFAULT_POLL_INTERVAL_MS = 300;
@@ -54,8 +55,8 @@ export interface TunnelCacheOptions {
   readonly isProcessAlive?: (pid: number) => boolean;
   readonly probePort?: (port: number) => Promise<boolean>;
   readonly killProcess?: (pid: number | undefined) => void;
-  /** Whether a pid is still the `cf ssh -L <localPort>:...` forward a record names. */
-  readonly isTunnelProcess?: (pid: number, localPort: number) => boolean;
+  /** Whether a pid is still the `cf ssh -L <localPort>:<host>:...` forward a record names. */
+  readonly isTunnelProcess?: (pid: number, localPort: number, host: string) => boolean;
   /** How long an establishing marker may exist before an alive owner is presumed hung. */
   readonly staleAfterMs?: number;
 }
@@ -131,32 +132,38 @@ function isTunnelCacheRecord(value: unknown): value is TunnelCacheRecord {
   );
 }
 
-async function parseTunnelCacheFile(path: string): Promise<TunnelCacheRecord | undefined> {
+function parseTunnelCacheRecord(text: string): TunnelCacheRecord | undefined {
   try {
-    const raw: unknown = JSON.parse(await readFile(path, "utf8"));
+    const raw: unknown = JSON.parse(text);
     return isTunnelCacheRecord(raw) ? raw : undefined;
   } catch {
     return undefined;
   }
 }
 
-function isJson(text: string): boolean {
+async function parseTunnelCacheFile(path: string): Promise<TunnelCacheRecord | undefined> {
   try {
-    JSON.parse(text);
-    return true;
+    return parseTunnelCacheRecord(await readFile(path, "utf8"));
   } catch {
-    return false;
+    return undefined;
   }
 }
 
 /**
- * Whether the file at `path` is not JSON at all (empty or cut off) and older
- * than the grace period. A well-formed record this version cannot use, such
- * as one in a newer format, belongs to the version that wrote it and is kept.
+ * Whether the file at `path` holds no record this version can use, for
+ * `host` when one is given, and is older than the grace period: empty or cut
+ * off, JSON of another shape such as `{}` or another version's format, or a
+ * record for another host. Left in place, it would keep every run from
+ * claiming the host, and so from tunnelling to it at all.
  */
-async function isAbandonedUnreadableRecord(path: string, options: TunnelCacheOptions): Promise<boolean> {
+async function isAbandonedInvalidRecord(
+  path: string,
+  options: TunnelCacheOptions,
+  host?: string,
+): Promise<boolean> {
   try {
-    if (isJson(await readFile(path, "utf8"))) {
+    const record = parseTunnelCacheRecord(await readFile(path, "utf8"));
+    if (record !== undefined && (host === undefined || record.host === host)) {
       return false;
     }
     const { mtimeMs } = await stat(path);
@@ -174,7 +181,7 @@ async function isAbandonedUnreadableRecord(path: string, options: TunnelCacheOpt
  */
 export function killRecordedTunnel(entry: TunnelReadyRecord, options: TunnelCacheOptions = {}): void {
   const isTunnelProcess = options.isTunnelProcess ?? isRecordedTunnelProcess;
-  if (isTunnelProcess(entry.pid, entry.localPort)) {
+  if (isTunnelProcess(entry.pid, entry.localPort, entry.host)) {
     (options.killProcess ?? killTunnelProcess)(entry.pid);
   }
 }
@@ -285,11 +292,11 @@ export async function claimEstablishing(
   const existing = await readTunnelCacheEntry(host, options);
   if (existing === undefined) {
     // Either it disappeared between our failed create and this read (the
-    // previous owner just finalized as failed), or it cannot be read. An
-    // unreadable record past the grace period is abandoned: remove it, or
-    // no process could ever claim this host again.
+    // previous owner just finalized as failed), or it is no valid record for
+    // this host. One past the grace period is abandoned: remove it, or no
+    // process could ever claim this host again.
     const path = tunnelCachePath(host, options.saptoolsRoot);
-    if (await isAbandonedUnreadableRecord(path, options)) {
+    if (await isAbandonedInvalidRecord(path, options, host)) {
       await rm(path, { force: true });
     }
     return (await writeEstablishingMarker(host, ownerPid, orgKey, options))
@@ -381,7 +388,7 @@ async function reapOneFile(
 ): Promise<void> {
   const entry = await parseTunnelCacheFile(path);
   if (entry === undefined) {
-    if (await isAbandonedUnreadableRecord(path, options)) {
+    if (await isAbandonedInvalidRecord(path, options)) {
       await rm(path, { force: true });
     }
     return;

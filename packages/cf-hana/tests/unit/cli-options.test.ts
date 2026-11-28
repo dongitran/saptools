@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
 
-import { integerOption, shellArgument } from "../../src/cli-options.js";
+import {
+  formatUsageError,
+  integerOption,
+  parseQualifiedName,
+  shellArgument,
+} from "../../src/cli-options.js";
 
 describe("integerOption", () => {
   const parseRow = integerOption("--row");
@@ -35,5 +40,56 @@ describe("shellArgument", () => {
     expect(shellArgument("it's")).toBe("'it'\\''s'");
     expect(shellArgument("$HOME")).toBe("'$HOME'");
     expect(shellArgument("")).toBe("''");
+  });
+});
+
+describe("parseQualifiedName", () => {
+  it("splits plain names at the first dot and keeps them as written", () => {
+    expect(parseQualifiedName("APP.ORDERS")).toEqual({ schema: "APP", table: "ORDERS" });
+    expect(parseQualifiedName("app.Orders")).toEqual({ schema: "app", table: "Orders" });
+    expect(parseQualifiedName("APP.ORDERS.ID")).toEqual({ schema: "APP", table: "ORDERS.ID" });
+  });
+
+  it("reads SQL-quoted parts, so names may hold dots and quotes", () => {
+    expect(parseQualifiedName('"APP"."ORDERS"')).toEqual({ schema: "APP", table: "ORDERS" });
+    expect(parseQualifiedName('"MY.SCHEMA".ORDERS')).toEqual({ schema: "MY.SCHEMA", table: "ORDERS" });
+    expect(parseQualifiedName('APP."ORDER.LINES"')).toEqual({ schema: "APP", table: "ORDER.LINES" });
+    expect(parseQualifiedName('"A""B"."C"')).toEqual({ schema: 'A"B', table: "C" });
+  });
+
+  it.each(["ORDERS", ".ORDERS", "APP.", '"APP', '"APP".', '"APP"ORDERS', 'APP."ORDERS"X', 'APP."ORDERS'])(
+    "refuses %j as not schema.table",
+    (value) => {
+      expect(() => parseQualifiedName(value)).toThrow(`Expected schema.table but received "${value}"`);
+    },
+  );
+
+  it("names a blank part", () => {
+    expect(() => parseQualifiedName(" .ORDERS")).toThrow('the schema name in " .ORDERS" is empty');
+    expect(() => parseQualifiedName('"".ORDERS')).toThrow('the schema name in """.ORDERS" is empty');
+    expect(() => parseQualifiedName("APP. ")).toThrow('the table name in "APP. " is empty');
+  });
+});
+
+describe("formatUsageError", () => {
+  it("replaces commander's error prefix with the CLI name", () => {
+    expect(formatUsageError("error: unknown option '--bogus'\n")).toBe(
+      "cf-hana: unknown option '--bogus'\n",
+    );
+    expect(formatUsageError("error: missing required argument 'selector'\n")).toBe(
+      "cf-hana: missing required argument 'selector'\n",
+    );
+  });
+
+  it("points SQL that starts with a dash at the -- separator", () => {
+    expect(formatUsageError("error: unknown option '-- note\nSELECT 1 FROM DUMMY'\n")).toBe(
+      "cf-hana: unknown option '-- note\nSELECT 1 FROM DUMMY'\n" +
+        'cf-hana: SQL that starts with "-" must come after a "--" separator, with every option ' +
+        'before it: cf-hana query <selector> [options] -- "<sql>"\n',
+    );
+  });
+
+  it("leaves other text unchanged", () => {
+    expect(formatUsageError("Usage: cf-hana [options]\n")).toBe("Usage: cf-hana [options]\n");
   });
 });

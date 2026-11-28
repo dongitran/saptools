@@ -12,6 +12,8 @@ import { CfHanaError, CredentialsNotFoundError } from "../errors.js";
 import { interruptCleanup } from "../interrupt-cleanup.js";
 import type { SelectorSource } from "../types.js";
 
+import { tunnelProcessEnv } from "./environment.js";
+
 const PORT_POLL_INTERVAL_MS = 100;
 const DEFAULT_PORT_PROBE_TIMEOUT_MS = 500;
 
@@ -83,6 +85,8 @@ export interface SpawnTunnelDeps {
   readonly openStderrCapture?: () => Promise<StderrCapture | undefined>;
   /** Defaults to the process-wide interrupt cleanup registry. */
   readonly trackProcess?: (stop: () => void) => () => void;
+  /** Called once a forward process was started, whether or not it then becomes ready. */
+  readonly onSpawn?: () => void;
 }
 
 function assertPositiveSafeInteger(label: string, value: number): void {
@@ -140,6 +144,7 @@ export function probeLocalPort(
 }
 
 type CommandRunner = (file: string, args: readonly string[]) => string;
+type ProcFileReader = (path: string) => string;
 
 const runCommand: CommandRunner = (file, args) =>
   execFileSync(file, [...args], {
@@ -149,74 +154,139 @@ const runCommand: CommandRunner = (file, args) =>
     windowsHide: true,
   });
 
-function windowsCommandLine(pid: number, run: CommandRunner): string | undefined {
+const readProcFile: ProcFileReader = (path) => readFileSync(path, "utf8");
+
+function commandOutputLine(file: string, args: readonly string[], run: CommandRunner): string | undefined {
   try {
-    const output = run("powershell.exe", [
-      "-NoProfile",
-      "-NonInteractive",
-      "-Command",
-      `(Get-CimInstance Win32_Process -Filter 'ProcessId=${String(pid)}').CommandLine`,
-    ]).trim();
+    const output = run(file, args).trim();
     return output === "" ? undefined : output;
   } catch {
     return undefined;
   }
 }
 
+function windowsCommandLine(pid: number, run: CommandRunner): string | undefined {
+  return commandOutputLine(
+    "powershell.exe",
+    [
+      "-NoProfile",
+      "-NonInteractive",
+      "-Command",
+      `(Get-CimInstance Win32_Process -Filter 'ProcessId=${String(pid)}').CommandLine`,
+    ],
+    run,
+  );
+}
+
+/** `-ww`: never cut the line to a terminal width, which would drop the `-L` spec at its end. */
+function psCommandLine(pid: number, run: CommandRunner): string | undefined {
+  return commandOutputLine("ps", ["-ww", "-p", String(pid), "-o", "command="], run);
+}
+
+/** NUL-terminated arguments, so one that contains a space stays whole. */
+function procArguments(pid: number, readFile: ProcFileReader): readonly string[] | undefined {
+  let raw: string;
+  try {
+    raw = readFile(`/proc/${String(pid)}/cmdline`);
+  } catch {
+    return undefined;
+  }
+  const args = raw.split("\0");
+  if (args.at(-1) === "") {
+    args.pop();
+  }
+  return args.length > 0 ? args : undefined;
+}
+
 /**
- * The command line of a running process: from `/proc` on Linux, `ps`
- * elsewhere on POSIX, and Win32_Process on Windows, which has neither.
- * Undefined when it cannot be read, so no caller signals a pid it could not
- * identify; a pid that is not a positive integer is never looked up, since
- * signalling 0 or a negative pid reaches a whole process group.
+ * Splits a command line that `ps` or Windows prints as one string at
+ * whitespace outside double quotes, dropping the quotes. An argument that
+ * contains a space cannot be told apart from two arguments in `ps` output.
  */
-export function processCommandLine(
+function splitCommandLine(line: string): readonly string[] {
+  return [...line.matchAll(/"([^"]*)"|(\S+)/g)].map((match) => match[1] ?? match[2] ?? "");
+}
+
+/**
+ * The arguments of a running process: exact from `/proc` on Linux, and split
+ * from the one-line command line of `ps` elsewhere on POSIX or of
+ * Win32_Process on Windows, which has neither. Undefined when they cannot be
+ * read, so no caller signals a pid it could not identify; a pid that is not a
+ * positive integer is never looked up, since signalling 0 or a negative pid
+ * reaches a whole process group.
+ */
+export function processArguments(
   pid: number,
   platform: NodeJS.Platform = process.platform,
   run: CommandRunner = runCommand,
-): string | undefined {
+  readFile: ProcFileReader = readProcFile,
+): readonly string[] | undefined {
   if (!Number.isSafeInteger(pid) || pid <= 0) {
     return undefined;
   }
   if (platform === "win32") {
-    return windowsCommandLine(pid, run);
+    const line = windowsCommandLine(pid, run);
+    return line === undefined ? undefined : splitCommandLine(line);
   }
-  try {
-    return readFileSync(`/proc/${String(pid)}/cmdline`, "utf8").split("\0").join(" ");
-  } catch {
-    // No procfs here (macOS) or no such process: ask ps instead.
+  const exact = procArguments(pid, readFile);
+  if (exact !== undefined) {
+    return exact;
   }
+  const line = psCommandLine(pid, run);
+  return line === undefined ? undefined : splitCommandLine(line);
+}
+
+/** The specs of every `-L <spec>` and `-L<spec>` argument. */
+function forwardSpecs(args: readonly string[]): readonly string[] {
+  return args.flatMap((arg, index) => {
+    if (arg === "-L") {
+      const next = args[index + 1];
+      return next === undefined ? [] : [next];
+    }
+    return arg.startsWith("-L") ? [arg.slice(2)] : [];
+  });
+}
+
+/**
+ * Whether `args` are those of the `cf ssh ... -L <localPort>:<host>:<port>`
+ * forward a tunnel record names: an `ssh` argument, and a forward of that
+ * local port to that very host. Another forward of the same local port, or a
+ * command that merely mentions `ssh` inside a longer argument, is not it.
+ */
+export function isTunnelCommandLine(args: readonly string[], localPort: number, host: string): boolean {
+  const recordedForward = `${String(localPort)}:${host}:`;
+  return args.includes("ssh") && forwardSpecs(args).some((spec) => spec.startsWith(recordedForward));
+}
+
+/**
+ * Whether `pid` is still the forward that a tunnel record names. Records
+ * outlive reboots, so before a recorded pid is signalled its arguments must
+ * be that forward's own; unreadable ones never are.
+ */
+export function isRecordedTunnelProcess(pid: number, localPort: number, host: string): boolean {
+  const args = processArguments(pid);
+  return args !== undefined && isTunnelCommandLine(args, localPort, host);
+}
+
+function sendSignal(pid: number, signal: NodeJS.Signals): void {
   try {
-    return run("ps", ["-p", String(pid), "-o", "command="]);
+    process.kill(pid, signal);
   } catch {
-    return undefined;
+    // Already exited, inaccessible, or a signal this platform lacks.
   }
 }
 
 /**
- * Whether `pid` is still the `cf ssh ... -L <localPort>:...` forward that a
- * tunnel record names. Records outlive reboots, so before a recorded pid is
- * signalled its command line must match; an unreadable one never does.
+ * Best-effort termination of a tunnel process. A stopped process acts on
+ * SIGTERM only once it runs again, so it is also continued: a hung forward
+ * stopped with SIGSTOP would otherwise keep its port until someone resumed it.
  */
-export function isRecordedTunnelProcess(pid: number, localPort: number): boolean {
-  const commandLine = processCommandLine(pid);
-  return (
-    commandLine !== undefined &&
-    ` ${commandLine} `.includes(" ssh ") &&
-    commandLine.includes(`-L ${String(localPort)}:`)
-  );
-}
-
-/** Best-effort termination of an abandoned candidate's tunnel process. */
 export function killTunnelProcess(pid: number | undefined): void {
   if (pid === undefined) {
     return;
   }
-  try {
-    process.kill(pid, "SIGTERM");
-  } catch {
-    // Already exited or inaccessible; nothing more to do.
-  }
+  sendSignal(pid, "SIGTERM");
+  sendSignal(pid, "SIGCONT");
 }
 
 /**
@@ -395,12 +465,7 @@ export async function spawnTunnel(
     "-c",
     `sleep ${String(params.keepaliveSeconds)}`,
   ];
-  const env: NodeJS.ProcessEnv =
-    params.cfHome === undefined ? { ...process.env } : { ...process.env, CF_HOME: params.cfHome };
-  // The forward outlives this invocation by up to the keepalive. It runs on
-  // the CF session alone, so it must not carry the SAP login with it.
-  delete env["SAP_EMAIL"];
-  delete env["SAP_PASSWORD"];
+  const env = tunnelProcessEnv(process.env, params.cfHome);
   const openCapture = deps.openStderrCapture ?? openStderrCapture;
   const capture = await openCapture();
   const stdio: SpawnTunnelStdio = capture === undefined ? "ignore" : ["ignore", "ignore", capture.fd];
@@ -411,6 +476,7 @@ export async function spawnTunnel(
   const release = trackProcess(() => {
     child.kill?.("SIGTERM");
   });
+  deps.onSpawn?.();
 
   const readiness = await raceTunnelReadiness(child, localPort, boundMs, probePort, killProcess);
   if (readiness === undefined) {
