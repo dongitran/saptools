@@ -116,14 +116,14 @@ describe("Cloud Foundry target timeout", () => {
   ] as const)("names a missing %s selector without consulting ambient state", async (flag, options) => {
     await expect(resolveTargetWithCurrentCfTarget(options)).rejects.toMatchObject({
       code: "MISSING_TARGET",
-      message: expect.stringContaining(flag) as unknown as string,
+      message: expect.stringContaining(flag),
     });
   });
 
   it("lists every missing selector and explains that ambient cf target is not consulted", async () => {
     await expect(resolveTargetWithCurrentCfTarget({ app: "demo-app" })).rejects.toMatchObject({
       code: "MISSING_TARGET",
-      message: expect.stringMatching(/--region.*--org.*--space.*ambient `cf target`/i) as unknown as string,
+      message: expect.stringMatching(/--region.*--org.*--space.*ambient `cf target`/i),
     });
   });
 
@@ -135,7 +135,7 @@ describe("Cloud Foundry target timeout", () => {
       app: "demo-app",
     })).rejects.toMatchObject({
       code: "MISSING_TARGET",
-      message: expect.stringMatching(/--region.*--space/) as unknown as string,
+      message: expect.stringMatching(/--region.*--space/),
     });
   });
 

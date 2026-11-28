@@ -81,4 +81,40 @@ describe("run metadata", () => {
       await rm(root, { recursive: true, force: true });
     }
   });
+
+  it("rejects run metadata files that do not hold an object", async () => {
+    const root = await mkdtemp(join(tmpdir(), "gitport-meta-array-"));
+    try {
+      const metadataPath = join(root, "metadata.json");
+      await writeFile(metadataPath, "[]\n", "utf8");
+      await writeFile(join(root, "latest-run.json"), JSON.stringify({ metadataPath }), "utf8");
+
+      await expect(readLatestRunMetadata({ workRoot: root })).rejects.toMatchObject({
+        code: "METADATA_FAILED",
+        message: "Run metadata is not an object",
+      });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects run metadata files that miss required fields", async () => {
+    const root = await mkdtemp(join(tmpdir(), "gitport-meta-partial-"));
+    try {
+      const metadataPath = join(root, "metadata.json");
+      await writeFile(
+        metadataPath,
+        JSON.stringify({ runId: "run-1", runDir: root, destDir: join(root, "dest"), status: "running" }),
+        "utf8",
+      );
+      await writeFile(join(root, "latest-run.json"), JSON.stringify({ metadataPath }), "utf8");
+
+      await expect(readLatestRunMetadata({ workRoot: root })).rejects.toMatchObject({
+        code: "METADATA_FAILED",
+        message: "Run metadata is missing fields",
+      });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 });

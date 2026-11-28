@@ -4,6 +4,7 @@ import { describe, expect, it } from "vitest";
 import {
   compareTailRows,
   mergeAppRows,
+  mergeTailRowChunks,
   parseTimestampEpoch,
   tagRowsWithApp,
 } from "../../src/merge.js";
@@ -49,6 +50,10 @@ describe("parseTimestampEpoch", () => {
   it("returns undefined for blank or N/A", () => {
     expect(parseTimestampEpoch("")).toBeUndefined();
     expect(parseTimestampEpoch("N/A")).toBeUndefined();
+  });
+
+  it("returns undefined for text that is not a timestamp", () => {
+    expect(parseTimestampEpoch("not-a-timestamp")).toBeUndefined();
   });
 });
 
@@ -103,5 +108,32 @@ describe("compareTailRows", () => {
     const bRow = { ...buildRow({ timestampRaw: validTs }), appName: "b" };
     expect(compareTailRows(aRow, bRow)).toBeGreaterThan(0);
     expect(compareTailRows(bRow, aRow)).toBeLessThan(0);
+  });
+
+  it("orders rows with unparseable timestamps by raw text before app name", () => {
+    const naRow = { ...buildRow({ timestampRaw: "N/A" }), appName: "z" };
+    const unknownRow = { ...buildRow({ timestampRaw: "unknown" }), appName: "a" };
+    expect(compareTailRows(naRow, unknownRow)).toBeLessThan(0);
+    expect(compareTailRows(unknownRow, naRow)).toBeGreaterThan(0);
+  });
+});
+
+describe("mergeTailRowChunks", () => {
+  it("merges already-tagged chunks into one chronological list", () => {
+    const merged = mergeTailRowChunks([
+      tagRowsWithApp("a", [
+        buildRow({ id: 1, timestampRaw: "2026-04-12T09:14:42.00+0700", message: "a-late" }),
+        buildRow({ id: 2, timestampRaw: "2026-04-12T09:14:40.00+0700", message: "a-early" }),
+      ]),
+      [],
+      tagRowsWithApp("b", [
+        buildRow({ id: 1, timestampRaw: "2026-04-12T09:14:41.00+0700", message: "b-mid" }),
+      ]),
+    ]);
+    expect(merged.map((row) => `${row.appName}:${row.message}`)).toEqual([
+      "a:a-early",
+      "b:b-mid",
+      "a:a-late",
+    ]);
   });
 });

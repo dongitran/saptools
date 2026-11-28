@@ -113,6 +113,35 @@ describe("Jira attachment upload", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  it("rejects a blank file path before calling Jira", async () => {
+    const fetchMock = vi.fn();
+    await expect(uploadJiraIssueAttachments({
+      authorization,
+      baseUrl,
+      cloudId: "cloud-1",
+      fetchImpl: fetchMock,
+      filePaths: ["   "],
+      issueKey: "OPS-123",
+    })).rejects.toThrow("Attachment file path must not be empty.");
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("reports a zero size when Jira omits it from the upload response", async () => {
+    const filePath = await tempFile("note.txt", "hello");
+    const fetchMock = vi.fn(async () => await Promise.resolve(jsonResponse([
+      { id: 30001, filename: "note.txt", mimeType: "text/plain" },
+    ])));
+
+    await expect(uploadJiraIssueAttachments({
+      authorization,
+      baseUrl,
+      cloudId: "cloud-1",
+      fetchImpl: fetchMock,
+      filePaths: [filePath],
+      issueKey: "OPS-123",
+    })).resolves.toEqual([{ filename: "note.txt", id: "30001", mimeType: "text/plain", size: 0 }]);
+  });
+
   it("rejects a missing file before calling Jira", async () => {
     const fetchMock = vi.fn();
     await expect(uploadJiraIssueAttachments({

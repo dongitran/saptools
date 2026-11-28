@@ -81,6 +81,22 @@ describe("buildSshStatus", () => {
     expect(status.deniedAttempts).toHaveLength(1);
   });
 
+  it("lists denied attempts newest first", () => {
+    const status = buildSshStatus({
+      appName: "orders-srv",
+      sshEnabled: true,
+      sshReason: "",
+      now: NOW,
+      events: [
+        makeEvent({ guid: "d-old", type: "audit.app.ssh-unauthorized", createdAt: "2026-05-22T08:00:00.000Z" }),
+        makeEvent({ guid: "d-new", type: "audit.app.ssh-unauthorized", createdAt: "2026-05-22T11:00:00.000Z" }),
+        makeEvent({ guid: "d-mid", type: "audit.app.ssh-unauthorized", createdAt: "2026-05-22T10:00:00.000Z" }),
+      ],
+    });
+    expect(status.deniedAttempts.map((event) => event.guid)).toEqual(["d-new", "d-mid", "d-old"]);
+    expect(status.sessions).toEqual([]);
+  });
+
   it("carries the disabled reason when SSH is off", () => {
     const status = buildSshStatus({
       appName: "orders-srv",

@@ -88,6 +88,30 @@ describe("resolveSelector", () => {
     });
   });
 
+  it("leaves the region key empty when the current target's API is outside the region map", async () => {
+    vi.doMock("../../src/cf.js", async () => {
+      const actual = await vi.importActual("../../src/cf.js");
+      return {
+        ...actual,
+        readCurrentCfTarget: vi.fn().mockResolvedValue({
+          apiEndpoint: "https://api.cf.example.com",
+          orgName: "demo-org",
+          spaceName: "dev",
+        }),
+      };
+    });
+    const { resolveSelector } = await import("../../src/selector.js");
+    await expect(resolveSelector("orders-srv")).resolves.toEqual({
+      kind: "app",
+      raw: "orders-srv",
+      regionKey: "",
+      apiEndpoint: "https://api.cf.example.com",
+      orgName: "demo-org",
+      spaceName: "dev",
+      appName: "orders-srv",
+    });
+  });
+
   it("throws for bare when no current target", async () => {
     vi.doMock("../../src/cf.js", async () => {
       const actual = await vi.importActual("../../src/cf.js");

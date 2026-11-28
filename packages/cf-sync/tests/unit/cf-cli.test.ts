@@ -247,4 +247,64 @@ describe("cf CLI wrappers", () => {
       /super-secret-password/,
     );
   });
+
+  it("redacts the email without mangling the detail when the password is empty", async () => {
+    mockImpl = () => ({
+      error: Object.assign(new Error("boom"), { stderr: "Password required for user@example.com" }),
+    });
+    const { cfAuth } = await import("../../src/cf.js");
+
+    await expect(cfAuth("user@example.com", "")).rejects.toThrow(
+      "cf auth failed: Password required for [REDACTED]",
+    );
+  });
+
+  it("falls back to the error message when the exec error has no stderr property", async () => {
+    mockImpl = () => ({ error: new Error("spawn cf ENOENT") });
+    const { cfApi } = await import("../../src/cf.js");
+
+    await expect(cfApi("https://api.example.test")).rejects.toThrow(
+      "cf api https://api.example.test failed: spawn cf ENOENT",
+    );
+  });
+
+  it("runs a Node script cf command through the current Node binary", async () => {
+    const seen: { cmd?: string; args?: readonly string[] } = {};
+    mockImpl = (cmd, args) => {
+      seen.cmd = cmd;
+      seen.args = args;
+      return { stdout: "", stderr: "" };
+    };
+    const { cfApi } = await import("../../src/cf.js");
+
+    await cfApi("https://api.example.test", { command: "/opt/tools/fake-cf.mjs" });
+
+    expect(seen.cmd).toBe(process.execPath);
+    expect(seen.args).toEqual(["/opt/tools/fake-cf.mjs", "api", "https://api.example.test"]);
+  });
+
+  it("reads the current target with `cf target`", async () => {
+    const seen: { args?: readonly string[] } = {};
+    mockImpl = (_cmd, args) => {
+      seen.args = args;
+      return {
+        stdout: [
+          "API endpoint:   https://api.cf.eu10.hana.ondemand.com",
+          "org:            demo-org",
+          "space:          dev",
+          "",
+        ].join("\n"),
+        stderr: "",
+      };
+    };
+    const { readCurrentCfTarget } = await import("../../src/cf.js");
+
+    await expect(readCurrentCfTarget()).resolves.toEqual({
+      apiEndpoint: "https://api.cf.eu10.hana.ondemand.com",
+      regionKey: "eu10",
+      orgName: "demo-org",
+      spaceName: "dev",
+    });
+    expect(seen.args).toEqual(["target"]);
+  });
 });

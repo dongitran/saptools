@@ -195,6 +195,23 @@ describe("Jira issue attachment files", () => {
       localPath: null,
     });
   });
+
+  it("saves an attachment whose name has no safe characters under its id", async () => {
+    const outputDir = await createTempDir();
+    const fetchMock = vi.fn(async () => await Promise.resolve(new Response(fileBytes)));
+
+    const saved = await saveJiraIssueAttachmentFile({
+      authorization,
+      attachment: attachment({ filename: "???" }),
+      baseUrl,
+      fetchImpl: fetchMock,
+      issueKey: "OPS-123",
+      outputDir,
+    });
+
+    expect(saved).toMatchObject({ error: null, localPath: join(outputDir, "20001-unknown") });
+    await expect(readFile(join(outputDir, "20001-unknown"))).resolves.toEqual(Buffer.from(fileBytes));
+  });
 });
 
 async function createTempDir(): Promise<string> {

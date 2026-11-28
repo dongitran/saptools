@@ -15,7 +15,7 @@ describe("runtime script resolution", () => {
   });
 
   it("fails closed when a relative suffix is ambiguous", () => {
-    expect(() => resolveRuntimeScript("order.js", SCRIPTS, ["/home/vcap/app"])).toThrowError(expect.objectContaining({
+    expect(() => resolveRuntimeScript("order.js", SCRIPTS, ["/home/vcap/app"])).toThrow(expect.objectContaining({
       code: "AMBIGUOUS_SCRIPT",
     }));
   });
@@ -35,13 +35,13 @@ describe("runtime script resolution", () => {
   });
 
   it("fails closed for absent scripts and root-prefix lookalikes", () => {
-    expect(() => resolveRuntimeScript("missing.js", SCRIPTS, ["/home/vcap/app"])).toThrowError(expect.objectContaining({
+    expect(() => resolveRuntimeScript("missing.js", SCRIPTS, ["/home/vcap/app"])).toThrow(expect.objectContaining({
       code: "SCRIPT_NOT_FOUND",
     }));
     expect(isAppOwnedScript("file:///home/vcap/application/escape.js", ["/home/vcap/app"])).toBe(false);
     expect(isAppOwnedScript("internal/bootstrap/node.js", ["/home/vcap/app"])).toBe(false);
     expect(isAppOwnedScript("eval at handler (runtime.js:1:1)", ["/home/vcap/app"])).toBe(false);
     expect(() => resolveRuntimeScript(SCRIPTS[2]?.url ?? "", SCRIPTS, ["/home/vcap/app"]))
-      .toThrowError(expect.objectContaining({ code: "SCRIPT_NOT_FOUND" }));
+      .toThrow(expect.objectContaining({ code: "SCRIPT_NOT_FOUND" }));
   });
 });

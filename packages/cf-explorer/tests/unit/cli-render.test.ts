@@ -151,4 +151,55 @@ describe("CLI output rendering", () => {
     expect(emptyCells).toContain("brokerAlive: ");
     expect(emptyCells).toContain("sshAlive: ");
   });
+
+  it("writes primitive results without a truncation warning", () => {
+    const writeStdout = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+    const writeStderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+
+    writeOutput("SSH is enabled.");
+    writeOutput(null);
+
+    expect(writeStdout.mock.calls).toEqual([["SSH is enabled.\n"], ["\n"]]);
+    expect(writeStderr).not.toHaveBeenCalled();
+  });
+
+  it("does not add a second newline when rendered text already ends with one", () => {
+    expect(formatOutput({ changed: true, status: "restarted", message: "App restarted.\n" }))
+      .toBe("restarted: App restarted.\n");
+  });
+
+  it("renders instances that report no since column", () => {
+    expect(formatOutput({
+      meta,
+      instances: [{ index: 0, state: "running", since: "today" }, { index: 1, state: "crashed" }],
+    })).toBe("#0\trunning\ttoday\n#1\tcrashed\n");
+  });
+
+  it("renders partial directory entries with placeholders instead of failing", () => {
+    expect(formatOutput({
+      meta,
+      path: "/workspace/app",
+      entries: [
+        { kind: "file", name: "a.js", path: "/workspace/app/a.js" },
+        { instance: 2 },
+      ],
+    })).toBe("[file]\ta.js\t/workspace/app/a.js\n#2\t[unknown]\t\t\n");
+  });
+
+  it("renders partial matches that lack a line, an instance, or a path", () => {
+    expect(formatOutput({
+      meta,
+      matches: [{ path: "/workspace/app/src/a.js" }, { kind: "directory" }],
+    })).toBe("/workspace/app/src/a.js\n[directory]\n");
+  });
+
+  it("renders symbols without a description as empty cells", () => {
+    expect(formatOutput({
+      sessionId: "session-c",
+      status: "ready",
+      brokerAlive: Symbol(),
+      sshAlive: true,
+      socketAlive: true,
+    })).toBe("sessionId: session-c\nstatus: ready\nbrokerAlive: \nsshAlive: true\nsocketAlive: true\n");
+  });
 });

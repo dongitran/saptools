@@ -440,7 +440,7 @@ describe("setBreakpoint", () => {
 
   it("throws CDP_REQUEST_FAILED when CDP omits the breakpointId", async () => {
     const { session } = makeSendSession(() => ({ locations: [] }));
-    await expect(setBreakpoint(session, { file: "x.ts", line: 1 })).rejects.toThrowError(
+    await expect(setBreakpoint(session, { file: "x.ts", line: 1 })).rejects.toThrow(
       CfInspectorError,
     );
   });
@@ -654,7 +654,7 @@ describe("validateExpression", () => {
     }));
     await expect(validateExpression(session, "1+)")).rejects.toMatchObject({
       code: "INVALID_EXPRESSION",
-      message: expect.stringContaining("SyntaxError") as unknown as string,
+      message: expect.stringContaining("SyntaxError"),
     });
   });
 

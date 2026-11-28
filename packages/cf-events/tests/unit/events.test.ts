@@ -9,6 +9,7 @@ import {
   parseTypeFilter,
   sortEventsNewestFirst,
   summarizeCrashes,
+  summarizeSpaceCrashes,
   toCrashRecord,
 } from "../../src/events.js";
 
@@ -149,5 +150,67 @@ describe("toCrashRecord / summarizeCrashes", () => {
     expect(summary.crashCount).toBe(0);
     expect(summary.lastCrashAt).toBeUndefined();
     expect(summary.lastCrashReason).toBeUndefined();
+  });
+});
+
+describe("summarizeSpaceCrashes", () => {
+  it("groups crash events by app, most recently crashed app first", () => {
+    const orders = { guid: "app-a", type: "app", name: "orders-srv" };
+    const billing = { guid: "app-b", type: "app", name: "billing-srv" };
+    const summary = summarizeSpaceCrashes("ap10/demo-org/dev", [
+      makeEvent({ guid: "s1", type: "audit.app.start", createdAt: "2026-05-22T10:00:00Z", target: orders }),
+      makeEvent({ guid: "c1", type: "audit.app.crash", createdAt: "2026-05-22T08:00:00Z", target: orders }),
+      makeEvent({
+        guid: "c2",
+        type: "audit.app.process.crash",
+        createdAt: "2026-05-22T09:00:00Z",
+        target: billing,
+        data: { index: 1, reason: "CRASHED", exit_status: 137 },
+      }),
+      makeEvent({ guid: "c3", type: "audit.app.crash", createdAt: "2026-05-22T07:00:00Z", target: orders }),
+    ]);
+    expect(summary).toEqual({
+      scope: "space",
+      selector: "ap10/demo-org/dev",
+      crashCount: 3,
+      lastCrashAt: "2026-05-22T09:00:00Z",
+      apps: [
+        {
+          appName: "billing-srv",
+          crashCount: 1,
+          lastCrashAt: "2026-05-22T09:00:00Z",
+          lastCrashReason: "CRASHED",
+          crashes: [{ at: "2026-05-22T09:00:00Z", index: 1, reason: "CRASHED", exitStatus: 137 }],
+        },
+        {
+          appName: "orders-srv",
+          crashCount: 2,
+          lastCrashAt: "2026-05-22T08:00:00Z",
+          lastCrashReason: undefined,
+          crashes: [
+            { at: "2026-05-22T08:00:00Z", index: undefined, reason: undefined, exitStatus: undefined },
+            { at: "2026-05-22T07:00:00Z", index: undefined, reason: undefined, exitStatus: undefined },
+          ],
+        },
+      ],
+    });
+  });
+
+  it("names an app by its target GUID, or as unknown, when the crash target has no name", () => {
+    const summary = summarizeSpaceCrashes("ap10/demo-org/dev", [
+      makeEvent({
+        guid: "c1",
+        type: "audit.app.crash",
+        createdAt: "2026-05-22T09:00:00Z",
+        target: { guid: "", type: "app", name: "" },
+      }),
+      makeEvent({
+        guid: "c2",
+        type: "audit.app.crash",
+        createdAt: "2026-05-22T10:00:00Z",
+        target: { guid: "app-guid-9", type: "app", name: "" },
+      }),
+    ]);
+    expect(summary.apps.map((app) => app.appName)).toEqual(["app-guid-9", "(unknown app)"]);
   });
 });

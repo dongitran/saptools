@@ -1079,6 +1079,207 @@ describe("Jira REST client", () => {
   });
 });
 
+describe("Jira REST client fallbacks and validation", () => {
+  const requestOptions = { authorization, baseUrl, cloudId: "cloud-1" } as const;
+
+  it("falls back to the comments embedded in the issue when the comments endpoint fails", async () => {
+    const fetchMock = vi.fn(async (input: FetchInput) => {
+      if (requestUrl(input).includes("/comment?")) {
+        return await Promise.resolve(new Response("unavailable", { status: 503 }));
+      }
+      return await Promise.resolve(jsonResponse(issueDetailBody("OPS-131", {
+        comment: {
+          comments: [{
+            id: "10001",
+            author: { displayName: "Reviewer" },
+            body: textToAdfDocument("Embedded comment"),
+            created: "2026-05-01T09:00:00.000+0000",
+          }],
+        },
+      })));
+    });
+
+    const detail = await fetchJiraIssueDetail({ ...requestOptions, fetchImpl: fetchMock, issueKey: "OPS-131" });
+
+    expect(detail.comments).toEqual([{
+      authorDisplayName: "Reviewer",
+      bodyText: "Embedded comment",
+      created: "2026-05-01T09:00:00.000+0000",
+      id: "10001",
+    }]);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("maps a sparse issue and a comment page that omit optional fields and pagination metadata", async () => {
+    const fetchMock = vi.fn(async (input: FetchInput) => {
+      if (requestUrl(input).includes("/comment?")) {
+        return await Promise.resolve(jsonResponse({
+          comments: [
+            { id: 1, author: { displayName: "First" }, body: textToAdfDocument("One") },
+            { author: {}, body: null, created: "2026-05-01T10:00:00.000+0000" },
+          ],
+        }));
+      }
+      return await Promise.resolve(jsonResponse(issueDetailBody("OPS-132")));
+    });
+
+    const detail = await fetchJiraIssueDetail({ ...requestOptions, fetchImpl: fetchMock, issueKey: "OPS-132" });
+
+    expect(detail).toMatchObject({
+      attachments: [],
+      comments: [
+        { authorDisplayName: "First", bodyText: "One", created: "", id: "1" },
+        { authorDisplayName: "Unknown author", bodyText: "", created: "2026-05-01T10:00:00.000+0000", id: "comment-1" },
+      ],
+      linkedCloneIssues: [],
+    });
+    expect(fetchMock.mock.calls.map(([input]) => requestUrl(input))).toEqual([
+      expect.stringContaining("/issue/OPS-132?"),
+      `${baseUrl}/rest/api/3/issue/OPS-132/comment?startAt=0&maxResults=100`,
+    ]);
+  });
+
+  it("keeps only issues this one clones, even when Jira omits the link labels", async () => {
+    const fetchMock = vi.fn(async (input: FetchInput) => {
+      if (requestUrl(input).includes("/comment?")) {
+        return await Promise.resolve(jsonResponse({ comments: [], isLast: true }));
+      }
+      return await Promise.resolve(jsonResponse(issueDetailBody("OPS-133", {
+        issuelinks: [
+          { type: { name: "Cloners" }, outwardIssue: { key: "OPS-1", fields: { status: { name: "Done" } } } },
+          { type: { name: "Cloners", outward: "is copied to" }, outwardIssue: { key: "OPS-2" } },
+          { type: { name: "Cloners" }, inwardIssue: { key: "OPS-3" } },
+          { type: { name: "Blocks", outward: "blocks" }, outwardIssue: { key: "OPS-4" } },
+        ],
+      })));
+    });
+
+    const detail = await fetchJiraIssueDetail({ ...requestOptions, fetchImpl: fetchMock, issueKey: "OPS-133" });
+
+    expect(detail.linkedCloneIssues).toEqual([{ key: "OPS-1", relationship: "clones", status: "Done" }]);
+  });
+
+  it("rejects malformed issue, description, comment, edit metadata, and custom field responses", async () => {
+    const invalidFetch = vi.fn(async () => await Promise.resolve(jsonResponse({ invalid: true })));
+    const issueOptions = { ...requestOptions, fetchImpl: invalidFetch, issueKey: "OPS-123" };
+
+    await expect(fetchJiraIssueDetail(issueOptions)).rejects.toThrow("Jira issue detail response was not valid.");
+    await expect(fetchJiraIssueDescriptionAdf(issueOptions)).rejects.toThrow(
+      "Jira issue description response was not valid.",
+    );
+    await expect(addJiraIssueComment({ ...issueOptions, body: textToAdfDocument("Hello") })).rejects.toThrow(
+      "Jira issue comment response was not valid.",
+    );
+    await expect(fetchJiraIssueEditMetadata(issueOptions)).rejects.toThrow(
+      "Jira issue edit metadata response was not valid.",
+    );
+    await expect(fetchJiraCustomFields({ ...requestOptions, fetchImpl: invalidFetch })).rejects.toThrow(
+      "Jira custom field response was not valid.",
+    );
+  });
+
+  it("reads a missing description field as no description", async () => {
+    const fetchMock = vi.fn(async () => await Promise.resolve(jsonResponse({ fields: {} })));
+
+    await expect(fetchJiraIssueDescriptionAdf({ ...requestOptions, fetchImpl: fetchMock, issueKey: "OPS-123" }))
+      .resolves.toBeNull();
+  });
+
+  it("normalizes edit metadata fields that omit their name, required flag, and schema", async () => {
+    const fetchMock = vi.fn(async () => await Promise.resolve(jsonResponse({ fields: { customfield_10300: {} } })));
+
+    await expect(fetchJiraIssueEditMetadata({ ...requestOptions, fetchImpl: fetchMock, issueKey: "OPS-123" }))
+      .resolves.toEqual(new Map([["customfield_10300", {
+        allowedValues: [],
+        id: "customfield_10300",
+        name: "customfield_10300",
+        required: false,
+        schema: null,
+      }]]));
+  });
+
+  it("pages custom fields with the default page size when Jira omits pagination metadata", async () => {
+    const fetchMock = vi.fn(async (input: FetchInput) => {
+      const firstPage = new URL(requestUrl(input)).searchParams.get("startAt") === "0";
+      return await Promise.resolve(jsonResponse({
+        values: firstPage
+          ? [{ id: "customfield_1", name: "Team" }, { id: "customfield_2", name: "Sprint" }]
+          : [],
+      }));
+    });
+
+    const result = await fetchJiraCustomFields({ ...requestOptions, fetchImpl: fetchMock });
+
+    expect(result.totalFromApi).toBe(2);
+    expect(result.fields.map((field) => field.id)).toEqual(["customfield_1", "customfield_2"]);
+    expect(fetchMock.mock.calls.map(([input]) => requestUrl(input))).toEqual([
+      `${baseUrl}/rest/api/3/field/search?type=custom&startAt=0&maxResults=50`,
+      `${baseUrl}/rest/api/3/field/search?type=custom&startAt=2&maxResults=50`,
+    ]);
+  });
+
+  it("rejects a blank summary before any Jira request", async () => {
+    const fetchMock = vi.fn();
+
+    await expect(updateJiraIssueSummary({
+      ...requestOptions,
+      fetchImpl: fetchMock,
+      issueKey: "OPS-123",
+      summary: "   ",
+    })).rejects.toThrow("Jira issue summary must not be empty.");
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("sends a trimmed worklog comment as ADF and stamps the current time when no start is given", async () => {
+    vi.useFakeTimers({ now: new Date("2026-07-02T06:20:14.000Z"), toFake: ["Date"] });
+    try {
+      const fetchMock = vi.fn(async (_input: FetchInput, _init?: RequestInit) => {
+        return await Promise.resolve(new Response("{}", { status: 201 }));
+      });
+      const worklogOptions = { ...requestOptions, fetchImpl: fetchMock, issueKey: "OPS-123" };
+
+      await addJiraIssueWorklog({ ...worklogOptions, comment: "  Paired on the rollout  ", minutes: 45 });
+      await addJiraIssueWorklog({ ...worklogOptions, comment: "Review", minutes: 15, started: "2026-07-01T09:00:00.000+0000" });
+
+      expect(fetchMock.mock.calls.map(([, init]) => parseRequestBody(init))).toEqual([
+        {
+          comment: textToAdfDocument("Paired on the rollout"),
+          started: "2026-07-02T06:20:14.000+0000",
+          timeSpentSeconds: 2700,
+        },
+        {
+          comment: textToAdfDocument("Review"),
+          started: "2026-07-01T09:00:00.000+0000",
+          timeSpentSeconds: 900,
+        },
+      ]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+function issueDetailBody(key: string, fields: Record<string, unknown> = {}): unknown {
+  return {
+    key,
+    fields: {
+      summary: "Edge case issue",
+      status: { name: "Open", statusCategory: { name: "To Do" } },
+      issuetype: { name: "Task" },
+      updated: "2026-05-01T08:20:00.000+0000",
+      ...fields,
+    },
+  };
+}
+
+function parseRequestBody(init: RequestInit | undefined): unknown {
+  if (typeof init?.body !== "string") {
+    throw new TypeError("Expected a JSON request body.");
+  }
+  const parsed: unknown = JSON.parse(init.body);
+  return parsed;
+}
+
 function jsonResponse(value: unknown, status = 200): Response {
   return new Response(JSON.stringify(value), {
     headers: { "content-type": "application/json" },

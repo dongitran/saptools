@@ -1,9 +1,29 @@
-import { mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import type * as OsModule from "node:os";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import type { LogStoreEntry, LogStoreKey } from "../../src/types.js";
+
+const KEY: LogStoreKey = {
+  apiEndpoint: "https://api.cf.ap10.hana.ondemand.com",
+  org: "sample-org",
+  space: "sample",
+  app: "demo-app",
+};
+
+function createEntry(app: string, rawText: string): LogStoreEntry {
+  return {
+    key: { ...KEY, app },
+    rawText,
+    fetchedAt: "2026-04-18T00:00:00.000Z",
+    updatedAt: "2026-04-18T00:00:00.000Z",
+    rowCount: 1,
+    truncated: false,
+  };
+}
 
 let tempHome = "";
 
@@ -150,5 +170,59 @@ describe("store", () => {
     const store = await readStore();
     expect(store.entries).toHaveLength(1);
     expect(findStoreEntry(store, first.key)?.rawText).toBe("updated");
+  });
+
+  it("upsertStoreEntry replaces only the entry with the same key", async () => {
+    const { upsertStoreEntry } = await import("../../src/store.js");
+
+    const updated = upsertStoreEntry(
+      { version: 1, entries: [createEntry("demo-app", "first"), createEntry("other-app", "other")] },
+      createEntry("demo-app", "replaced"),
+    );
+
+    expect(updated.entries.map((entry) => [entry.key.app, entry.rawText])).toEqual([
+      ["demo-app", "replaced"],
+      ["other-app", "other"],
+    ]);
+  });
+
+  it("persistSnapshot stamps the write time and applies the default log limit when none is given", async () => {
+    const { persistSnapshot } = await import("../../src/store.js");
+    const before = Date.now();
+
+    const entry = await persistSnapshot({ key: KEY, rawText: "a".repeat(400_000), rows: [] });
+
+    expect(Date.parse(entry.fetchedAt)).toBeGreaterThanOrEqual(before);
+    expect(Date.parse(entry.fetchedAt)).toBeLessThanOrEqual(Date.now());
+    expect(entry.rawText).toHaveLength(360_000);
+    expect(entry.truncated).toBe(true);
+  });
+
+  it("locks a custom store path beside it and keeps concurrent writers from losing entries", async () => {
+    const { persistSnapshot, readStore } = await import("../../src/store.js");
+    const { cfLogsStorePath } = await import("../../src/paths.js");
+    const storePath = join(tempHome, "custom", "logs.json");
+
+    await Promise.all([
+      persistSnapshot({ key: KEY, rawText: "one", rows: [], storePath }),
+      persistSnapshot({ key: { ...KEY, app: "other-app" }, rawText: "two", rows: [], storePath }),
+    ]);
+
+    const store = await readStore(storePath);
+    expect(store.entries).toHaveLength(2);
+    expect(store.entries.map((entry) => entry.key.app)).toEqual(expect.arrayContaining(["demo-app", "other-app"]));
+    await expect(stat(`${storePath}.lock`)).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(stat(cfLogsStorePath())).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("refuses to read or overwrite a store file that is not valid JSON", async () => {
+    const { persistSnapshot, readStore } = await import("../../src/store.js");
+    const { cfLogsStorePath } = await import("../../src/paths.js");
+    await mkdir(dirname(cfLogsStorePath()), { recursive: true });
+    await writeFile(cfLogsStorePath(), '{"version":1,', "utf8");
+
+    await expect(readStore()).rejects.toThrow(SyntaxError);
+    await expect(persistSnapshot({ key: KEY, rawText: "new", rows: [] })).rejects.toThrow(SyntaxError);
+    await expect(readFile(cfLogsStorePath(), "utf8")).resolves.toBe('{"version":1,');
   });
 });

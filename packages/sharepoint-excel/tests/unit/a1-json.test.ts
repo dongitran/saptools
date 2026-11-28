@@ -46,6 +46,23 @@ describe("CLI JSON parsers", () => {
     expect(parseWorkbookRows('[{"Name":"A"},{"Name":"B"}]')).toEqual([{ Name: "A" }, { Name: "B" }]);
   });
 
+  it("returns no headers for missing or blank header input", () => {
+    expect(parseHeaders(undefined)).toEqual([]);
+    expect(parseHeaders("   ")).toEqual([]);
+  });
+
+  it("keeps JSON cell input that is not a scalar as the literal string", () => {
+    expect(parseCellValue("[1,2]")).toBe("[1,2]");
+    expect(parseCellValue('{"a":1}')).toBe('{"a":1}');
+  });
+
+  it("parses an array of row arrays and rejects arrays with other values", () => {
+    expect(parseWorkbookRows('[["A",1],["B",null]]')).toEqual([["A", 1], ["B", null]]);
+    expect(() => parseWorkbookRows('[["A"],5]')).toThrow(
+      "Rows JSON must be an object, row array, or array of rows/objects",
+    );
+  });
+
   it("rejects nested unsupported values", () => {
     expect(() => parseWorkbookRows('{"Name":{"nested":true}}')).toThrow(/Rows JSON/);
     expect(parseWorkbookRows(undefined)).toEqual([]);
