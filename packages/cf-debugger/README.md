@@ -92,7 +92,21 @@ cf-debugger start my-app --process worker --instance 2 --node-pid 4312
 cf-debugger start my-app --startup-timeout 300 --timeout 180 --verbose
 ```
 
-When region, org, or space is omitted, the current `cf target` supplies it.
+When region, org, or space is omitted, the current `cf target` supplies it. A
+flag passed with an empty value, such as `--org "$ORG"` with `ORG` unset, or with
+surrounding whitespace, fails with `UNSAFE_INPUT` instead, so an unset variable
+cannot quietly mix the shell's own org or space into the target. For the same
+reason an explicit `--region` that differs from the current target's region
+needs `--org` and `--space` too.
+
+`start` stays in the foreground until it is stopped. `Ctrl+C`, `SIGTERM`, and
+closing the terminal (`SIGHUP`) stop the session in order and remove its tunnel
+and credential-bearing `CF_HOME`, even when its output can no longer be written
+(for example `start … | head -1`). `nohup` cannot keep it running after the
+terminal closes, because Node resets inherited signal handling at startup; run
+it in `tmux`, `screen`, or under `setsid` to keep a session open without a
+terminal. If the `--port` you asked for is busy, the session takes a free port
+in `20000`–`20999` and prints a warning naming it.
 
 | Flag | Meaning |
 | --- | --- |
@@ -146,7 +160,7 @@ then checks the restart permission:
 
 | Probe result | Outcome |
 | --- | --- |
-| SSH enabled | `SSH_PERMISSION_DENIED`: check the role and the space policy, or restart an app whose SSH was enabled after it started |
+| SSH enabled | `SSH_PERMISSION_DENIED` (after the older "SSH support is disabled" diagnostic too): check the role and the space policy, or restart an app whose SSH was enabled after it started |
 | State unknown (probe failed) | `SSH_PERMISSION_DENIED` (or `SSH_STATE_UNKNOWN` after the older diagnostic), with the probe error |
 | Disabled by a space or platform policy | `SSH_POLICY_DISABLED`; the app is never changed |
 | Disabled, but no layer named (for example CF CLI v6) | `SSH_STATE_UNKNOWN`; the app is never changed |
@@ -360,7 +374,10 @@ The v2 CLI never adopts or mutates v1 sessions. Prefer CLI/API operations over
 editing the v2 JSON by hand.
 
 Credentials are passed to `cf auth` as `CF_USERNAME` and `CF_PASSWORD` in the
-child environment, never argv. CF command and tunnel diagnostics are bounded
+child environment, never argv. Every other `cf` child, including the
+long-lived tunnel, starts without `SAP_EMAIL`, `SAP_PASSWORD`, `CF_USERNAME`,
+and `CF_PASSWORD` in its environment. An `--api-endpoint` rejected for embedding
+credentials is echoed with them redacted. CF command and tunnel diagnostics are bounded
 and redact sensitive values before they reach errors or verbose output.
 `CF_COLOR=false` is forced so ANSI escapes cannot corrupt output parsing.
 
@@ -387,12 +404,12 @@ domain code; it is never converted into success.
 | `CF_MUTATION_TIMEOUT` | A deployment mutation timed out, was not retried, and may still be completing remotely |
 | `STARTUP_TIMEOUT`, `ABORTED` | Overall deadline expired, or caller/stop intent cancelled startup |
 | `APP_NOT_FOUND` | The targeted app does not exist in the selected org/space |
-| `SSH_NOT_ENABLED`, `SSH_PERMISSION_DENIED`, `SSH_STATE_UNKNOWN` | SSH is off for the app itself, enablement failed, or a restart would not help; `cf ssh-enabled` reports SSH as enabled (or cannot verify it) yet access is denied; or the probe could not prove which layer disables SSH, or could not confirm SSH after `cf enable-ssh` ran (the app's SSH flag may then be on; no restart was attempted) |
+| `SSH_NOT_ENABLED`, `SSH_PERMISSION_DENIED`, `SSH_STATE_UNKNOWN` | SSH is off for the app itself, or enablement failed; `cf ssh-enabled` reports SSH as enabled (or cannot verify it) yet access is denied; or the probe could not prove which layer disables SSH, or could not confirm SSH after `cf enable-ssh` ran (the app's SSH flag may then be on; no restart was attempted) |
 | `SSH_POLICY_DISABLED` | A space or platform policy disables SSH; cf-debugger never changes policy or the app, even with restart permission |
 | `NODE_PID_RESTART_UNSAFE` | Explicit PID cannot survive an app restart |
 | `NODE_PROCESS_NOT_FOUND`, `NODE_PROCESS_AMBIGUOUS`, `NODE_PID_INVALID` | Remote Node selection failed closed |
 | `USR1_SIGNAL_FAILED`, `INSPECTOR_NOT_READY`, `INSPECTOR_OWNER_MISMATCH`, `INSPECTOR_OUTPUT_TOO_LARGE` | Remote signal/ownership protocol failed |
-| `TUNNEL_NOT_READY` | The spawned local forward did not bind |
+| `TUNNEL_NOT_READY` | The spawned local forward did not bind in time (the message names the budget it waited for), or its process exited first |
 | `PORT_UNAVAILABLE`, `TUNNEL_PROCESS_MISSING` | Local port allocation failed, or the spawned tunnel exposed no PID |
 | `TUNNEL_OWNER_UNVERIFIED`, `TUNNEL_OWNER_MISMATCH` | Local listener ownership could not be proved |
 | `INSPECTOR_UNREACHABLE` | Local forward bound, but `/json/list` did not prove an attachable remote inspector |
@@ -407,10 +424,10 @@ domain code; it is never converted into success.
 | --- | --- |
 | `0` | Clean completion |
 | `1` | Coded operational/startup error, including `STARTUP_TIMEOUT` |
-| `70` | Tunnel or lifecycle cleanup failed; ownership state or a credential-bearing home may remain |
+| `70` | Tunnel or lifecycle cleanup failed; ownership state or a credential-bearing home may remain. The startup error is printed first, then each cleanup step that did not finish |
 | SSH child's nonzero code | An unexpected numeric SSH exit is preserved, for example `255` |
 | `128 + signal` | Tunnel child died from a signal, for example `137` for `SIGKILL` |
-| `130`, `143` | User interrupted with `SIGINT` or `SIGTERM` |
+| `129`, `130`, `143` | Stopped by `SIGHUP` (terminal closed), `SIGINT`, or `SIGTERM` after an orderly stop |
 
 ## Programmatic API
 

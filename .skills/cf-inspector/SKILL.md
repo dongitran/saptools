@@ -147,25 +147,6 @@ cf-inspector snapshot \
   --capture 'req.url, this.user'
 ```
 
-### `SSH is disabled for <app>` (`SSH_NOT_ENABLED`)
-
-The tunnel needs SSH. It is usually off per app while the space still allows it, and you may
-enable it yourself, so enable it and restart on the app's own API, org, and space (the message
-prints this command with the right target):
-
-```bash
-cf login -a <api> -o <org> -s <space> && cf enable-ssh <app> && cf restart <app>
-```
-
-If the error is `SSH_POLICY_DISABLED` instead, a space or platform policy blocks SSH: do not
-enable or restart anything, because a space or org manager has to allow SSH for the space.
-
-### `CF SSH permission was denied` (`SSH_PERMISSION_DENIED`)
-
-`cf ssh-enabled` already reports SSH as enabled (or could not verify it), so enabling it again
-does not help. Check that the user has the Space Developer role and that the space allows SSH;
-restart only if SSH was enabled after the app last started.
-
 ### Mode 2: Existing inspector port
 
 Use this mode only when a Cloud Foundry tunnel is already listening locally. Open the tunnel with `cf-debugger` first by reading and following the `cf-debugger` skill. After the tunnel is ready, attach `cf-inspector` to the local port:
@@ -177,6 +158,30 @@ cf-inspector snapshot --port 9229 \
 ```
 
 Run live CF tunnel/debug commands directly when the task needs current runtime evidence and required credentials such as `SAP_EMAIL` and `SAP_PASSWORD` are already available. Never echo or persist credential values.
+
+### SSH errors in Mode 1
+
+The auto-tunnel needs SSH to the app. `cf-inspector` never enables SSH or restarts an app, and it
+has no `--allow-ssh-enable-restart` flag.
+
+- `SSH_NOT_ENABLED` (`SSH is disabled for <app>`): the app's own SSH flag is off while the space
+  still allows SSH. Enabling it needs a restart, which interrupts the app for everyone using it, so
+  ask the user before doing either. With their approval, run the command the message prints; it
+  already targets the app's API, org, and space:
+
+  ```bash
+  cf login -a <api> -o <org> -s <space> && cf enable-ssh <app> && cf restart <app>
+  ```
+
+  `cf login` prompts for credentials. Without a terminal, run `cf api <api>`, then `cf auth` with
+  `CF_USERNAME` and `CF_PASSWORD` set in its environment, then `cf target -o <org> -s <space>`,
+  and then the two commands.
+- `SSH_POLICY_DISABLED`: a space or platform policy blocks SSH. Do not enable or restart anything;
+  a space or org manager has to allow SSH for the space.
+- `SSH_PERMISSION_DENIED` (`CF SSH permission was denied`): `cf ssh-enabled` already reports SSH
+  as enabled (or could not verify it), so enabling it again does not help. Check that the user has
+  the Space Developer role and that the space allows SSH. Suggest a restart only if SSH was
+  enabled after the app last started, and only with the user's approval.
 
 ## Breakpoints And Mapping
 

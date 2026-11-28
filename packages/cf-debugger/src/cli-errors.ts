@@ -13,12 +13,51 @@ export class CleanupFailureError extends AggregateError {
   }
 }
 
+// 128 + signal for the signals the CLI turns into an orderly stop: SIGHUP, SIGINT and SIGTERM.
+const SIGNAL_EXIT_CODES: ReadonlySet<unknown> = new Set([129, 130, 143]);
+
 function requestedCliExitCode(error: unknown): number | undefined {
   if (typeof error !== "object" || error === null) {
     return undefined;
   }
   const value: unknown = Reflect.get(error, "cliExitCode");
-  return value === 130 || value === 143 ? value : undefined;
+  return typeof value === "number" && SIGNAL_EXIT_CODES.has(value) ? value : undefined;
+}
+
+function describeOne(error: unknown): string {
+  if (error instanceof CfDebuggerError) {
+    return `Error [${error.code}]: ${error.message}`;
+  }
+  return `Error: ${error instanceof Error ? error.message : String(error)}`;
+}
+
+function transportDetail(error: unknown): string {
+  if (!(error instanceof CfDebuggerError) || error.stderr === undefined) {
+    return "";
+  }
+  const stderr = error.stderr.trim();
+  return stderr.length === 0 ? "" : `[cf-debugger transport]\n${stderr}\n`;
+}
+
+function cleanupSteps(error: unknown): readonly unknown[] {
+  return error instanceof AggregateError
+    ? error.errors.flatMap((nested: unknown) => cleanupSteps(nested))
+    : [error];
+}
+
+/** The text the CLI prints for a failure, including every incomplete cleanup step. */
+export function describeCliError(error: unknown): string {
+  if (!(error instanceof CleanupFailureError)) {
+    return `${describeOne(error)}\n${transportDetail(error)}`;
+  }
+  // cleanupFailedStartup records the startup error first and the cleanup failures after it.
+  const errors: readonly unknown[] = error.errors;
+  const [original, ...cleanup] = errors;
+  const steps = cleanup.flatMap((step: unknown) => cleanupSteps(step))
+    .map((step) => `  ${describeOne(step)}\n`)
+    .join("");
+  return `${describeOne(original)}\n${transportDetail(original)}` +
+    `Error: ${error.message}:\n${steps}`;
 }
 
 export function hasTunnelTerminationFailure(error: unknown): boolean {

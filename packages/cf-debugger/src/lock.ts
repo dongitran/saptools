@@ -1,7 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { Stats } from "node:fs";
-import { chmod, mkdir, open, readFile, stat, unlink } from "node:fs/promises";
-import type { FileHandle } from "node:fs/promises";
+import { chmod, link, mkdir, open, readFile, stat, unlink, writeFile } from "node:fs/promises";
 import { hostname } from "node:os";
 import { dirname } from "node:path";
 import process from "node:process";
@@ -19,7 +18,6 @@ const FOREIGN_HOST_STALE_MULTIPLIER = 10;
 const LEGACY_SAME_HOST_STALE_MULTIPLIER = 24 * 60;
 
 interface FileLock {
-  readonly handle: FileHandle;
   readonly token: string;
 }
 
@@ -214,16 +212,13 @@ async function reclaimAbandonedRecoveryLock(
   staleMs: number,
 ): Promise<void> {
   const observation = await inspectLockStaleness(recoveryPath, staleMs);
-  if (
-    observation.status !== "present"
-    || !observation.stale
-    || observation.owner === undefined
-  ) {
-    // Without the stale observation's owner token there is no compare-and-delete
-    // operation that can safely distinguish this file from a newly acquired lock.
+  if (observation.status !== "present" || !observation.stale) {
     return;
   }
-  await removeOwnedLock(recoveryPath, observation.owner.token);
+  // Locks are published with their owner already written, so an owner-less recovery lock was left
+  // by a writer killed mid-way (or by an older release). Its fingerprint (inode, size, mtime) cannot
+  // match a newly published lock, so it is compare-and-deleted like an owner-less main lock.
+  await removeObservedLock(recoveryPath, observation);
 }
 
 async function reclaimStaleLock(lockPath: string, staleMs: number): Promise<boolean> {
@@ -262,24 +257,51 @@ async function removeOwnedLock(lockPath: string, token: string): Promise<boolean
   });
 }
 
-async function createFileLock(lockPath: string): Promise<FileLock> {
-  const processIdentity = await readProcessIdentity(process.pid);
+// Filesystems without hard links report one of these from link().
+const NO_HARD_LINK_CODES: ReadonlySet<string> = new Set(["ENOSYS", "ENOTSUP", "EOPNOTSUPP", "EPERM"]);
+
+async function writeExclusively(lockPath: string, content: string): Promise<void> {
   const handle = await open(lockPath, "wx", 0o600);
-  const token = randomUUID();
   try {
-    await handle.writeFile(`${JSON.stringify({
-      hostname: hostname(),
-      pid: process.pid,
-      ...(processIdentity === undefined ? {} : { processIdentity }),
-      token,
-      version: "1",
-    })}\n`, "utf8");
-    return { handle, token };
+    await handle.writeFile(content, "utf8");
   } catch (error: unknown) {
     await handle.close();
     await unlink(lockPath).catch(() => false);
     throw error;
   }
+  await handle.close();
+}
+
+// The owner is written before the lock appears: link() fails with EEXIST exactly like an exclusive
+// open, so a writer killed mid-way leaves at most a stray temp file, never an empty lock that every
+// later reclaim would have to wait out.
+async function publishLock(lockPath: string, content: string, token: string): Promise<void> {
+  const pendingPath = `${lockPath}.${token}.tmp`;
+  await writeFile(pendingPath, content, { encoding: "utf8", flag: "wx", mode: 0o600 });
+  try {
+    await link(pendingPath, lockPath);
+    return;
+  } catch (error: unknown) {
+    if (!NO_HARD_LINK_CODES.has(errorCode(error) ?? "")) {
+      throw error;
+    }
+  } finally {
+    await unlink(pendingPath).catch(() => false);
+  }
+  await writeExclusively(lockPath, content);
+}
+
+async function createFileLock(lockPath: string): Promise<FileLock> {
+  const processIdentity = await readProcessIdentity(process.pid);
+  const token = randomUUID();
+  await publishLock(lockPath, `${JSON.stringify({
+    hostname: hostname(),
+    pid: process.pid,
+    ...(processIdentity === undefined ? {} : { processIdentity }),
+    token,
+    version: "1",
+  })}\n`, token);
+  return { token };
 }
 
 async function acquireFileLock(
@@ -320,7 +342,6 @@ async function acquireFileLock(
 }
 
 async function releaseFileLock(lockPath: string, lock: FileLock): Promise<void> {
-  await lock.handle.close();
   await removeOwnedLock(lockPath, lock.token);
 }
 

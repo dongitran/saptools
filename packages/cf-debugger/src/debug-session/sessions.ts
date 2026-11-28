@@ -7,13 +7,13 @@ import {
   isPidAlive,
   isPidOrGroupAlive,
   matchesKey,
-  readActiveSessions,
   readSessionSnapshot,
   requestSessionStop,
 } from "../state.js";
 import type { ActiveSession, SessionKey } from "../types.js";
 import { CfDebuggerError } from "../types.js";
 
+import { pruneAndCleanupOrphans } from "./orphans.js";
 import {
   terminatePidOrGroup,
   type TerminationOutcome,
@@ -144,14 +144,30 @@ async function terminateVerifiedTunnel(
   }
 }
 
+// A concurrent stop, or the controller's own teardown, can end the tunnel between this stop's
+// checks; a tunnel whose process is gone and whose port is closed has nothing left to stop.
+async function tunnelAlreadyEnded(target: ActiveSession): Promise<boolean> {
+  const tunnelPid = target.tunnelPid;
+  if (tunnelPid === undefined || isPidOrGroupAlive(tunnelPid)) {
+    return false;
+  }
+  return (await inspectPortOwnership(target.localPort, tunnelPid)).status === "not-listening";
+}
+
 async function terminateVerifiedTunnelAndConfirm(
   target: ActiveSession,
   recordExpectedStop = false,
 ): Promise<void> {
   if (!(await ownsRecordedTunnel(target))) {
+    if (await tunnelAlreadyEnded(target)) {
+      return;
+    }
     throw ownershipError(target, "recorded tunnel no longer owns the local port");
   }
   const termination = await terminateVerifiedTunnel(target, recordExpectedStop);
+  if (termination === "ownership-lost" && await tunnelAlreadyEnded(target)) {
+    return;
+  }
   if (termination !== "terminated" || await ownsRecordedTunnel(target)) {
     throw new CfDebuggerError(
       "TUNNEL_TERMINATION_FAILED",
@@ -326,6 +342,11 @@ export async function stopDebugger(
   if (claim === undefined) {
     return undefined;
   }
+  // The session can become ready after the snapshot; its controller no longer polls for stop
+  // requests then, so a pending stop would be lost and the ready path has to stop it.
+  if (claim.session.status === "ready") {
+    return await stopReadySession(claim.session, options.force === true);
+  }
   return await stopStartingSession(claim.session, options.force === true);
 }
 
@@ -398,11 +419,13 @@ export async function stopAllDebuggers(force = false): Promise<StopAllResult> {
   return summarizeOutcomes(outcomes);
 }
 
+// Pruning a stale record also removes its owned, credential-bearing CF home, as `start` does, so
+// reading sessions never leaves a token behind for a record it has just forgotten.
 export async function listSessions(): Promise<readonly ActiveSession[]> {
-  return await readActiveSessions();
+  return (await pruneAndCleanupOrphans()).sessions;
 }
 
 export async function getSession(key: SessionKey): Promise<ActiveSession | undefined> {
-  const sessions = await readActiveSessions();
+  const { sessions } = await pruneAndCleanupOrphans();
   return findMatchingSession(sessions, { key });
 }

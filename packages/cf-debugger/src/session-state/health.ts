@@ -1,3 +1,4 @@
+import { readdirSync, readFileSync } from "node:fs";
 import { hostname as getHostname } from "node:os";
 import nodeProcess from "node:process";
 
@@ -16,17 +17,57 @@ function errorCode(error: unknown): string | undefined {
   return typeof code === "string" ? code : undefined;
 }
 
-export function isPidAlive(pid: number): boolean {
+// Linux process state from /proc/<pid>/stat, read after the parenthesised command name.
+function linuxProcessStat(pid: number): readonly string[] | undefined {
+  if (nodeProcess.platform !== "linux") {
+    return undefined;
+  }
   try {
-    nodeProcess.kill(pid, 0);
-    return true;
-  } catch (error: unknown) {
-    return errorCode(error) !== "ESRCH";
+    const stat = readFileSync(`/proc/${pid.toString()}/stat`, "utf8");
+    return stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+  } catch {
+    return undefined;
   }
 }
 
+function hasExited(state: string | undefined): boolean {
+  return state === "Z" || state === "X";
+}
+
+// An exited process holds no port, but kill(pid, 0) succeeds until its parent reaps it, which a
+// suspended controller never does; on Linux the recorded process state decides.
+function isZombie(pid: number): boolean {
+  return hasExited(linuxProcessStat(pid)?.[0]);
+}
+
+function hasLiveGroupMember(pgid: number): boolean {
+  for (const entry of readdirSync("/proc")) {
+    if (!/^\d+$/.test(entry)) {
+      continue;
+    }
+    const fields = linuxProcessStat(Number(entry));
+    if (fields?.[2] === pgid.toString() && !hasExited(fields[0])) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function isPidAlive(pid: number): boolean {
+  try {
+    nodeProcess.kill(pid, 0);
+  } catch (error: unknown) {
+    return errorCode(error) !== "ESRCH";
+  }
+  return pid < 0 || !isZombie(pid);
+}
+
 export function isProcessGroupAlive(pid: number): boolean {
-  return nodeProcess.platform !== "win32" && isPidAlive(-pid);
+  if (nodeProcess.platform === "win32" || !isPidAlive(-pid)) {
+    return false;
+  }
+  // kill(-pgid, 0) also succeeds for a group whose only member is its unreaped, exited leader.
+  return !isZombie(pid) || hasLiveGroupMember(pid);
 }
 
 export function isPidOrGroupAlive(pid: number): boolean {

@@ -20,6 +20,7 @@ import type {
   CfExecContext,
 } from "../../src/cloud-foundry/execute.js";
 import {
+  buildEnv,
   DEFAULT_CF_COMMAND_TIMEOUT_MS,
   DEFAULT_CF_OPERATION_TIMEOUT_MS,
   runCf,
@@ -665,6 +666,71 @@ describe("cloud-foundry command wrappers", () => {
   });
 });
 
+describe("cf child process environment", () => {
+  const credentialNames = ["SAP_EMAIL", "SAP_PASSWORD", "CF_USERNAME", "CF_PASSWORD"] as const;
+  const saved = new Map<string, string | undefined>();
+
+  beforeEach(() => {
+    for (const name of credentialNames) {
+      saved.set(name, process.env[name]);
+      process.env[name] = `${name.toLowerCase()}-sentinel`;
+    }
+  });
+
+  afterEach(() => {
+    for (const name of credentialNames) {
+      const value = saved.get(name);
+      if (value === undefined) {
+        Reflect.deleteProperty(process.env, name);
+      } else {
+        process.env[name] = value;
+      }
+    }
+  });
+
+  it("keeps SAP and CF credentials out of every cf child's inherited environment", () => {
+    const env = buildEnv("/tmp/cf-home-under-test");
+
+    for (const name of credentialNames) {
+      expect(env[name], name).toBeUndefined();
+    }
+    expect(env["CF_HOME"]).toBe("/tmp/cf-home-under-test");
+    expect(env["CF_COLOR"]).toBe("false");
+    expect(env["PATH"]).toBe(process.env["PATH"]);
+  });
+
+  it("still hands cf auth its credentials explicitly through the environment", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "cf-debugger-auth-env-"));
+    const logPath = join(dir, "env.log");
+    const script = join(dir, "fake-cf.mjs");
+    await writeFile(script, [
+      "#!/usr/bin/env node",
+      "import { appendFileSync } from \"node:fs\";",
+      `appendFileSync(${JSON.stringify(logPath)}, JSON.stringify({`,
+      "  args: process.argv.slice(2),",
+      "  username: process.env.CF_USERNAME ?? null,",
+      "  hasPassword: process.env.CF_PASSWORD === \"explicit-password\",",
+      "  sapPassword: process.env.SAP_PASSWORD ?? null,",
+      "}) + \"\\n\");",
+    ].join("\n"));
+    await chmod(script, 0o755);
+    try {
+      await cfAuth("explicit@example.com", "explicit-password", { cfHome: dir, command: script });
+      const [entry] = (await readFile(logPath, "utf8")).trim().split("\n").map(
+        (line) => JSON.parse(line) as Record<string, unknown>,
+      );
+      expect(entry).toEqual({
+        args: ["auth"],
+        username: "explicit@example.com",
+        hasPassword: true,
+        sapPassword: null,
+      });
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("cf ssh-enabled output parsing", () => {
   it.each([
     ["ssh support is enabled for app 'demo-app'.\n", { state: "enabled" }],
@@ -683,6 +749,19 @@ describe("cf ssh-enabled output parsing", () => {
     ["ssh support is disabled for app 'demo-app'.\r\nssh is disabled for app\r\n", {
       state: "disabled",
       disabledScope: "app",
+    }],
+    // Cloud Controller releases before October 2019 return these reasons.
+    ["ssh support is disabled for app 'demo-app'.\nDisabled for app\n", {
+      state: "disabled",
+      disabledScope: "app",
+    }],
+    ["ssh support is disabled for app 'demo-app'.\nDisabled for space dev\n", {
+      state: "disabled",
+      disabledScope: "space",
+    }],
+    ["ssh support is disabled for app 'demo-app'.\nDisabled globally\n", {
+      state: "disabled",
+      disabledScope: "global",
     }],
     ["ssh support is disabled for 'demo-app'\n", { state: "disabled" }],
     ["SSH support is enabled\n", { state: "enabled" }],

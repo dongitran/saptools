@@ -195,7 +195,7 @@ function requireAppLevelDisable(
     `cf ssh-enabled reported SSH as disabled for ${app} without naming whether the app, its ` +
       "space, or the platform disables it, so no deployment change was made. Check the space " +
       `with ${inTarget(inputs, `cf space-ssh-allowed ${shellWord(space)}`)}; if it allows SSH, run ` +
-      `\`cf enable-ssh ${shellWord(app)} && cf restart ${shellWord(app)}\` in that target yourself.`,
+      `${enableAndRestartCommand(inputs)} yourself.`,
     stderr,
   );
 }
@@ -208,9 +208,9 @@ function sshPermissionDenied(
   const { app, org, space } = inputs.options;
   const detail = enablement.state === "enabled"
     ? "`cf ssh-enabled` reports SSH as enabled, so check that your user has the Space Developer " +
-      `role in ${org}/${space} and that the space allows SSH (\`cf space-ssh-allowed ` +
-      `${shellWord(space)}\`; older CLIs report only the app flag), or restart the app if SSH was ` +
-      "enabled after it last started."
+      `role in ${org}/${space} and that the space allows SSH ` +
+      `(${inTarget(inputs, `cf space-ssh-allowed ${shellWord(space)}`)}; older CLIs report only the ` +
+      "app flag), or restart the app if SSH was enabled after it last started."
     : `Its SSH state could not be verified with \`cf ssh-enabled\`${probeDetail(enablement)}; check ` +
       "your Space Developer role and the app, space, and platform SSH settings.";
   return new CfDebuggerError(
@@ -226,13 +226,9 @@ function sshProbeContradiction(
   stderr: string,
 ): CfDebuggerError {
   const { app } = inputs.options;
+  // A legacy "disabled" message with SSH now reported enabled has the same remedies as a denial.
   return enablement.state === "enabled"
-    ? new CfDebuggerError(
-      "SSH_NOT_ENABLED",
-      `SSH is already enabled for ${app}, so restarting it is not a remedy. ` +
-        "Check the space SSH policy and your Space Developer role.",
-      stderr,
-    )
+    ? sshPermissionDenied(inputs, enablement, stderr)
     : new CfDebuggerError(
       "SSH_STATE_UNKNOWN",
       `Could not verify whether SSH is enabled for ${app}${probeDetail(enablement)}; ` +

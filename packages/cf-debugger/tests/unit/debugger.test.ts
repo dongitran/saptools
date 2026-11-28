@@ -641,7 +641,7 @@ describe("startDebugger orchestration", () => {
     expect(mocks.cfRestartApp).not.toHaveBeenCalled();
   });
 
-  it("does not restart when SSH is already enabled", async () => {
+  it("reports a legacy SSH-disabled message as a permission problem when SSH is reported enabled", async () => {
     mocks.cfSshOneShot.mockResolvedValue({
       exitCode: 1,
       stdout: "",
@@ -655,8 +655,10 @@ describe("startDebugger orchestration", () => {
     await expect(startDebugger(withCredentials({
       allowSshEnableRestart: true,
     }))).rejects.toMatchObject({
-      code: "SSH_NOT_ENABLED",
-      message: expect.stringContaining("already enabled"),
+      code: "SSH_PERMISSION_DENIED",
+      message: expect.stringMatching(
+        /reports SSH as enabled.*restart the app if SSH was enabled after it last started/,
+      ),
     });
 
     expect(mocks.cfEnableSsh).not.toHaveBeenCalled();
@@ -925,6 +927,16 @@ describe("startDebugger orchestration", () => {
       mocks.cfSshEnabled.mockResolvedValue({ state: "disabled" });
       await expect(startDebugger(withCredentials())).rejects.toMatchObject({
         code: "SSH_STATE_UNKNOWN",
+        message: expect.stringMatching(new RegExp(
+          "`cf login -a https://api\\.example\\.com -o org-a -s dev && cf space-ssh-allowed dev`.*" +
+            "`cf login -a https://api\\.example\\.com -o org-a -s dev && cf enable-ssh demo-app && " +
+            "cf restart demo-app`",
+        )),
+      });
+
+      mocks.cfSshEnabled.mockResolvedValue({ state: "enabled" });
+      await expect(startDebugger(withCredentials())).rejects.toMatchObject({
+        code: "SSH_PERMISSION_DENIED",
         message: expect.stringContaining(
           "`cf login -a https://api.example.com -o org-a -s dev && cf space-ssh-allowed dev`",
         ),
@@ -1886,6 +1898,68 @@ describe("stopDebugger", () => {
     });
   });
 
+  it("stops a session that became ready between its snapshot and the stop claim", async () => {
+    const startedAt = new Date().toISOString();
+    mocks.readSessionSnapshot.mockImplementation(async () => [
+      { ...session, status: "tunneling" as const, startedAt },
+    ]);
+    mocks.requestSessionStop.mockImplementation(async () => ({
+      session: { ...session, startedAt, stopRequestedAt: new Date().toISOString() },
+      previousStatus: "ready",
+    }));
+    let tunnelAlive = true;
+    mocks.isPidAlive.mockImplementation((candidate: number) =>
+      candidate === process.pid || (Math.abs(candidate) === session.pid && tunnelAlive));
+    mocks.inspectPortOwnership.mockImplementation(async () => tunnelAlive
+      ? { status: "owned" as const, pids: [session.pid] }
+      : { status: "not-listening" as const, pids: [] });
+    const killSpy = vi.spyOn(process, "kill").mockImplementation((candidate, signal) => {
+      if (Math.abs(candidate) === session.pid && signal === "SIGTERM") {
+        tunnelAlive = false;
+      }
+      return true;
+    });
+    try {
+      // The controller stops polling for stop requests once ready, so a pending stop would be lost.
+      await expect(stopDebugger({ sessionId: "session-a" })).resolves.toMatchObject({
+        sessionId: "session-a",
+        pending: false,
+      });
+      expect(killSpy).toHaveBeenCalledWith(
+        process.platform === "win32" ? session.pid : -session.pid,
+        "SIGTERM",
+      );
+    } finally {
+      killSpy.mockRestore();
+    }
+  });
+
+  it("treats a tunnel that another stop already ended as stopped, not as a cleanup failure", async () => {
+    let alive = true;
+    mocks.isPidAlive.mockImplementation(
+      (candidate: number) => Math.abs(candidate) === session.pid && alive,
+    );
+    mocks.inspectPortOwnership.mockImplementation(async () => {
+      const verdict = alive
+        ? { status: "owned" as const, pids: [session.pid] }
+        : { status: "not-listening" as const, pids: [] };
+      // A concurrent stop ends the tunnel right after this stop's first ownership check.
+      alive = false;
+      return verdict;
+    });
+    const killSpy = vi.spyOn(process, "kill").mockImplementation(() => true);
+    try {
+      await expect(stopDebugger({ sessionId: "session-a" })).resolves.toMatchObject({
+        sessionId: "session-a",
+        pending: false,
+      });
+      expect(mocks.removeSession).toHaveBeenCalledWith("session-a");
+      expect(killSpy).not.toHaveBeenCalled();
+    } finally {
+      killSpy.mockRestore();
+    }
+  });
+
   it("reports stop-intent cleanup failure without resurrecting forgotten state", async () => {
     mocks.clearSessionStopIntent.mockRejectedValueOnce(
       Object.assign(new Error("permission denied"), { code: "EACCES" }),
@@ -2230,22 +2304,40 @@ describe("session readers", () => {
   });
 
   it("lists healthy active sessions through the pruned state view", async () => {
-    mocks.readActiveSessions.mockResolvedValue([session]);
+    mocks.readAndPruneActiveSessions.mockResolvedValue({ sessions: [session], removed: [] });
 
     await expect(listSessions()).resolves.toEqual([session]);
 
-    expect(mocks.readActiveSessions).toHaveBeenCalledTimes(1);
+    expect(mocks.readAndPruneActiveSessions).toHaveBeenCalledTimes(1);
     expect(mocks.readSessionSnapshot).not.toHaveBeenCalled();
   });
 
   it("gets a session through the same pruned state view as list", async () => {
-    mocks.readActiveSessions.mockResolvedValue([session]);
+    mocks.readAndPruneActiveSessions.mockResolvedValue({ sessions: [session], removed: [] });
 
     await expect(getSession(key)).resolves.toEqual(session);
 
-    expect(mocks.readActiveSessions).toHaveBeenCalledTimes(1);
+    expect(mocks.readAndPruneActiveSessions).toHaveBeenCalledTimes(1);
     expect(mocks.readSessionSnapshot).not.toHaveBeenCalled();
   });
+
+  it.each(["list", "status"] as const)(
+    "removes the owned CF home of a stale record that %s prunes",
+    async (command) => {
+      const homesRoot = join(tempDir, "homes");
+      mocks.saptoolsDir.mockReturnValue(tempDir);
+      mocks.sessionCfHomeDir.mockImplementation((id: string) => join(homesRoot, id));
+      const stale = createSession(tempDir, { status: "ready", cfHomeDir: join(homesRoot, "session-a") });
+      await mkdir(join(stale.cfHomeDir, ".cf"), { recursive: true });
+      mocks.readAndPruneActiveSessions.mockResolvedValue({ sessions: [], removed: [stale] });
+
+      await expect(command === "list" ? listSessions() : getSession(key)).resolves.toEqual(
+        command === "list" ? [] : undefined,
+      );
+
+      await expect(access(stale.cfHomeDir)).rejects.toMatchObject({ code: "ENOENT" });
+    },
+  );
 
   it("fails closed when status lookup matches multiple exact remote targets", async () => {
     const other = createSession(tempDir, {
@@ -2253,7 +2345,7 @@ describe("session readers", () => {
       apiEndpoint: "https://api-other.example.com",
       nodePid: 9876,
     });
-    mocks.readActiveSessions.mockResolvedValue([session, other]);
+    mocks.readAndPruneActiveSessions.mockResolvedValue({ sessions: [session, other], removed: [] });
 
     await expect(getSession(key)).rejects.toMatchObject({ code: "SESSION_AMBIGUOUS" });
   });
@@ -2264,7 +2356,7 @@ describe("session readers", () => {
       apiEndpoint: "https://api-other.example.com",
       nodePid: 9876,
     });
-    mocks.readActiveSessions.mockResolvedValue([session, other]);
+    mocks.readAndPruneActiveSessions.mockResolvedValue({ sessions: [session, other], removed: [] });
 
     await expect(getSession({
       ...key,

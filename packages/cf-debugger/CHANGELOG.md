@@ -1,5 +1,75 @@
 # Changelog
 
+## Unreleased
+
+This patch closes gaps found by live and black-box testing of the published 0.3.1 package. Three
+fixes change observable behavior; their bullets are marked **Behavior change**.
+
+- **Behavior change: closing the terminal stops the session.** `SIGHUP` now stops a starting or
+  ready session in order, like `SIGINT` and `SIGTERM`, and exits `129`. Before, the controller died
+  on it without cleanup. The detached tunnel kept forwarding the inspector port with nobody to stop
+  it, the session record still reported it as healthy, and its credential-bearing `CF_HOME` stayed
+  on disk. `nohup` never prevented this, because Node resets inherited signal handling at startup.
+  Output that can no longer be written, to a closed terminal or to a reader that went away as in
+  `start … | head -1`, no longer crashes the controller before cleanup. When several stop signals
+  arrive, the first decides the exit status.
+- **A killed process can no longer lock the state for a day.** A lock file was created first and
+  its owner written second, so a process killed in between (`kill -9`, a CI timeout) left an empty
+  lock. An empty recovery lock was never reclaimed, so every command failed with
+  `STATE_LOCK_TIMEOUT` until the file was deleted by hand. Locks are now published with their owner
+  already written, and owner-less locks left by older releases are reclaimed once stale.
+- **Behavior change: explicit empty `--region`, `--org` or `--space` values are rejected.** An
+  empty or whitespace-only value, such as `--org "$ORG"` with `ORG` unset, was treated as omitted
+  and filled from the shell's current `cf target` one field at a time. That could debug, and with
+  restart permission restart, an app in a mixed target. Such values now fail with `UNSAFE_INPUT`
+  before any cf command runs, as do values with surrounding whitespace, which were trimmed
+  silently. Omitted flags still fall back to the current target, except that an explicit
+  `--region` no longer borrows the org and space of a current target in another region.
+- **Stops no longer get lost or fail in races.**
+  - A `stop` that arrived just as a session became ready reported "Stop requested" but never took
+    effect; it now stops the session.
+  - When two stops race for one session, the second no longer exits `70` with
+    `TUNNEL_TERMINATION_FAILED` after the first already removed everything.
+  - A tunnel that exited while its controller was suspended (`Ctrl+Z`) is an unreaped zombie. It
+    counted as alive, so `stop` and `stop --force` failed; on Linux it now counts as exited.
+- **`list` and `status` remove the CF homes of records they prune.** Pruning a stale record left
+  its credential-bearing home on disk until a later `start` or `doctor --cleanup`.
+- **SAP and CF credentials stay out of every cf child except `cf auth`.** The tunnel, the remote
+  signal and every other cf command inherited `SAP_EMAIL`, `SAP_PASSWORD`, `CF_USERNAME` and
+  `CF_PASSWORD` from the caller, and the long-lived tunnel kept them in its environment for the
+  whole session. `cf auth` still receives the credentials explicitly through its environment.
+- **Behavior change: a legacy "SSH support is disabled" error with SSH reported enabled is
+  `SSH_PERMISSION_DENIED`.** It was `SSH_NOT_ENABLED` with "restarting it is not a remedy", which
+  contradicted the documented meaning of both codes and ignored that SSH enabled after an app
+  started needs a restart. It now gets the same guidance as the CF CLI v7+ case.
+- **Every copy-paste command selects its target.** The `cf space-ssh-allowed` hint and the manual
+  enable-and-restart command in `SSH_STATE_UNKNOWN` now also start with
+  `cf login -a <api> -o <org> -s <space> &&`.
+- **Older Cloud Controller wording is recognized.** `cf ssh-enabled` reasons phrased
+  `Disabled globally`, `Disabled for space <name>` and `Disabled for app`, which Cloud Controller
+  returned before October 2019, are classified like the current `ssh is disabled …` wording instead
+  of failing as `SSH_STATE_UNKNOWN`.
+- **Incomplete cleanup is reported in full.** A startup failure whose cleanup could not finish
+  printed only "Debugger startup failed and resource cleanup was incomplete". It now prints the
+  startup error and then each cleanup step that failed, such as a `CF_HOME_CLEANUP_FAILED` home
+  path, and a failed stop lists its incomplete steps the same way. After the startup deadline, the
+  same failure now exits `70` like other incomplete cleanups instead of `1`.
+- **Clearer tunnel and input errors.**
+  - A tunnel that exits before binding says so, with its exit code, instead of reporting a bind
+    timeout, and bind budgets under ten seconds are shown in milliseconds.
+  - Numeric option errors name the flag and use seconds where the flag does, for example
+    `--startup-timeout must be a whole number of seconds from 1 to 1800`.
+  - An `--api-endpoint` rejected for embedding credentials is echoed with them redacted.
+  - A busy `--port` falls back to a free port with a warning instead of silently.
+  - The `stop` and `status` selector flags have help text.
+- **Exported types.** `SessionHealthStatus` and `SessionHealthVerdict`, used by
+  `DoctorSessionFinding.health`, are exported.
+- **Docs.**
+  - The README covers terminal hangup, empty-value rejection, credential handling and exit
+    status `129`.
+  - The cf-debugger and cf-inspector agent skills tell agents to ask before enabling SSH or
+    restarting an app, and describe how `start` stays in the foreground.
+
 ## 0.3.1 — 2026-11-28
 
 This correctness patch classifies SSH failures correctly on current CF CLIs, makes every

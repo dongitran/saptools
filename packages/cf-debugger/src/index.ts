@@ -32,6 +32,7 @@ export type {
   StopDebuggerResult,
   StopOptions,
 } from "./debugger.js";
+export type { SessionHealthStatus, SessionHealthVerdict } from "./session-state/health.js";
 export { listKnownRegionKeys, resolveApiEndpoint } from "./regions.js";
 export { sessionKeyString } from "./state.js";
 export {

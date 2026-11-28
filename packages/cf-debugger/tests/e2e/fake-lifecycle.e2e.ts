@@ -1,5 +1,6 @@
 import { existsSync, watch } from "node:fs";
-import { access, mkdir, readFile, writeFile } from "node:fs/promises";
+import { access, chmod, mkdir, readdir, readFile, writeFile } from "node:fs/promises";
+import { createServer } from "node:net";
 import { hostname } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -936,6 +937,272 @@ test("User can stop startup without leaving an unmanaged tunnel", async () => {
   }
 });
 
+test("A closed terminal (SIGHUP) stops a ready session even when its output can no longer be written", async () => {
+  expect(existsSync(CLI_PATH)).toBe(true);
+  expect(existsSync(FAKE_CF_PATH)).toBe(true);
+
+  const homeDir = await createIsolatedHome();
+  const env = createFakeEnv(homeDir);
+  let session: StartedSession | undefined;
+
+  try {
+    session = await startCli(env, ["start", ...TARGET_ARGS], 10_000);
+    const ready = ((await readState(homeDir)) as DebuggerStateForTest | undefined)?.sessions[0];
+    expect(ready).toMatchObject({ status: "ready" });
+    if (ready === undefined) {
+      return;
+    }
+
+    // A hung-up terminal cannot be written to, so the orderly stop must not depend on output.
+    session.child.stdout?.destroy();
+    session.child.stderr?.destroy();
+    session.child.kill("SIGHUP");
+
+    expect((await waitForCliExitWithin(session.child, 10_000)).code).toBe(129);
+    const finalState = (await readState(homeDir)) as { sessions?: readonly unknown[] } | undefined;
+    expect(finalState?.sessions ?? []).toEqual([]);
+    await expect(access(ready.cfHomeDir)).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(canConnect(session.localPort, 500)).resolves.toBe(false);
+  } finally {
+    if (session !== undefined) {
+      await stopCli(session.child);
+    }
+    await cleanupHome(homeDir);
+  }
+});
+
+test("A closed terminal (SIGHUP) during startup leaves no unmanaged tunnel", async () => {
+  expect(existsSync(CLI_PATH)).toBe(true);
+  expect(existsSync(FAKE_CF_PATH)).toBe(true);
+
+  const homeDir = await createIsolatedHome();
+  const tunnelMarker = join(homeDir, "tunnel-started.marker");
+  const tunnelPort = await findFreeLocalPort();
+  const env = createFakeEnv(homeDir, {
+    CF_DEBUGGER_FAKE_TUNNEL_MARKER: tunnelMarker,
+    CF_DEBUGGER_FAKE_TUNNEL_NEVER_READY: "1",
+  });
+  const running = spawnCli(env, ["start", ...TARGET_ARGS, "--port", tunnelPort.toString()]);
+
+  try {
+    await waitForFile(tunnelMarker, 10_000);
+    const starting = ((await readState(homeDir)) as DebuggerStateForTest | undefined)?.sessions[0];
+    expect(starting).toMatchObject({ status: "tunneling" });
+    if (starting === undefined) {
+      return;
+    }
+
+    running.child.kill("SIGHUP");
+
+    expect((await waitForCliExitWithin(running.child, 10_000)).code).toBe(129);
+    const finalState = (await readState(homeDir)) as { sessions?: readonly unknown[] } | undefined;
+    expect(finalState?.sessions ?? []).toEqual([]);
+    await expect(access(starting.cfHomeDir)).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(canConnect(starting.localPort, 500)).resolves.toBe(false);
+  } finally {
+    await stopCli(running.child);
+    await cleanupHome(homeDir);
+  }
+});
+
+async function waitForSessionStatus(
+  homeDir: string,
+  status: string,
+  timeoutMs: number,
+): Promise<DebuggerStateForTest["sessions"][number]> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const session = ((await readState(homeDir)) as DebuggerStateForTest | undefined)?.sessions[0];
+    if (session?.status === status) {
+      return session;
+    }
+    if (Date.now() > deadline) {
+      throw new Error(`Session did not reach ${status}; last status ${session?.status ?? "none"}`);
+    }
+    await new Promise<void>((resolvePromise) => {
+      setTimeout(resolvePromise, 100);
+    });
+  }
+}
+
+test("A closed stdout (piped into head) never keeps the controller from cleaning up", async () => {
+  expect(existsSync(CLI_PATH)).toBe(true);
+  expect(existsSync(FAKE_CF_PATH)).toBe(true);
+
+  const homeDir = await createIsolatedHome();
+  const env = createFakeEnv(homeDir);
+  const running = spawnCli(env, ["start", ...TARGET_ARGS, "--verbose"]);
+  // Like `| head -1`: the reader is gone while status lines are still being written.
+  running.child.stdout.destroy();
+
+  try {
+    const ready = await waitForSessionStatus(homeDir, "ready", 10_000);
+    running.child.kill("SIGINT");
+
+    expect((await waitForCliExitWithin(running.child, 10_000)).code).toBe(130);
+    const finalState = (await readState(homeDir)) as { sessions?: readonly unknown[] } | undefined;
+    expect(finalState?.sessions ?? []).toEqual([]);
+    await expect(access(ready.cfHomeDir)).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(canConnect(ready.localPort, 500)).resolves.toBe(false);
+  } finally {
+    await stopCli(running.child);
+    await cleanupHome(homeDir);
+  }
+});
+
+test("An explicit region never borrows the org and space of a cf target in another region", async () => {
+  expect(existsSync(CLI_PATH)).toBe(true);
+  expect(existsSync(FAKE_CF_PATH)).toBe(true);
+
+  const homeDir = await createIsolatedHome();
+  const ambientCfHome = join(homeDir, "ambient-cf");
+  await mkdir(ambientCfHome, { recursive: true });
+  await writeFile(join(ambientCfHome, "fake-cf-state.json"), JSON.stringify({
+    apiEndpoint: "https://api.cf.us10.hana.ondemand.com",
+    org: "ambient-org",
+    space: "ambient-space",
+  }), "utf8");
+  const env = createFakeEnv(homeDir, { CF_HOME: ambientCfHome });
+
+  try {
+    const result = await runCliCommand(env, ["start", "demo-app", "--region", "eu10"]);
+    expect(result.code, result.stderr).toBe(1);
+    expect(result.stderr).toContain(
+      "Error [UNSAFE_INPUT]: --region eu10 differs from the current cf target's region us10",
+    );
+    // Only the ambient target was read; nothing logged in or targeted a mixed eu10 scope.
+    expect(await readFakeCommands(homeDir)).toEqual(["target"]);
+  } finally {
+    await cleanupHome(homeDir);
+  }
+});
+
+test("The long-lived tunnel process inherits no SAP or CF credentials", async () => {
+  test.skip(process.platform !== "linux", "reads the tunnel's environment from /proc");
+  expect(existsSync(CLI_PATH)).toBe(true);
+  expect(existsSync(FAKE_CF_PATH)).toBe(true);
+
+  const homeDir = await createIsolatedHome();
+  const env = createFakeEnv(homeDir, {
+    CF_USERNAME: "ambient-user@example.com",
+    CF_PASSWORD: "ambient-opaque-value",
+  });
+  let session: StartedSession | undefined;
+
+  try {
+    session = await startCli(env, ["start", ...TARGET_ARGS], 10_000);
+    const ready = ((await readState(homeDir)) as DebuggerStateForTest | undefined)?.sessions[0];
+    const tunnelPid = ready?.tunnelPid ?? 0;
+    expect(tunnelPid).toBeGreaterThan(0);
+
+    const environ = (await readFile(`/proc/${tunnelPid.toString()}/environ`, "utf8")).split("\0");
+    const names = environ.map((entry) => entry.slice(0, Math.max(0, entry.indexOf("="))));
+    for (const name of ["SAP_EMAIL", "SAP_PASSWORD", "CF_USERNAME", "CF_PASSWORD"]) {
+      expect(names, name).not.toContain(name);
+    }
+    expect(environ.join("\n")).not.toContain("opaque-value");
+    expect(names).toContain("CF_HOME");
+  } finally {
+    if (session !== undefined) {
+      await stopCli(session.child);
+    }
+    await cleanupHome(homeDir);
+  }
+});
+
+test("Explicit empty or padded --region, --org and --space values fail before any cf call", async () => {
+  expect(existsSync(CLI_PATH)).toBe(true);
+  expect(existsSync(FAKE_CF_PATH)).toBe(true);
+
+  const homeDir = await createIsolatedHome();
+  const env = createFakeEnv(homeDir);
+  const explicit = (region: string, org: string, space: string): readonly string[] => [
+    "--region", region, "--org", org, "--space", space, "--app", "demo-app",
+  ];
+  const cases: readonly (readonly [readonly string[], string])[] = [
+    [["start", ...explicit("eu10", "", "dev")], "--org must not be empty"],
+    [["start", ...explicit("eu10", "org-a", "  ")], "--space must not be empty"],
+    [["start", ...explicit("", "org-a", "dev")], "--region must not be empty"],
+    [["start", "eu10/org-a/dev/demo-app", "--org", ""], "--org must not be empty"],
+    [["start", ...explicit("eu10", " org-a", "dev")], "--org must not contain surrounding whitespace"],
+    [["status", ...explicit("eu10", "", "dev")], "--org must not be empty"],
+    [["stop", ...explicit("eu10", "org-a", "")], "--space must not be empty"],
+  ];
+
+  try {
+    for (const [args, message] of cases) {
+      const result = await runCliCommand(env, args);
+      expect(result.code, args.join(" ")).toBe(1);
+      expect(result.stderr, args.join(" ")).toContain(`Error [UNSAFE_INPUT]: ${message}`);
+    }
+    // No value was filled from the shell's current cf target, and nothing ran against a target.
+    expect(await readFakeCommands(homeDir)).toEqual([]);
+  } finally {
+    await cleanupHome(homeDir);
+  }
+});
+
+test("A busy preferred port falls back to a free one with a warning", async () => {
+  expect(existsSync(CLI_PATH)).toBe(true);
+  expect(existsSync(FAKE_CF_PATH)).toBe(true);
+
+  const homeDir = await createIsolatedHome();
+  const env = createFakeEnv(homeDir);
+  const busyPort = await findFreeLocalPort();
+  const blocker = createServer();
+  await new Promise<void>((resolvePromise) => {
+    blocker.listen(busyPort, "127.0.0.1", resolvePromise);
+  });
+  let session: StartedSession | undefined;
+
+  try {
+    session = await startCli(env, ["start", ...TARGET_ARGS, "--port", busyPort.toString()], 10_000);
+    expect(session.localPort).not.toBe(busyPort);
+    expect(session.stderr()).toContain(
+      `[cf-debugger] warning: Preferred local port ${busyPort.toString()} is in use; ` +
+        `using ${session.localPort.toString()} instead.`,
+    );
+  } finally {
+    if (session !== undefined) {
+      await stopCli(session.child);
+    }
+    await new Promise<void>((resolvePromise) => {
+      blocker.close(() => {
+        resolvePromise();
+      });
+    });
+    await cleanupHome(homeDir);
+  }
+});
+
+test("A startup failure whose cleanup cannot remove the session home reports both and exits 70", async () => {
+  expect(existsSync(CLI_PATH)).toBe(true);
+  expect(existsSync(FAKE_CF_PATH)).toBe(true);
+
+  const homeDir = await createIsolatedHome();
+  const homesRoot = join(homeDir, SAPTOOLS_DIR_NAME, "cf-debugger-homes-v2");
+  const env = createFakeEnv(homeDir, {
+    CF_DEBUGGER_FAKE_AUTH_FAIL: "1",
+    CF_DEBUGGER_FAKE_LOCK_HOME: "1",
+  });
+
+  try {
+    const result = await runCliCommand(env, ["start", ...TARGET_ARGS]);
+    expect(result.code, result.stderr).toBe(70);
+    expect(result.stderr).toContain("Error [CF_AUTH_FAILED]: ");
+    expect(result.stderr).toContain(
+      "Error: Debugger startup failed and resource cleanup was incomplete:\n  Error [CF_HOME_CLEANUP_FAILED]: ",
+    );
+    expect(result.stderr).toContain(homesRoot);
+  } finally {
+    // Unlock the left-behind home so the isolated HOME can be removed.
+    for (const sessionHome of await readdir(homesRoot).catch(() => [])) {
+      await chmod(join(homesRoot, sessionHome, "locked"), 0o700).catch(() => undefined);
+    }
+    await cleanupHome(homeDir);
+  }
+});
+
 test("User can see validation and startup errors from the CLI", async () => {
   expect(existsSync(CLI_PATH)).toBe(true);
   expect(existsSync(FAKE_CF_PATH)).toBe(true);
@@ -954,7 +1221,27 @@ test("User can see validation and startup errors from the CLI", async () => {
       "70000",
     ]);
     expect(invalidPort.code).toBe(1);
-    expect(invalidPort.stderr).toContain("port must be from 1 to 65535");
+    expect(invalidPort.stderr).toContain("--port must be from 1 to 65535");
+
+    const invalidStartupTimeout = await runCliCommand(missingCredsEnv, [
+      "start",
+      ...TARGET_ARGS,
+      "--startup-timeout",
+      "1801",
+    ]);
+    expect(invalidStartupTimeout.code).toBe(1);
+    expect(invalidStartupTimeout.stderr).toContain(
+      "--startup-timeout must be a whole number of seconds from 1 to 1800",
+    );
+
+    const invalidTimeout = await runCliCommand(missingCredsEnv, [
+      "start",
+      ...TARGET_ARGS,
+      "--timeout",
+      "0",
+    ]);
+    expect(invalidTimeout.code).toBe(1);
+    expect(invalidTimeout.stderr).toContain("--timeout must be a positive whole number of seconds");
 
     const invalidInstance = await runCliCommand(missingCredsEnv, [
       "start",
@@ -963,7 +1250,7 @@ test("User can see validation and startup errors from the CLI", async () => {
       "1.5",
     ]);
     expect(invalidInstance.code).toBe(1);
-    expect(invalidInstance.stderr).toContain("instance must be an integer");
+    expect(invalidInstance.stderr).toContain("--instance must be an integer");
 
     const invalidNodePid = await runCliCommand(missingCredsEnv, [
       "start",
@@ -972,7 +1259,7 @@ test("User can see validation and startup errors from the CLI", async () => {
       "12x",
     ]);
     expect(invalidNodePid.code).toBe(1);
-    expect(invalidNodePid.stderr).toContain("nodePid must be an integer");
+    expect(invalidNodePid.stderr).toContain("--node-pid must be an integer");
 
     const missingCreds = await runCliCommand(missingCredsEnv, ["start", ...TARGET_ARGS]);
     expect(missingCreds.code).toBe(1);

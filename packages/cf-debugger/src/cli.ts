@@ -9,19 +9,23 @@ import { readCurrentCfTarget, requireCurrentCfRegion } from "./cf.js";
 import type { CurrentCfTargetReadOptions } from "./cf.js";
 import {
   CLEANUP_FAILURE_EXIT_CODE,
+  CleanupFailureError,
   cliErrorExitCode,
+  describeCliError,
   hasTunnelTerminationFailure,
   stopAllExitCode,
 } from "./cli-errors.js";
 import {
   parseOptionalInteger,
   parseSeconds,
+  readOptionalScopeOption,
   readRequiredOption,
 } from "./cli-input.js";
 import {
   DEFAULT_NODE_INSPECTOR_PORT,
   resolveNodeTarget,
 } from "./cloud-foundry/node-process.js";
+import { MAX_STARTUP_TIMEOUT_MS } from "./debug-session/constants.js";
 import { runDoctor } from "./debug-session/doctor.js";
 import { getDebuggerHandleTunnelError } from "./debug-session/lifecycle.js";
 import { startDebuggerWithinDeadline } from "./debug-session/start.js";
@@ -131,24 +135,47 @@ interface StartupAbort {
   dispose(): void;
 }
 
+// Each stops the session in order and exits 128 + signal. Without SIGHUP, closing the terminal
+// would kill the controller outright and leave the detached tunnel forwarding with nobody to stop
+// it. `nohup` does not change this: Node resets inherited signal dispositions at startup.
+const STOP_SIGNALS = [["SIGHUP", 129], ["SIGINT", 130], ["SIGTERM", 143]] as const;
+
+let closedOutputIgnored = false;
+
+// A hung-up terminal can no longer be written to; a failed progress write must not end cleanup.
+function ignoreClosedOutput(): void {
+  if (closedOutputIgnored) {
+    return;
+  }
+  closedOutputIgnored = true;
+  const ignore = (): void => undefined;
+  nodeProcess.stdout.on("error", ignore);
+  nodeProcess.stderr.on("error", ignore);
+}
+
 function startupAbort(app: string): StartupAbort {
   const controller = new AbortController();
   let requestedExitCode: number | undefined;
-  const handler = (exitCode: number) => (): void => {
-    requestedExitCode ??= exitCode;
-    controller.abort();
-    nodeProcess.stderr.write(`\nAborting startup for ${app}...\n`);
-  };
-  const onSigint = handler(130);
-  const onSigterm = handler(143);
-  nodeProcess.on("SIGINT", onSigint);
-  nodeProcess.on("SIGTERM", onSigterm);
+  const listeners = STOP_SIGNALS.map(([signal, exitCode]) => {
+    const listener = (): void => {
+      if (requestedExitCode !== undefined) {
+        return;
+      }
+      ignoreClosedOutput();
+      requestedExitCode = exitCode;
+      controller.abort();
+      nodeProcess.stderr.write(`\nAborting startup for ${app}...\n`);
+    };
+    nodeProcess.on(signal, listener);
+    return [signal, listener] as const;
+  });
   return {
     signal: controller.signal,
     requestedExitCode: (): number | undefined => requestedExitCode,
     dispose: (): void => {
-      nodeProcess.off("SIGINT", onSigint);
-      nodeProcess.off("SIGTERM", onSigterm);
+      for (const [signal, listener] of listeners) {
+        nodeProcess.off(signal, listener);
+      }
     },
   };
 }
@@ -174,6 +201,11 @@ function writeReady(
 function writeCleanupError(error: unknown): void {
   const message = error instanceof Error ? error.message : String(error);
   nodeProcess.stderr.write(`Error during stop: ${message}\n`);
+  if (error instanceof AggregateError) {
+    // A combined disposal failure lists each step that did not finish, such as a retained home.
+    const steps: readonly unknown[] = error.errors;
+    nodeProcess.stderr.write(steps.map((step) => `  ${describeCliError(step)}`).join(""));
+  }
 }
 
 async function waitForHandle(
@@ -190,15 +222,18 @@ async function waitForHandle(
     return pendingDispose;
   };
   const stop = (exitCode: number) => (): void => {
-    requestedExitCode = exitCode;
+    ignoreClosedOutput();
+    // The first stop signal decides the exit status, as during startup.
+    requestedExitCode ??= exitCode;
     void dispose()
       .catch((error: unknown) => {
         writeCleanupError(error);
         nodeProcess.exit(CLEANUP_FAILURE_EXIT_CODE);
       });
   };
-  nodeProcess.on("SIGINT", stop(130));
-  nodeProcess.on("SIGTERM", stop(143));
+  for (const [signal, exitCode] of STOP_SIGNALS) {
+    nodeProcess.on(signal, stop(exitCode));
+  }
   const code = await handle.waitForExit();
   const tunnelError = getDebuggerHandleTunnelError(handle);
   if (tunnelError !== undefined) {
@@ -225,10 +260,10 @@ function buildStartOptions(
   signal: AbortSignal,
   startupTimeoutMs: number,
 ): StartDebuggerOptions {
-  const preferredPort = parseOptionalInteger(options.port, "port", 1, 65_535);
-  const remotePort = parseOptionalInteger(options.remotePort, "remotePort", 1, 65_535);
-  const nodePid = parseOptionalInteger(options.nodePid, "nodePid", 1);
-  const tunnelReadyTimeoutMs = parseSeconds(options.timeout, "timeout");
+  const preferredPort = parseOptionalInteger(options.port, "--port", 1, 65_535);
+  const remotePort = parseOptionalInteger(options.remotePort, "--remote-port", 1, 65_535);
+  const nodePid = parseOptionalInteger(options.nodePid, "--node-pid", 1);
+  const tunnelReadyTimeoutMs = parseSeconds(options.timeout, "--timeout");
   const restartEnvironment = parseRestartEnvironment(
     nodeProcess.env["CF_DEBUGGER_ALLOW_RESTART"],
   );
@@ -273,15 +308,32 @@ function validateStartEndpoint(options: StartCommandOptions): StartCommandOption
       };
 }
 
+function isStartupTimeout(error: unknown): boolean {
+  return error instanceof CfDebuggerError && error.code === "STARTUP_TIMEOUT";
+}
+
+// After the deadline, the timeout is the startup error to report; an incomplete cleanup still
+// keeps its own steps (and exit 70) instead of being replaced.
+function asStartupTimeout(error: unknown, timeout: CfDebuggerError): unknown {
+  if (error instanceof CleanupFailureError) {
+    const errors: readonly unknown[] = error.errors;
+    const [original, ...cleanup] = errors;
+    return isStartupTimeout(original) ? error : new CleanupFailureError([timeout, ...cleanup], error.cause);
+  }
+  return isStartupTimeout(error) ? error : timeout;
+}
+
 async function handleStart(
   selector: string | undefined,
   rawOptions: StartCommandOptions,
 ): Promise<void> {
+  // `start ... | head -1` closes stdout early; that must never stop the session from cleaning up.
+  ignoreClosedOutput();
   const options = validateStartEndpoint(mergeSelector(selector, rawOptions));
   const app = readRequiredOption(options.app, "--app or selector");
   const verbose = options.verbose ?? false;
   const startupTimeoutMs = resolveStartupTimeoutMs(
-    parseSeconds(options.startupTimeout, "startupTimeout"),
+    parseSeconds(options.startupTimeout, "--startup-timeout", MAX_STARTUP_TIMEOUT_MS / 1000),
   );
   const abort = startupAbort(app);
   const deadline = createStartupDeadline(startupTimeoutMs, abort.signal);
@@ -302,9 +354,8 @@ async function handleStart(
       },
     }, deadline);
   } catch (error: unknown) {
-    const normalized = deadlineTimedOut(deadline) &&
-      !(error instanceof CfDebuggerError && error.code === "STARTUP_TIMEOUT")
-      ? startupTimeoutError(startupTimeoutMs, phase)
+    const normalized = deadlineTimedOut(deadline)
+      ? asStartupTimeout(error, startupTimeoutError(startupTimeoutMs, phase))
       : error;
     const exitCode = abort.requestedExitCode();
     if (exitCode !== undefined && typeof normalized === "object" && normalized !== null) {
@@ -317,11 +368,6 @@ async function handleStart(
   }
   writeReady(app, key, handle);
   await waitForHandle(app, handle);
-}
-
-function optionalText(value: string | undefined): string | undefined {
-  const trimmed = value?.trim();
-  return trimmed === undefined || trimmed.length === 0 ? undefined : trimmed;
 }
 
 function currentCfOptions(signal?: AbortSignal): CurrentCfTargetReadOptions | undefined {
@@ -377,6 +423,16 @@ async function resolveCfScope(
   if (current === undefined) {
     throw missingCurrentTargetError();
   }
+  if (region !== undefined && current.region !== region) {
+    // Org and space names belong to one landscape; pairing them with another region could target,
+    // and with restart permission restart, a same-named app somewhere else.
+    throw new CfDebuggerError(
+      "UNSAFE_INPUT",
+      `--region ${region} differs from the current cf target's ` +
+        `${current.region === undefined ? `API endpoint ${current.apiEndpoint}` : `region ${current.region}`}; ` +
+        "pass --org and --space too, or omit --region.",
+    );
+  }
   return {
     region: region ?? requireCurrentCfRegion(current),
     org: org ?? current.org,
@@ -389,11 +445,11 @@ async function resolveSessionKey(
   signal?: AbortSignal,
 ): Promise<ResolvedSessionKey> {
   const app = readRequiredOption(options.app, "--app or selector");
-  const region = optionalText(options.region);
-  const org = optionalText(options.org);
-  const space = optionalText(options.space);
-  const nodePid = parseOptionalInteger(options.nodePid, "nodePid", 1);
-  const instance = parseOptionalInteger(options.instance, "instance", 0);
+  const region = readOptionalScopeOption(options.region, "--region");
+  const org = readOptionalScopeOption(options.org, "--org");
+  const space = readOptionalScopeOption(options.space, "--space");
+  const nodePid = parseOptionalInteger(options.nodePid, "--node-pid", 1);
+  const instance = parseOptionalInteger(options.instance, "--instance", 0);
   const target = resolveNodeTarget({
     ...(options.process === undefined ? {} : { process: options.process }),
     ...(instance === undefined ? {} : { instance }),
@@ -413,12 +469,8 @@ async function resolveSessionKey(
 async function resolveOptionalSessionKey(
   options: StopCommandOptions,
 ): Promise<ResolvedSessionKey | undefined> {
-  if (optionalText(options.app) === undefined) {
-    if (
-      optionalText(options.region) !== undefined ||
-      optionalText(options.org) !== undefined ||
-      optionalText(options.space) !== undefined
-    ) {
+  if (options.app === undefined) {
+    if (options.region !== undefined || options.org !== undefined || options.space !== undefined) {
       readRequiredOption(options.app, "--app or selector");
     }
     return undefined;
@@ -576,11 +628,11 @@ function registerStartCommand(program: Command): void {
 
 function addKeyOptions(command: Command): Command {
   return command
-    .option("--region <key>")
+    .option("--region <key>", "CF region key; defaults to the current cf target")
     .option("--api-endpoint <url>", "Exact API endpoint selector")
-    .option("--org <name>")
-    .option("--space <name>")
-    .option("--app <name>")
+    .option("--org <name>", "CF org; defaults to the current cf target")
+    .option("--space <name>", "CF space; defaults to the current cf target")
+    .option("--app <name>", "CF app name")
     .option("--process <name>", "CF process name", "web")
     .option("-i, --instance <index>", "CF process instance", "0")
     .option("--node-pid <pid>", "Exact remote Node PID selector");
@@ -593,7 +645,7 @@ function registerStopCommand(program: Command): void {
       .description("Stop one session by exact key/id, or every session with --all")
       .argument("[selector]", "Optional <app> or <region>/<org>/<space>/<app>"),
   )
-    .option("--session-id <id>")
+    .option("--session-id <id>", "Exact session ID selector")
     .option(
       "--all",
       "Attempt every active session; cannot be combined with session selectors",
@@ -659,15 +711,12 @@ export async function main(argv: readonly string[]): Promise<void> {
 }
 
 function writeTopLevelError(error: unknown): void {
-  if (error instanceof CfDebuggerError) {
-    if (error.code === "ABORTED") {
-      nodeProcess.stderr.write(`Aborted: ${error.message}\n`);
-      nodeProcess.exit(cliErrorExitCode(error));
-    }
-    nodeProcess.stderr.write(`Error [${error.code}]: ${error.message}\n`);
-    if (error.stderr !== undefined && error.stderr.trim().length > 0) {
-      nodeProcess.stderr.write(`[cf-debugger transport]\n${error.stderr.trim()}\n`);
-    }
+  if (error instanceof CfDebuggerError && error.code === "ABORTED") {
+    nodeProcess.stderr.write(`Aborted: ${error.message}\n`);
+    nodeProcess.exit(cliErrorExitCode(error));
+  }
+  if (error instanceof CfDebuggerError || error instanceof CleanupFailureError) {
+    nodeProcess.stderr.write(describeCliError(error));
     nodeProcess.exit(cliErrorExitCode(error));
   }
   if (hasTunnelTerminationFailure(error)) {

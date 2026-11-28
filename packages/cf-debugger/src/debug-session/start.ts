@@ -176,6 +176,14 @@ async function registerSession(
         `${registration.existing.localPort.toString()} (session ${registration.existing.sessionId}).`,
     );
   }
+  const { localPort } = registration.session;
+  if (options.preferredPort !== undefined && localPort !== options.preferredPort) {
+    // An IDE pointed at the requested port would otherwise miss the session silently.
+    writeWarning(
+      `Preferred local port ${options.preferredPort.toString()} is in use; ` +
+        `using ${localPort.toString()} instead.`,
+    );
+  }
   return registration.session;
 }
 

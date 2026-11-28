@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /* eslint-disable @typescript-eslint/explicit-function-return-type, @typescript-eslint/no-unsafe-return, @typescript-eslint/restrict-template-expressions, @typescript-eslint/no-unsafe-argument, @typescript-eslint/no-unsafe-call, @typescript-eslint/no-unsafe-member-access, @typescript-eslint/no-unsafe-assignment, @typescript-eslint/restrict-plus-operands, @typescript-eslint/switch-exhaustiveness-check, @typescript-eslint/prefer-nullish-coalescing -- This is an executable Node.js fixture; keeping it as plain JS avoids a runtime transpiler in CLI E2E tests. */
 import { Buffer } from "node:buffer";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { dirname, join } from "node:path";
 import process from "node:process";
@@ -224,6 +224,13 @@ function handleCommand() {
     case "auth": {
       if ((process.env["CF_USERNAME"] ?? "") === "" || (process.env["CF_PASSWORD"] ?? "") === "") {
         exitWithError("missing auth environment");
+      }
+      if (process.env["CF_DEBUGGER_FAKE_LOCK_HOME"] === "1") {
+        // A read-only directory holding a token-like file makes the session home undeletable.
+        const locked = join(cfHome, "locked");
+        mkdirSync(locked, { recursive: true });
+        writeFileSync(join(locked, "token"), "fake-token\n");
+        chmodSync(locked, 0o500);
       }
       if (process.env["CF_DEBUGGER_FAKE_AUTH_FAIL"] === "1") {
         exitWithError("authentication failed");

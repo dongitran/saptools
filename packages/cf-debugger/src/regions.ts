@@ -78,10 +78,21 @@ function synthesizeApiEndpoint(regionKey: string): string {
   return `https://api.cf.${regionKey}.${domain}`;
 }
 
+// The rejected value is echoed for context, but never with credentials embedded before an "@".
+function redactEndpointUserinfo(raw: string): string {
+  const at = raw.lastIndexOf("@");
+  if (at === -1) {
+    return raw;
+  }
+  const schemeEnd = raw.indexOf("//");
+  const start = schemeEnd === -1 || schemeEnd > at ? 0 : schemeEnd + 2;
+  return `${raw.slice(0, start)}<redacted>${raw.slice(at)}`;
+}
+
 function rejectApiEndpoint(raw: string, reason: string): CfDebuggerError {
   return new CfDebuggerError(
     "UNSAFE_INPUT",
-    `Invalid --api-endpoint ${JSON.stringify(raw)}: ${reason}. ` +
+    `Invalid --api-endpoint ${JSON.stringify(redactEndpointUserinfo(raw))}: ${reason}. ` +
       "Expected an absolute https URL such as https://api.cf.<region>.hana.ondemand.com.",
   );
 }

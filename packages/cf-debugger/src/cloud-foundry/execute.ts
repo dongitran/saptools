@@ -74,8 +74,23 @@ interface CfAttemptPlan {
   readonly timeoutMs: number;
 }
 
+// cf-debugger reads these itself and hands them to `cf auth` explicitly; no other cf child, least
+// of all the long-lived detached tunnel, should carry them in its environment.
+const CREDENTIAL_ENV_NAMES: ReadonlySet<string> = new Set([
+  "SAP_EMAIL",
+  "SAP_PASSWORD",
+  "CF_USERNAME",
+  "CF_PASSWORD",
+]);
+
+export function withoutCredentialEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  return Object.fromEntries(
+    Object.entries(env).filter(([name]) => !CREDENTIAL_ENV_NAMES.has(name)),
+  );
+}
+
 export function buildEnv(cfHome: string): NodeJS.ProcessEnv {
-  return { ...nodeProcess.env, CF_COLOR: "false", CF_HOME: cfHome };
+  return { ...withoutCredentialEnv(nodeProcess.env), CF_COLOR: "false", CF_HOME: cfHome };
 }
 
 export function resolveBin(context: CfExecContext): string {
