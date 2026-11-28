@@ -6,6 +6,7 @@ import { CfHanaError, QueryError, databaseCode } from "../errors.js";
 import { quoteIdentifier } from "../statements.js";
 import type { QueryResultColumn, SqlParam } from "../types.js";
 
+import { bindParameters } from "./hdb-params.js";
 import { shapeArrayRows } from "./hdb-rows.js";
 import type {
   DriverConnectParams,
@@ -117,7 +118,8 @@ class HdbConnection implements DriverConnection {
   async exec(sql: string, params: readonly SqlParam[]): Promise<DriverExecResult> {
     const statement = await this.prepareStatement(sql);
     try {
-      const raw = await this.executeStatement(statement, params);
+      const bound = bindParameters(params, statement.parameterMetadata);
+      const raw = await this.executeStatement(statement, bound);
       return toExecResult(statement, raw);
     } finally {
       dropStatementQuietly(statement);

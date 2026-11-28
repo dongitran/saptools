@@ -9,6 +9,12 @@ declare module "hdb" {
     readonly fraction: number;
   }
 
+  export interface HdbParameterMetadata {
+    readonly dataType: number;
+    /** 1 input, 2 input/output, 4 output. */
+    readonly ioType: number;
+  }
+
   export interface HdbExecOptions {
     /** Return each row as an array in result-set column order instead of an object. */
     readonly rowsAsArray?: boolean;
@@ -17,6 +23,7 @@ declare module "hdb" {
   export interface HdbStatement {
     readonly functionCode: number;
     readonly resultSetMetadata?: readonly HdbColumnMetadata[];
+    readonly parameterMetadata?: readonly HdbParameterMetadata[];
     exec(
       values: readonly unknown[],
       options: HdbExecOptions,

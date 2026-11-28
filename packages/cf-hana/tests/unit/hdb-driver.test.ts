@@ -315,6 +315,30 @@ describe("hdb driver", () => {
     expect(result.rows).toEqual([{ ID: "a-1", ID_2: "b-1" }]);
   });
 
+  it("refuses a value its placeholder type cannot hold before hdb executes the statement", async () => {
+    const state = mockState({ parameterMetadata: [{ dataType: 3, ioType: 1 }] });
+    const connection = await openMockConnection(state);
+
+    await expect(connection.exec("SELECT ID FROM T WHERE ATTEMPTS = ?", ["0.7"])).rejects.toThrow(
+      'Parameter 1 must be a whole number for an INTEGER placeholder; received "0.7"',
+    );
+    expect(state.execCalls).toEqual([]);
+  });
+
+  it("hands hdb the checked values, with true/false bound for a BOOLEAN placeholder", async () => {
+    const state = mockState({
+      parameterMetadata: [
+        { dataType: 1, ioType: 1 },
+        { dataType: 11, ioType: 1 },
+      ],
+    });
+    const connection = await openMockConnection(state);
+
+    await connection.exec("SELECT ID FROM T WHERE FLAG = ? AND NAME = ?", ["true", "0.7"]);
+
+    expect(state.execCalls[0]?.values).toEqual([1, "0.7"]);
+  });
+
   it("returns NCLOB text that HANA sent as CESU-8 as UTF-8 bytes", async () => {
     const state = mockState({
       resultSetMetadata: [{ columnName: "NOTE", dataType: 26, length: 0, fraction: 0 }],
