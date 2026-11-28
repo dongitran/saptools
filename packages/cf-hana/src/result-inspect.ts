@@ -136,13 +136,22 @@ function pointerTokens(pointer: string): readonly string[] {
   return pointer.slice(1).split("/").map(decodePointerToken);
 }
 
+function pointerNotFound(pointer: string): CfHanaError {
+  // RFC 6901: "/" is the member whose key is "", not the root - an easy slip.
+  const rootHint =
+    pointer === "/"
+      ? '; "/" names the member with an empty key - use an empty --path "" for the whole document'
+      : "";
+  return new CfHanaError("QUERY", `JSON Pointer path "${pointer}" not found${rootHint}`);
+}
+
 function resolvePointer(root: unknown, pointer: string): unknown {
   let current = root;
   for (const token of pointerTokens(pointer)) {
     if (Array.isArray(current)) {
       const index = Number(token);
       if (!Number.isSafeInteger(index) || index < 0 || index >= current.length) {
-        throw new CfHanaError("QUERY", `JSON Pointer path "${pointer}" not found`);
+        throw pointerNotFound(pointer);
       }
       current = current[index];
       continue;
@@ -151,7 +160,7 @@ function resolvePointer(root: unknown, pointer: string): unknown {
       current = (current as Record<string, unknown>)[token];
       continue;
     }
-    throw new CfHanaError("QUERY", `JSON Pointer path "${pointer}" not found`);
+    throw pointerNotFound(pointer);
   }
   return current;
 }
@@ -206,18 +215,24 @@ function inspectionRow(path: string, value: unknown, limit: number): JsonInspect
   return { path, type: jsonType(value), value: jsonValueText(value, limit) };
 }
 
-/** Resolve a JSON Pointer and describe the selected value or its immediate children. */
+/**
+ * Resolve a JSON Pointer and describe the selected value or its immediate
+ * children. CLOB/NCLOB cells arrive from the driver as UTF-8 bytes, so they are
+ * decoded with the column type, exactly like `readCellWindow` and search.
+ */
 export function inspectJsonCell(
   value: SqlParam,
   pointer: string,
   limit: number,
+  typeName?: string,
 ): readonly JsonInspectionRow[] {
-  if (typeof value !== "string") {
+  const text = Buffer.isBuffer(value) && isTextLobType(typeName) ? value.toString("utf8") : value;
+  if (typeof text !== "string") {
     throw new CfHanaError("QUERY", "JSON Pointer requires a text cell");
   }
   let parsed: unknown;
   try {
-    parsed = JSON.parse(value) as unknown;
+    parsed = JSON.parse(text) as unknown;
   } catch (error) {
     throw new CfHanaError("QUERY", "Saved result cell does not contain valid JSON", {
       cause: error,
@@ -271,6 +286,8 @@ function jsonSearchMatches(
   previewLength: number,
 ): readonly ResultSearchMatch[] {
   const matches: ResultSearchMatch[] = [];
+  // A member whose key matched is already reported with its value as preview.
+  const keyMatchedPaths = new Set<string>();
   const stack: { readonly path: string; readonly value: unknown }[] = [
     { path: "", value: root },
   ];
@@ -286,6 +303,7 @@ function jsonSearchMatches(
       for (const [key, value] of entries.reverse()) {
         const path = `${entry.path}/${escapePointerToken(key)}`;
         if (key.toLowerCase().includes(term)) {
+          keyMatchedPaths.add(path);
           matches.push({ row, column, path, preview: jsonValueText(value, previewLength) });
           if (matches.length >= limit) {
             break;
@@ -296,7 +314,7 @@ function jsonSearchMatches(
       continue;
     }
     const text = jsonSearchText(entry.value);
-    if (text.toLowerCase().includes(term)) {
+    if (!keyMatchedPaths.has(entry.path) && text.toLowerCase().includes(term)) {
       matches.push({
         row,
         column,

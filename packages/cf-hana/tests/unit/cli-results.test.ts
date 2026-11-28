@@ -262,6 +262,23 @@ describe("result show", () => {
     expect(output.text()).toContain("first");
   });
 
+  it("walks a JSON pointer inside an NCLOB cell, which the driver returns as bytes", async () => {
+    const base = session();
+    vi.mocked(resultStore.readResultSession).mockResolvedValue({
+      ...base,
+      result: {
+        ...base.result,
+        rows: [{ ...base.result.rows[0], DOC: Buffer.from('{"event":"order/created","items":[]}', "utf8") }],
+        rowCount: 1,
+      },
+    });
+    const output = captureStdout();
+
+    await run("result", "show", "q0000000a", "--row", "1", "--column", "DOC", "--path", "/event");
+
+    expect(output.text()).toBe("PATH,TYPE,VALUE\r\n/event,string,order/created\n");
+  });
+
   it.each(["--column", "--path", "--offset"])("rejects %s without --row", async (flag) => {
     const value = flag === "--column" ? "NAME" : flag === "--path" ? "/items" : "0";
 

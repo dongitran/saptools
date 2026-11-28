@@ -142,7 +142,7 @@ async function runShow(ref: string, options: ShowOptions): Promise<void> {
   }
   const selected = selectResultCell(session, options.row, options.column);
   if (options.path !== undefined) {
-    const rows = inspectJsonCell(selected.value, options.path, length).map((row) => ({
+    const rows = inspectJsonCell(selected.value, options.path, length, selected.typeName).map((row) => ({
       PATH: row.path,
       TYPE: row.type,
       VALUE: row.value,
