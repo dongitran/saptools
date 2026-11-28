@@ -1,0 +1,55 @@
+# cspell:words cloudfoundry cooldown
+version: 2
+
+# Every block waits 7 days instead of GitHub's default 3 before proposing a new release, because
+# merged updates run in the live E2E jobs with SAP credentials. Security updates skip the cooldown.
+updates:
+  - package-ecosystem: npm
+    directory: "/"
+    schedule:
+      interval: weekly
+      day: monday
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: chore
+      include: scope
+    groups:
+      vitest:
+        patterns: ["vitest", "@vitest/*"]
+      # Dependabot scores a group without patterns as more specific than a wildcard pattern, so
+      # without this exclusion @vitest/coverage-v8 would leave the vitest group and its major
+      # update would split from vitest's.
+      development-dependencies:
+        dependency-type: development
+        exclude-patterns: ["vitest", "@vitest/*"]
+        update-types: [minor, patch]
+      production-dependencies:
+        dependency-type: production
+        update-types: [minor, patch]
+
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+      day: monday
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 3
+    commit-message:
+      prefix: ci
+
+  - package-ecosystem: docker
+    directory: "/.github/actions/setup-cf-cli"
+    schedule:
+      interval: weekly
+      day: monday
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 1
+    commit-message:
+      prefix: ci
+    ignore:
+      - dependency-name: cloudfoundry/cli
+        update-types: ["version-update:semver-major"]

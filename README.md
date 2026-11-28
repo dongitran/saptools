@@ -253,6 +253,16 @@ pnpm --filter @saptools/cf-sync build
 pnpm --filter @saptools/cf-sync test:unit
 ```
 
+### Dependency updates
+
+Dependabot checks for updates every Monday after its configuration lands on the default branch. A release must be seven days old before Dependabot proposes it as a version update. Security updates are not delayed.
+
+- The npm check covers the root pnpm workspace, including package manifests and `pnpm-lock.yaml`. It groups minor and patch updates by dependency type and keeps Vitest and its coverage provider together across major versions.
+- The GitHub Actions check tracks action references used by workflows. The `node-version` values and the root `packageManager` version are maintained explicitly.
+- The Docker check tracks the official Cloud Foundry CLI image within v8. All four live CF E2E workflows use the same tag and digest from the shared installer.
+
+CF CLI updates run a smoke test that installs the binary and checks its reported version without logging into CF. The live E2E jobs skip Dependabot PRs because they use SAP credentials, so an update first runs against live CF on the push to `main` after the merge. Merge updates after checking the diff and CI results. See [the Dependabot configuration](.github/dependabot.yml) and [update job logs](https://docs.github.com/en/code-security/how-tos/view-and-interpret-data/view-dependabot-logs).
+
 ---
 
 ## 🗂️ Repository Layout
