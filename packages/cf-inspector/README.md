@@ -371,7 +371,10 @@ Each event's `value` is what the expression returned:
   `"<digits>n"`, `NaN`, the infinities, and `-0` as text such as `"NaN"`, and a
   reference back to an enclosing object as `"[Circular]"`;
 - the `String()` text of a value with no JSON form, such as `"undefined"` or
-  `"Symbol(tag)"`, and a BigInt as `"<digits>n"`.
+  `"Symbol(tag)"`, and a BigInt as `"<digits>n"`. A BigInt with more than four
+  times `--max-value-length` digits is written as
+  `[BigInt of more than N digits]`, since its digits alone take long to
+  compute.
 
 `type` is the value's `typeof`. A value or error message longer than
 `--max-value-length` is cut inside the inspectee, before it crosses the tunnel,

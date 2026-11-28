@@ -173,6 +173,16 @@ describe("buildLogpointCondition", () => {
     expect(Number(event?.["n"])).toBeLessThan(1_000);
   });
 
+  it("does not turn a BigInt with far more digits than the limit into text", () => {
+    // Formatting a million-bit BigInt in decimal takes tens of milliseconds.
+    expect(payloadsOf(buildLogpointCondition(sentinel, "({ big: 2n ** 1_000_000n, small: -42n })", { maxValueLength: 100 }))[0])
+      .toMatchObject({ v: "{\"big\":\"[BigInt of more than 400 digits]\",\"small\":\"-42n\"}" });
+    expect(payloadsOf(buildLogpointCondition(sentinel, "-(2n ** 1_000_000n)", { maxValueLength: 100 }))[0])
+      .toMatchObject({ v: "[BigInt of more than 400 digits]", k: "bigint" });
+    expect(payloadsOf(buildLogpointCondition(sentinel, "10n ** 100n", { maxValueLength: 100 }))[0])
+      .toMatchObject({ v: `1${"0".repeat(99)}`, n: 102 });
+  });
+
   it("copies only the bytes of a Buffer that can show, instead of calling its toJSON", () => {
     // A stand-in for Node's Buffer, whose toJSON copies every byte first.
     const buffer = [

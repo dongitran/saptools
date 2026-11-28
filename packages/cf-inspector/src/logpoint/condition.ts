@@ -88,10 +88,11 @@ function buildReporter(sentinel: string, bindingName: string, maxValueLength: nu
 function buildRenderer(maxValueLength: number | undefined): readonly string[] {
   return [
     "const numberText = (number) => number === 0 && 1 / number < 0 ? \"-0\" : text(number);",
+    ...buildBigIntText(maxValueLength),
     "const render = (value) => {",
     "const kind = typeof value;",
     "if (kind === \"string\") { return value; }",
-    "if (kind === \"bigint\") { return text(value) + \"n\"; }",
+    "if (kind === \"bigint\") { return bigIntText(value); }",
     "if (kind === \"number\") { return numberText(value); }",
     "const parts = [];",
     "const ancestors = [];",
@@ -125,6 +126,27 @@ function buildRenderer(maxValueLength: number | undefined): readonly string[] {
   ];
 }
 
+/**
+ * Source of `bigIntText`, a BigInt as its digits and `n`. Writing a huge
+ * BigInt in decimal takes long, tens of milliseconds for a million bits, so
+ * one with far more digits than the limit (four times as many) is described
+ * instead; the comparison that tells costs no allocation. Up to that size the
+ * digits are written, and cut like any other text.
+ */
+function buildBigIntText(maxValueLength: number | undefined): readonly string[] {
+  if (maxValueLength === undefined) {
+    return ["const bigIntText = (big) => text(big) + \"n\";"];
+  }
+  const digits = (maxValueLength * 4).toString();
+  return [
+    "let longest;",
+    "const bigIntText = (big) => {",
+    `longest ??= 10n ** ${digits}n;`,
+    `return big < longest && big > -longest ? text(big) + "n" : "[BigInt of more than ${digits} digits]";`,
+    "};",
+  ];
+}
+
 /** Source of `write`, which writes one value that JSON can hold. */
 function buildValueWriter(): readonly string[] {
   return [
@@ -138,7 +160,7 @@ function buildValueWriter(): readonly string[] {
     "emit(numbers.isFinite(item) && !(item === 0 && 1 / item < 0) ? text(item) : json.stringify(numberText(item)));",
     "return;",
     "}",
-    "if (type === \"bigint\") { emitString(text(item) + \"n\"); return; }",
+    "if (type === \"bigint\") { emitString(bigIntText(item)); return; }",
     "if (ancestors.includes(item)) { emitString(\"[Circular]\"); return; }",
     "ancestors.push(item);",
     "if (list.isArray(item)) { writeArray(item); }",

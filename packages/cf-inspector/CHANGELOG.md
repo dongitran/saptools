@@ -30,7 +30,7 @@
   - fails with `INSPECTOR_CONNECTION_FAILED` when the connection is lost, rather than with a check error.
 - Logpoint values:
   - `NaN`, `Infinity`, `-Infinity`, and `-0` arrive as such instead of `null` and `0`, also inside an object or array, where JSON has no form for them and they are written as text;
-  - a BigInt inside an object is written as `"<digits>n"`, and a reference back to an enclosing object as `"[Circular]"`, instead of an error;
+  - a BigInt inside an object is written as `"<digits>n"`, and a reference back to an enclosing object as `"[Circular]"`, instead of an error. A BigInt with more than four times `--max-value-length` digits is written as `[BigInt of more than N digits]`, since its digits alone take long to compute;
   - objects and arrays are written by a serializer of the logpoint's own that stops once the text passes `--max-value-length`. A long string or property name is cut before it is escaped, and an array, typed array, or object is read only as far as its entries still show, so the getters of the rest do not run. A large value, a long nested string, or a graph of shared references used to be serialized in full on every hit before it was cut. The text is otherwise what JSON.stringify writes. For a value longer than the limit, `originalLength` now counts what was rendered;
   - getters on the value run once;
   - error messages are cut to `--max-value-length` inside the inspectee, as values are.
