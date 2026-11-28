@@ -212,6 +212,7 @@ describe("buildLogpointCondition", () => {
       "(() => { const tagged = [1, 2]; tagged.extra = 3; return { tagged, error: new Error(\"boom\") }; })()",
       "({ fn: Object.assign(() => 1, { toJSON(key) { return \"custom:\" + key; } }) })",
       "Object.assign(() => 1, { toJSON() { return 7; } })",
+      "(() => { const bytes = new Uint8Array([1, 2]); bytes.note = \"x\"; bytes[\"07\"] = \"keyed\"; return { bytes }; })()",
       "true",
       "null",
     ];
