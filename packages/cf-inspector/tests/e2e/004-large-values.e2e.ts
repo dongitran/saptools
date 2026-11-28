@@ -59,3 +59,29 @@ test("snapshot captures huge, sparse, and numerically keyed values without readi
     await fixture.close();
   }
 });
+
+test("snapshot receives a capture larger than 100 MiB instead of losing the connection", async () => {
+  ensureCliBuilt();
+  const fixture = await spawnFixture({ fixturePath: FIXTURE, readyText: "large-values ready" });
+  try {
+    const result = await runCli([
+      "snapshot",
+      "--port", fixture.port.toString(),
+      "--bp", AT,
+      "--capture", "huge, small",
+      "--max-value-length", "64",
+      "--timeout", "20",
+      "--quiet",
+    ], 60_000);
+    expect(result.exitCode, `stderr: ${result.stderr}`).toBe(0);
+    expect(result.stderr).not.toContain("Debugger.resume failed");
+    const snapshot = JSON.parse(result.stdout) as SnapshotResult;
+    expect(snapshot.pausedDurationMs).not.toBeNull();
+    const huge = captureOf(snapshot, "huge");
+    expect(huge).toMatchObject({ type: "string", truncated: true, originalLength: 110 * 1024 * 1024 + 2 });
+    expect(huge.value).toHaveLength(64);
+    expect(JSON.parse(captureOf(snapshot, "small").value ?? "null")).toEqual([1, 2, 3]);
+  } finally {
+    await fixture.close();
+  }
+});
