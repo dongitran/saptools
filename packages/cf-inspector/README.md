@@ -208,7 +208,7 @@ cf-inspector snapshot --port 9229 \
 | `--allow-mutation` | Disable V8's capture side-effect guard and explicitly allow mutation-shaped native conditions. Heuristic matches are annotated with `mutationRisk: true` |
 | `--timeout <seconds>` | How long to wait for the breakpoint to hit (default: `30`) |
 | `--max-value-length <chars>` | Maximum characters per captured value before truncation (one-shot default: `131072`). Explicit values are honored exactly |
-| `--remote-root <value>` | Optional path-mapping anchor: literal path or `regex:<pattern>` / `/pattern/flags`. Flags are ignored, because V8 matches script URLs case-sensitively; a path whose last segment looks like flags, such as `/app/node_modules/ms`, stays a path |
+| `--remote-root <value>` | Optional path-mapping anchor: literal path or `regex:<pattern>` / `/pattern/flags`. Flags are ignored, because V8 matches script URLs case-sensitively; a path whose last segment looks like flags, such as `/app/node_modules/ms` or `/opt/ms`, stays a path. `/pattern/flags` is a regex only when the pattern uses regex syntax, such as `^`, `$`, `*`, `+`, `?`, `\|`, a group, a class, or an escape |
 | `--include-scopes` | Include expanded paused-frame scopes under `topFrame.scopes`. Omitted by default to keep targeted captures concise |
 | `--no-json` | Print a human-readable summary instead of JSON |
 | `--quiet` | Suppress snapshot progress messages on stderr |
@@ -303,11 +303,19 @@ are shown, and their size is taken from their description, so a capture of a
 huge result set costs as much as a small one. Their `omittedCount` is therefore
 based on the array's `length`: the holes of a sparse array count as omitted,
 because counting only the present elements would mean walking all of them
-while the target is paused. Only real arrays render as JSON
+while the target is paused. An array's own `length` property is not counted
+as omitted. Arrays, typed arrays, and array subclasses render as JSON
 arrays, and only while they are dense enough: an object keyed by numbers, and a
 sparse array, keep their keys. A capture that starts with `{` is evaluated as an
 object literal. CDP messages up to 512 MiB are accepted, so even a very large
 string capture is received and truncated rather than closing the connection.
+
+Two shapes are still read in full: strings inside an array of 1000 elements or
+fewer, or inside an object, and every property of an object, however many it
+has. An array of a few hundred multi-megabyte strings, or an object with a
+million keys, pauses the target for seconds and can exceed the 512 MiB message
+limit, which closes the connection. Capture a narrower expression for such
+values, such as `items.length`, `items.slice(0, 5)`, or `Object.keys(map).length`.
 
 `--hit-count` counts hits inside the inspectee, in `globalThis.__CFI_HITS` (or
 `globalThis.__CFI_LOG_HITS` for `log`), under a key that is new for every run,
@@ -358,13 +366,20 @@ logpoint. Once no session listens, calling it with a string does nothing.
 
 Each event's `value` is what the expression returned:
 - a string, exactly as returned, also repeated in `raw`;
-- the JSON text of any other value;
+- a number as JavaScript prints it, so `NaN`, `Infinity`, and `-0` survive;
+- the JSON text of any other value. Inside it, a BigInt is written as
+  `"<digits>n"`, and a reference back to an enclosing object as `"[Circular]"`;
 - the `String()` text of a value with no JSON form, such as `"undefined"` or
   `"Symbol(tag)"`, and a BigInt as `"<digits>n"`.
 
-`type` is the value's `typeof`. A value longer than `--max-value-length` is cut
-inside the inspectee, before it crosses the tunnel, and reported with
-`truncated: true` and its full `originalLength`.
+`type` is the value's `typeof`. A value or error message longer than
+`--max-value-length` is cut inside the inspectee, before it crosses the tunnel,
+and reported with `truncated: true` and its full `originalLength`. A value
+that needs the `"[Circular]"` or BigInt rendering is rendered only a little
+past the limit, so its `originalLength` counts what was rendered: a graph of
+shared references could otherwise take seconds and megabytes on every hit. `at` is the
+`--at` location as given; when V8 moves the breakpoint to another line, the
+command warns about it once it is armed.
 
 `log` also tells V8 to skip every pause on its sessions, before it enables the
 Debugger domain. A `debugger` statement or an exception in the application
@@ -550,6 +565,11 @@ With `--no-json`, rows are
 `worker:<workerId>`. `--main-only`, `--worker-id`, `--worker`, and `--target`
 retain their normal narrowing behavior.
 
+A script whose source map is inline, a `data:` URL, carries
+`inlineSourceMap: true` instead of the whole map in `sourceMapURL`: across an
+app those maps add up to megabytes. The library's `listScripts()` still returns
+the URL.
+
 ### 🎯 `cf-inspector list-targets`
 
 Print raw `/json/list` inspector targets with stable `index` values, likely
@@ -615,8 +635,17 @@ cf-inspector check-breakpoint --port 9229 --bp dist/handler.js:42
 `status: "script-not-loaded"` means no loaded script matched the file/path
 mapping; use `list-scripts`, adjust `--remote-root`, or trigger lazy loading.
 `status: "unbreakable"` means the script is loaded but that exact line has no
-V8 break location; choose a neighboring executable line. `status: "breakable"`
-includes the concrete script IDs, isolate identities, lines, and columns.
+V8 break location; choose a neighboring executable line. A breakpoint set
+there anyway is moved by V8, and each script's `movedTo` names the line it
+would bind to, as `snapshot`, `watch`, and `log` warn when they arm one.
+`status: "breakable"` includes the concrete script IDs, isolate identities,
+lines, and columns.
+
+To find where a breakpoint binds, the check sets a breakpoint whose condition
+is `false`, so it never pauses, and removes it at once. That also answers for
+scripts whose break locations V8 cannot list, such as Node's own
+`node:internal/*` modules. A script that cannot be checked at all carries an
+`error`; the command fails only when no matching script could be checked.
 
 ### 🔗 `cf-inspector attach`
 
@@ -736,17 +765,31 @@ CLI does not read ambient `cf target` state. It calls `startDebugger(...)` from
 on exit. You get the same one-shot UX whether the target is local or in CF.
 
 Every command handles SIGINT, SIGTERM, and SIGHUP (a closed terminal). The
-first signal stops the command, including while it is still connecting. Later
-signals are ignored until the tunnel is closed and the target lock released.
-`log` and `watch` end with their `{"stopped":"signal"}` trailer and exit 0; the
-other commands report `ABORTED`.
+first signal stops the command, including while it is still connecting or
+reading `/json/list`. Later signals are ignored until the tunnel is closed and
+the target lock released. `log` and `watch` end with their `{"stopped":"signal"}`
+trailer and exit 0; the other commands report `ABORTED`. A signal cannot stop
+an `eval` expression that is already running in the target, but `eval` stops
+waiting for it at once.
+
+When the reader of stdout goes away, as with `| head -n 1`, `log` and `watch`
+stop the same way, with the trailer `{"stopped":"output-closed"}`, and resume
+anything they paused. Any command ignores a write to a closed stdout or stderr
+instead of crashing on it.
 
 On a large app, `Debugger.enable` streams every loaded script before it
 answers, which over a slow tunnel can take well over a minute. The command
 waits as long as scripts keep arriving, and fails only after 60 seconds without
 one. If the target process exits while a command is attached, for example
 during a restart, the command disconnects so that the process can end; Node
-otherwise keeps it alive until every debugger client is gone.
+otherwise keeps it alive until every debugger client is gone. It first resumes
+every worker it may have paused, because a paused worker keeps the process
+alive for good, and `log` and `watch` end with `{"stopped":"transport-closed"}`.
+A worker that ends on its own, as a pool recycles its workers, ends only that
+worker's session; the command goes on with the other isolates. With
+`--worker-id` or `--worker`, Node itself reports that the process is waiting
+for the debugger to disconnect, and the command releases its worker and
+disconnects then.
 
 The tunnel forwards one inspector port. Nested NodeWorker sessions carried by
 that inspector connection are auto-attached by breakpoint-oriented commands and
