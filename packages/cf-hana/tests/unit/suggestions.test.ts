@@ -66,6 +66,15 @@ describe("invalid catalog object suggestions", () => {
     expect(extractMissingObjectNameFromError(error)).toEqual(expected);
   });
 
+  it.each([
+    "invalid table name:  Could not find table/view ORDER_ITEM: line 1 col 15 (at pos 14)",
+    "invalid table name:  Could not find table/view ORDER_ITEM in schema : line 1 col 15 (at pos 14)",
+  ])("returns no name, never the word 'Could', when HANA Cloud wording lacks a schema: %s", (message) => {
+    const error = new QueryError(message, { sqlState: "HY000", databaseCode: 259 });
+
+    expect(extractMissingObjectNameFromError(error)).toBeUndefined();
+  });
+
   it("ranks the intended object first for a HANA Cloud missing-object error", () => {
     const requested = extractMissingObjectNameFromError(
       new QueryError(

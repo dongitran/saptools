@@ -56,4 +56,19 @@ describe("normalizeResultRows", () => {
     expect(normalized[1]).toBe(untouched);
     expect(rows[0]).toEqual({ NAME: "8e+1", AMOUNT: "1.5e+1", FLAG: 1 });
   });
+
+  it("uses the type of the last column with a repeated name, whose value the driver row keeps", () => {
+    // hdb builds each row as an object literal, so the last of two same-named columns wins.
+    const normalized = normalizeResultRows(
+      [{ FLAG: 1, V: "1e+5" }],
+      [
+        { name: "FLAG", typeName: "BOOLEAN" },
+        { name: "V", typeName: "DECIMAL" },
+        { name: "FLAG", typeName: "INTEGER" },
+        { name: "V", typeName: "NVARCHAR" },
+      ],
+    );
+
+    expect(normalized).toEqual([{ FLAG: 1, V: "1e+5" }]);
+  });
 });

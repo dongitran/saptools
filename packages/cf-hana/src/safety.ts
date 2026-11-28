@@ -1,5 +1,5 @@
 import { DestructiveStatementError, ReadOnlyViolationError } from "./errors.js";
-import { isIdentifierChar, skipWhitespace } from "./sql-scan.js";
+import { isIdentifierChar, skipLineComment, skipWhitespace } from "./sql-scan.js";
 import {
   classifyStatement,
   firstKeyword,
@@ -55,40 +55,64 @@ function isMalformedReplace(sql: string): boolean {
   );
 }
 
-function trailingLineCommentIndex(sql: string): number | undefined {
+/** Index just past the last SQL token that is not whitespace, a comment, or a `;`. */
+function lastCodeEnd(sql: string): number {
+  let codeEnd = 0;
   let index = 0;
   while (index < sql.length) {
-    const char = sql[index];
+    const char = sql.charAt(index);
     if (char === "'" || char === '"') {
       index = skipQuotedText(sql, index);
+      codeEnd = index;
       continue;
     }
-    if (char === "/" && sql[index + 1] === "*") {
+    if (char === "-" && sql.charAt(index + 1) === "-") {
+      index = skipLineComment(sql, index);
+      continue;
+    }
+    if (char === "/" && sql.charAt(index + 1) === "*") {
       index = skipBlockComment(sql, index);
       continue;
     }
-    if (char === "-" && sql[index + 1] === "-") {
-      const lineEnd = sql.indexOf("\n", index + 2);
-      if (lineEnd === -1 || sql.slice(lineEnd + 1).trim().length === 0) {
-        return index;
-      }
-      index = lineEnd + 1;
+    index += 1;
+    if (char !== ";" && char.trim().length > 0) {
+      codeEnd = index;
+    }
+  }
+  return codeEnd;
+}
+
+/** The comments after `start` with their spacing, statement separators dropped. */
+function trailingComments(sql: string, start: number): string {
+  let comments = "";
+  let index = start;
+  while (index < sql.length) {
+    const char = sql.charAt(index);
+    const isLineComment = char === "-" && sql.charAt(index + 1) === "-";
+    if (isLineComment || (char === "/" && sql.charAt(index + 1) === "*")) {
+      const end = isLineComment ? skipLineComment(sql, index) : skipBlockComment(sql, index);
+      comments += sql.slice(index, end);
+      index = end;
       continue;
+    }
+    if (char !== ";") {
+      comments += char;
     }
     index += 1;
   }
-  return undefined;
+  return comments.trim();
 }
 
+/**
+ * Append the LIMIT right after the last real token: trailing `;` separators are
+ * dropped and every trailing comment follows the LIMIT, so a `--` comment can
+ * never swallow it.
+ */
 function appendLimit(sql: string, limit: number): string {
-  const trimmed = sql.replace(/(?<![\s;])[\s;]+$/, "");
-  const commentIndex = trailingLineCommentIndex(trimmed);
-  if (commentIndex === undefined) {
-    return `${trimmed} LIMIT ${String(limit)}`;
-  }
-  const beforeComment = trimmed.slice(0, commentIndex).replace(/(?<![\s;])[\s;]+$/, "");
-  const comment = trimmed.slice(commentIndex);
-  return `${beforeComment} LIMIT ${String(limit)} ${comment}`;
+  const codeEnd = lastCodeEnd(sql);
+  const comments = trailingComments(sql, codeEnd);
+  const limited = `${sql.slice(0, codeEnd)} LIMIT ${String(limit)}`;
+  return comments.length === 0 ? limited : `${limited} ${comments}`;
 }
 
 /** Inspect a statement's kind and whether it is destructive. */
@@ -247,22 +271,39 @@ function nextNonSpaceChar(masked: string, start: number): string {
   return masked.charAt(skipWhitespace(masked, start));
 }
 
+const SET_OPERATORS = new Set(["UNION", "INTERSECT", "EXCEPT", "MINUS"]);
+const LOCK_CLAUSE_WORDS = new Set(["UPDATE", "SHARE"]);
+const DOCUMENT_CLAUSE_WORDS = new Set(["JSON", "XML"]);
+
+function isTopCap(masked: string, words: readonly TopLevelWord[], index: number): boolean {
+  const entry = words[index];
+  if (entry?.word !== "TOP" || words[index - 1]?.word !== "SELECT") {
+    return false;
+  }
+  const next = nextNonSpaceChar(masked, entry.end);
+  return next === "?" || /\d/.test(next);
+}
+
 /**
  * HANA only accepts `TOP` directly after `SELECT` (`SELECT TOP n [DISTINCT]`),
  * with a number or a `?` parameter. A `LIMIT` or `TOP` inside parentheses caps
- * only that subquery or CTE, never the rows this statement returns.
+ * only that subquery or CTE, and a `TOP` in one branch of a set operation caps
+ * only that branch; neither caps the rows this statement returns.
  */
 function hasTopLevelRowCap(masked: string, words: readonly TopLevelWord[]): boolean {
-  return words.some((entry, index) => {
-    if (entry.word === "LIMIT") {
-      return true;
-    }
-    if (entry.word !== "TOP" || words[index - 1]?.word !== "SELECT") {
-      return false;
-    }
-    const next = nextNonSpaceChar(masked, entry.end);
-    return next === "?" || /\d/.test(next);
-  });
+  if (words.some((entry) => entry.word === "LIMIT")) {
+    return true;
+  }
+  if (words.some((entry) => SET_OPERATORS.has(entry.word))) {
+    return false;
+  }
+  return words.some((_entry, index) => isTopCap(masked, words, index));
+}
+
+interface TrailingClause {
+  readonly start: number;
+  /** `FOR JSON`/`FOR XML` fold every row into one document cell. */
+  readonly isDocument: boolean;
 }
 
 /**
@@ -271,23 +312,22 @@ function hasTopLevelRowCap(masked: string, words: readonly TopLevelWord[]): bool
  * after them is a syntax error. Only clauses after the main SELECT count, so a
  * CTE that happens to be named `HINT` is never mistaken for one.
  */
-function trailingClauseStart(
+function trailingClause(
   masked: string,
   words: readonly TopLevelWord[],
   bodyStart: number,
-): number | undefined {
+): TrailingClause | undefined {
   for (let index = 0; index < words.length; index += 1) {
     const entry = words[index];
     const next = words[index + 1];
     if (entry === undefined || next === undefined || entry.start < bodyStart) {
       continue;
     }
-    const isLockOrFormat =
-      entry.word === "FOR" && ["UPDATE", "SHARE", "JSON", "XML"].includes(next.word);
-    const isHint =
-      entry.word === "WITH" && next.word === "HINT" && nextNonSpaceChar(masked, next.end) === "(";
-    if (isLockOrFormat || isHint) {
-      return entry.start;
+    if (entry.word === "FOR" && (LOCK_CLAUSE_WORDS.has(next.word) || DOCUMENT_CLAUSE_WORDS.has(next.word))) {
+      return { start: entry.start, isDocument: DOCUMENT_CLAUSE_WORDS.has(next.word) };
+    }
+    if (entry.word === "WITH" && next.word === "HINT" && nextNonSpaceChar(masked, next.end) === "(") {
+      return { start: entry.start, isDocument: false };
     }
   }
   return undefined;
@@ -312,12 +352,17 @@ export function applyAutoLimit(sql: string, limit: number | false): AutoLimitRes
   }
 
   const bodyStart = firstKeyword(sql) === "WITH" ? (resolveWithStatement(sql)?.index ?? 0) : 0;
-  const clauseStart = trailingClauseStart(masked, words, bodyStart);
+  const clause = trailingClause(masked, words, bodyStart);
+  // A LIMIT would cap the rows inside a FOR JSON/FOR XML document while the
+  // result keeps one row, so the cut could never be reported as truncation.
+  if (clause?.isDocument === true) {
+    return { sql, applied: false };
+  }
   return {
     sql:
-      clauseStart === undefined
+      clause === undefined
         ? appendLimit(sql, limit + 1)
-        : insertLimitBefore(sql, clauseStart, limit + 1),
+        : insertLimitBefore(sql, clause.start, limit + 1),
     applied: true,
     requestedLimit: limit,
   };

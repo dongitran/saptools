@@ -237,9 +237,9 @@ export function extractMissingObjectNameFromError(error: unknown): MissingObject
   }
 
   const message = error.message;
-  const cloudWording = missingObjectFromCloudWording(message);
-  if (cloudWording !== undefined) {
-    return cloudWording;
+  if (CLOUD_MISSING_OBJECT_PATTERN.test(message)) {
+    // Never fall through: the older patterns would read the word "Could" as the name.
+    return missingObjectFromCloudWording(message);
   }
   const invalidName = /invalid\s+(?:table|view|object)\s+name\s*:?\s*(.+)$/i.exec(message);
   if (invalidName?.[1] !== undefined) {

@@ -137,7 +137,9 @@ export function normalizeResultRows(
   rows: readonly Row[],
   columns: readonly QueryResultColumn[],
 ): readonly Row[] {
-  const normalizers = columns.flatMap((column) => {
+  // A row keeps only the last of several same-named columns, so that column's type decides.
+  const lastColumnByName = new Map(columns.map((column) => [column.name, column] as const));
+  const normalizers = [...lastColumnByName.values()].flatMap((column) => {
     const normalize = cellNormalizer(column);
     return normalize === undefined ? [] : [[column.name, normalize] as const];
   });

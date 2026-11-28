@@ -1,4 +1,4 @@
-// cspell:words NOWAIT
+// cspell:words arraywrap NOWAIT
 import { performance } from "node:perf_hooks";
 
 import { describe, expect, it } from "vitest";
@@ -649,8 +649,6 @@ describe("applyAutoLimit", () => {
     ["SELECT ID FROM T FOR UPDATE", "SELECT ID FROM T LIMIT 101 FOR UPDATE"],
     ["SELECT ID FROM T FOR UPDATE NOWAIT", "SELECT ID FROM T LIMIT 101 FOR UPDATE NOWAIT"],
     ["SELECT ID FROM T FOR SHARE LOCK", "SELECT ID FROM T LIMIT 101 FOR SHARE LOCK"],
-    ["SELECT ID FROM T FOR JSON", "SELECT ID FROM T LIMIT 101 FOR JSON"],
-    ["select id from t for xml", "select id from t LIMIT 101 for xml"],
     [
       "SELECT ID FROM T FOR UPDATE WITH HINT(IGNORE_PLAN_CACHE)",
       "SELECT ID FROM T LIMIT 101 FOR UPDATE WITH HINT(IGNORE_PLAN_CACHE)",
@@ -662,11 +660,35 @@ describe("applyAutoLimit", () => {
   });
 
   it.each([
+    "SELECT ID FROM T FOR JSON",
+    "select id from t for xml",
+    "SELECT ID FROM T FOR JSON ('arraywrap'='no')",
+    "WITH A AS (SELECT ID FROM T) SELECT * FROM A FOR XML",
+  ])("leaves a FOR JSON/FOR XML document uncapped, since a LIMIT would cut rows inside it: %s", (sql) => {
+    expect(applyAutoLimit(sql, 100)).toEqual({ sql, applied: false });
+  });
+
+  it.each([
+    ["SELECT * FROM T -- c1\n-- c2", "SELECT * FROM T LIMIT 101 -- c1\n-- c2"],
+    ["SELECT * FROM T /* a */ -- b", "SELECT * FROM T LIMIT 101 /* a */ -- b"],
+    ["SELECT * FROM T; -- a;b\n;", "SELECT * FROM T LIMIT 101 -- a;b"],
+    ['SELECT * FROM "T"', 'SELECT * FROM "T" LIMIT 101'],
+    ["SELECT '--' AS DASHES FROM T", "SELECT '--' AS DASHES FROM T LIMIT 101"],
+  ])("keeps the LIMIT outside every trailing comment: %s", (sql, expected) => {
+    expect(applyAutoLimit(sql, 100)).toEqual({ sql: expected, applied: true, requestedLimit: 100 });
+  });
+
+  it.each([
     "SELECT ID FROM T WHERE ID IN (SELECT ID FROM U LIMIT 1)",
     "WITH A AS (SELECT TOP 5 ID FROM T) SELECT * FROM A",
     "SELECT ID FROM T WHERE ID IN (SELECT TOP 4 ID FROM U)",
     "WITH A AS (SELECT ID FROM T LIMIT 5) SELECT * FROM A",
-  ])("still caps the outer query when only a nested query limits rows: %s", (sql) => {
+    "SELECT ID FROM BIG UNION ALL SELECT TOP 1 ID FROM SMALL",
+    "SELECT TOP 1 ID FROM SMALL UNION ALL SELECT ID FROM BIG",
+    "SELECT TOP 1 ID FROM A EXCEPT SELECT ID FROM B",
+    "SELECT TOP 1 ID FROM A INTERSECT SELECT ID FROM B",
+    "SELECT TOP 1 ID FROM A MINUS SELECT ID FROM B",
+  ])("still caps the outer query when only a nested query or one branch limits rows: %s", (sql) => {
     expect(applyAutoLimit(sql, 100)).toEqual({
       sql: `${sql} LIMIT 101`,
       applied: true,
@@ -680,6 +702,7 @@ describe("applyAutoLimit", () => {
     "SELECT TOP ? ID FROM T",
     "SELECT 1 FROM DUMMY UNION ALL SELECT 2 FROM DUMMY LIMIT 1",
     "WITH A AS (SELECT ID FROM T) SELECT TOP 3 * FROM A",
+    "WITH A AS (SELECT 1 AS X FROM DUMMY UNION ALL SELECT 2 FROM DUMMY) SELECT TOP 1 X FROM A",
     "SELECT ID FROM T LIMIT 5 WITH HINT(IGNORE_PLAN_CACHE)",
   ])("respects a row cap the caller already wrote at the top level: %s", (sql) => {
     expect(applyAutoLimit(sql, 100)).toEqual({ sql, applied: false });
