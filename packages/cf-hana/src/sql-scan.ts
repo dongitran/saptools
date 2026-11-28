@@ -6,10 +6,15 @@
  * on this one without depending on each other.
  */
 
-/** Skip a `--` line comment starting at `start`; returns the index just past its trailing newline (or end of string). */
+/**
+ * Skip a `--` line comment starting at `start`; returns the index of the line
+ * break that ends it (or the end of the string). HANA ends such a comment at
+ * a carriage return as well as a line feed, so both must end it here too:
+ * anything this skips as comment is never seen by the safety guard.
+ */
 export function skipLineComment(sql: string, start: number): number {
   let index = start + 2;
-  while (index < sql.length && sql[index] !== "\n") {
+  while (index < sql.length && sql[index] !== "\n" && sql[index] !== "\r") {
     index += 1;
   }
   return index;

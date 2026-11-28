@@ -1,3 +1,5 @@
+import { skipLineComment } from "./sql-scan.js";
+
 export interface TopLevelToken {
   readonly keyword: string;
   readonly start: number;
@@ -25,14 +27,6 @@ function skipQuotedText(sql: string, index: number): number {
       }
       return cursor + 1;
     }
-    cursor += 1;
-  }
-  return cursor;
-}
-
-function skipLineComment(sql: string, index: number): number {
-  let cursor = index + 2;
-  while (cursor < sql.length && sql[cursor] !== "\n") {
     cursor += 1;
   }
   return cursor;

@@ -367,10 +367,7 @@ export function countPlaceholders(sql: string): number {
     }
 
     if (char === "-" && sql[index + 1] === "-") {
-      index += 2;
-      while (index < length && sql[index] !== "\n") {
-        index += 1;
-      }
+      index = skipLineComment(sql, index);
       continue;
     }
 

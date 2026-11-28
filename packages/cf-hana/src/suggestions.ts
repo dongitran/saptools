@@ -1,5 +1,6 @@
 import { QueryError } from "./errors.js";
 import type { CatalogObjectInfo } from "./metadata-cache.js";
+import { skipLineComment } from "./sql-scan.js";
 
 export interface MissingObjectName {
   readonly schema?: string;
@@ -46,14 +47,6 @@ export function isInvalidCatalogObjectError(error: unknown): boolean {
     return true;
   }
   return INVALID_OBJECT_PATTERNS.some((pattern) => pattern.test(error.message));
-}
-
-function skipLineComment(sql: string, index: number): number {
-  let cursor = index + 2;
-  while (cursor < sql.length && sql[cursor] !== "\n") {
-    cursor += 1;
-  }
-  return cursor;
 }
 
 function skipBlockComment(sql: string, index: number): number {
