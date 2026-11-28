@@ -1,5 +1,33 @@
 # Changelog
 
+## Unreleased
+
+This patch closes gaps found by independent testing of the published 0.3.2 package.
+
+- **Rejected and mismatched API endpoints never echo secrets.** 0.3.2 still leaked text in two
+  places:
+  - an unparseable `--api-endpoint` with an `@` in its query or fragment;
+  - the `stop`/`status` refusal to borrow the current target's org and space, which printed the
+    endpoint verbatim.
+
+  Errors now show at most the scheme and host of a URL that parses with a host. Any `@` hides the
+  host too, because a password can contain `?`, `#`, `/`, or digits that parse as a port. A value
+  that is not such a URL, such as a pasted token, is not shown at all.
+- **`stop` exits `70` when a session's credential-bearing CF home could not be deleted.** The
+  record was removed and a warning printed, but the exit status was `0`, unlike every other
+  incomplete cleanup. Programmatic callers see `homeRetained: true` on the stop result.
+- **A pruned record's CF home is no longer left behind by an interrupted prune.** `list`,
+  `status` and `start` remove an owned CF home that no record (from any host) claims once it is
+  ten minutes old. A prune killed between rewriting the state and deleting the home used to
+  leave a home that only `doctor --cleanup` removed.
+- **A lock held by an exited but unreaped process no longer blocks every command.** An owner that
+  exited while its parent was suspended counted as alive, so every command failed with
+  `STATE_LOCK_TIMEOUT` while it remained. On Linux such an owner now counts as exited. The
+  timeout message names the PID and host that hold the lock.
+- `status --session-id` rejects an empty or padded `--region`, `--org` or `--space`, as `stop`
+  already did.
+- A stop that fails with a coded error names the code (`Error [CODE] during stop: …`).
+
 ## 0.3.2 — 2026-11-28
 
 This patch closes gaps found by live and black-box testing of the published 0.3.1 package. Three

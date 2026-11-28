@@ -48,10 +48,11 @@ function cleanupSteps(error: unknown): readonly unknown[] {
 /** The text the CLI prints when stopping a ready session failed, with each step that did not finish. */
 export function describeStopFailure(error: unknown): string {
   const message = error instanceof Error ? error.message : String(error);
+  const label = error instanceof CfDebuggerError ? `Error [${error.code}] during stop` : "Error during stop";
   const steps = cleanupSteps(error).filter((step) => step !== error)
     .map((step) => `  ${describeOne(step)}\n`)
     .join("");
-  return `Error during stop: ${message}\n${steps}`;
+  return `${label}: ${message}\n${steps}`;
 }
 
 /** The text the CLI prints for a failure, including every incomplete cleanup step. */

@@ -68,6 +68,9 @@ describe("CLI error exit codes", () => {
         "  Error: lock busy\n",
     );
     expect(describeStopFailure(new Error("plain"))).toBe("Error during stop: plain\n");
+    expect(describeStopFailure(new CfDebuggerError("CF_HOME_CLEANUP_FAILED", "home kept"))).toBe(
+      "Error [CF_HOME_CLEANUP_FAILED] during stop: home kept\n",
+    );
   });
 
   it("reports an incomplete cleanup ahead of the signal that started the stop", () => {

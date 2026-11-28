@@ -19,7 +19,12 @@ import {
   parseSeconds,
   readRequiredOption,
 } from "./cli-input.js";
-import { mergeSelector, resolveOptionalSessionKey, resolveSessionKey } from "./cli-scope.js";
+import {
+  mergeSelector,
+  resolveOptionalSessionKey,
+  resolveSessionKey,
+  validateScopeOptions,
+} from "./cli-scope.js";
 import { DEFAULT_NODE_INSPECTOR_PORT } from "./cloud-foundry/node-process.js";
 import { MAX_STARTUP_TIMEOUT_MS } from "./debug-session/constants.js";
 import { runDoctor } from "./debug-session/doctor.js";
@@ -402,8 +407,9 @@ async function handleStopAll(force: boolean): Promise<void> {
     summary.outcomes.flatMap((outcome) =>
       outcome.error === undefined ? [] : [outcome.error]),
   );
-  if (exitCode !== undefined) {
-    nodeProcess.exitCode = exitCode;
+  const homeRetained = summary.outcomes.some((outcome) => outcome.result?.homeRetained === true);
+  if (exitCode !== undefined || homeRetained) {
+    nodeProcess.exitCode = homeRetained ? CLEANUP_FAILURE_EXIT_CODE : exitCode;
   }
 }
 
@@ -431,6 +437,11 @@ async function handleStop(
     );
   }
   writeStopResult(result);
+  // The session is gone, but its credential-bearing CF home may remain: report it like any other
+  // incomplete cleanup.
+  if (result.homeRetained === true) {
+    nodeProcess.exitCode = CLEANUP_FAILURE_EXIT_CODE;
+  }
 }
 
 async function handleList(): Promise<void> {
@@ -442,6 +453,9 @@ async function handleStatus(
   rawOptions: StatusCommandOptions,
 ): Promise<void> {
   const options = mergeSelector(selector, rawOptions);
+  if (options.sessionId !== undefined) {
+    validateScopeOptions(options);
+  }
   const session = options.sessionId === undefined
     ? await getSession(await resolveSessionKey(options))
     : (await listSessions()).find((candidate) => candidate.sessionId === options.sessionId);

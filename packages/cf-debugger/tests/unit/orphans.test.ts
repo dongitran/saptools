@@ -16,10 +16,12 @@ import type { ActiveSession } from "../../src/types.js";
 const mocks = vi.hoisted(() => ({
   isOwnedSessionCfHomeDir: vi.fn(),
   readAndPruneActiveSessions: vi.fn(),
+  readSessionSnapshot: vi.fn(),
   saptoolsDir: vi.fn(),
 }));
 
 vi.mock("../../src/paths.js", () => ({
+  CF_DEBUGGER_HOMES_DIRNAME: "cf-debugger-homes-v2",
   CF_DEBUGGER_LOCK_FILENAME: "cf-debugger-state-v2.lock",
   CF_DEBUGGER_STATE_FILENAME: "cf-debugger-state-v2.json",
   isOwnedSessionCfHomeDir: mocks.isOwnedSessionCfHomeDir,
@@ -28,6 +30,7 @@ vi.mock("../../src/paths.js", () => ({
 
 vi.mock("../../src/state.js", () => ({
   readAndPruneActiveSessions: mocks.readAndPruneActiveSessions,
+  readSessionSnapshot: mocks.readSessionSnapshot,
 }));
 
 const { pruneAndCleanupOrphans } = await import("../../src/debug-session/orphans.js");
@@ -61,6 +64,37 @@ describe("orphan CF home cleanup", () => {
   beforeEach(async (): Promise<void> => {
     tempDir = await mkdtemp(join(tmpdir(), "cf-debugger-orphans-"));
     mocks.saptoolsDir.mockReturnValue(tempDir);
+    mocks.readSessionSnapshot.mockResolvedValue([]);
+  });
+
+  it("removes an owned home that no record claims once it is no longer new", async (): Promise<void> => {
+    // A prune killed between its state rewrite and its home deletion leaves such a home behind.
+    const homesRoot = join(tempDir, "cf-debugger-homes-v2");
+    const unclaimedOld = join(homesRoot, "unclaimed-old");
+    const unclaimedFresh = join(homesRoot, "unclaimed-fresh");
+    // A record of another host sharing ~/.saptools still claims its home: the full snapshot decides.
+    const claimed = createSession(tempDir, {
+      sessionId: "claimed-old",
+      hostname: "another-host",
+      cfHomeDir: join(homesRoot, "claimed-old"),
+    });
+    for (const home of [unclaimedOld, unclaimedFresh, claimed.cfHomeDir]) {
+      await mkdir(join(home, ".cf"), { recursive: true });
+    }
+    const elevenMinutesAgo = new Date(Date.now() - 11 * 60 * 1_000);
+    await utimes(unclaimedOld, elevenMinutesAgo, elevenMinutesAgo);
+    await utimes(claimed.cfHomeDir, elevenMinutesAgo, elevenMinutesAgo);
+    mocks.isOwnedSessionCfHomeDir.mockReturnValue(true);
+    // The pruned view lists local sessions only; the foreign record appears in the snapshot alone.
+    mocks.readAndPruneActiveSessions.mockResolvedValue({ sessions: [], removed: [] });
+    mocks.readSessionSnapshot.mockResolvedValue([claimed]);
+
+    await pruneAndCleanupOrphans();
+
+    await expect(access(unclaimedOld)).rejects.toMatchObject({ code: "ENOENT" });
+    // A session writes its record before its home, but a new unclaimed home may still be registering.
+    await expect(access(unclaimedFresh)).resolves.toBeUndefined();
+    await expect(access(claimed.cfHomeDir)).resolves.toBeUndefined();
   });
 
   afterEach(async (): Promise<void> => {

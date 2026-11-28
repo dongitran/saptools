@@ -9,6 +9,7 @@ import {
   inspectProcessIdentity,
   readProcessIdentity,
 } from "./debug-session/process-identity.js";
+import { isUnreapedExit } from "./process-state.js";
 import { CfDebuggerError } from "./types.js";
 
 const DEFAULT_POLL_MS = 50;
@@ -110,10 +111,11 @@ function parseLockOwner(raw: string): LockOwner | undefined {
 function isProcessAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
-    return true;
   } catch (error: unknown) {
     return errorCode(error) !== "ESRCH";
   }
+  // An owner that exited but was never reaped can never release its lock.
+  return !isUnreapedExit(pid);
 }
 
 async function readLockOwner(lockPath: string): Promise<LockOwner | undefined> {
@@ -353,9 +355,17 @@ async function acquireFileLock(
       continue;
     }
     if (Date.now() > deadline) {
+      // Naming the holder lets a user see which process (perhaps a suspended one) blocks the state.
+      let holder: LockOwner | undefined;
+      try {
+        holder = await readLockOwner(lockPath);
+      } catch {
+        // The holder only improves the message; an unreadable lock leaves it unnamed.
+      }
       throw new CfDebuggerError(
         "STATE_LOCK_TIMEOUT",
-        `Timed out acquiring debugger state lock at ${lockPath}. ` +
+        `Timed out acquiring debugger state lock at ${lockPath}` +
+          `${holder === undefined ? "" : ` (held by PID ${holder.pid.toString()} on ${holder.hostname})`}. ` +
           "Keep ~/.saptools on a local filesystem and retry.",
       );
     }

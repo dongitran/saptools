@@ -1135,8 +1135,17 @@ test("Org and space are borrowed from the current cf target only for a session o
     ]);
     expect(otherEndpoint.code, otherEndpoint.stderr).toBe(1);
     expect(otherEndpoint.stderr).toContain("but this session uses https://api.cf.eu10-004.hana.ondemand.com");
+    // status and stop take the endpoint unvalidated as a selector, but still never echo its secrets.
+    for (const command of ["status", "stop"]) {
+      const secretEndpoint = await runCliCommand(env, [
+        command, "demo-app", "--api-endpoint", "https://alice:s3cret-pass@api.example.com/p?token=s3cret-token",
+      ]);
+      expect(secretEndpoint.code, secretEndpoint.stderr).toBe(1);
+      expect(secretEndpoint.stderr).toContain("but this session uses https://<redacted>;");
+      expect(secretEndpoint.stderr).not.toContain("s3cret");
+    }
     // Only the ambient target was read; nothing logged in or targeted a mixed scope.
-    expect(await readFakeCommands(homeDir)).toEqual(["target", "target"]);
+    expect(await readFakeCommands(homeDir)).toEqual(["target", "target", "target", "target"]);
 
     // A private landscape keeps borrowing when the session uses the current target's own endpoint.
     await targetAmbient("https://api.cf.private.example.com");
@@ -1204,6 +1213,8 @@ test("Explicit empty or padded --region, --org and --space values fail before an
     [["start", ...explicit("eu10", " org-a", "dev")], "--org must not contain surrounding whitespace"],
     [["status", ...explicit("eu10", "", "dev")], "--org must not be empty"],
     [["stop", ...explicit("eu10", "org-a", "")], "--space must not be empty"],
+    [["status", "--session-id", "any-session", "--org", ""], "--org must not be empty"],
+    [["stop", "--session-id", "any-session", "--region", "  "], "--region must not be empty"],
   ];
 
   try {
@@ -1305,6 +1316,34 @@ test("The first stop signal decides the exit status of a ready session", async (
 
     expect((await waitForCliExitWithin(started.child, 10_000)).code).toBe(143);
   } finally {
+    if (session !== undefined) {
+      await stopCli(session.child);
+    }
+    await cleanupHome(homeDir);
+  }
+});
+
+test("A stop that cannot delete the session's credential-bearing home exits 70", async () => {
+  expect(existsSync(CLI_PATH)).toBe(true);
+  expect(existsSync(FAKE_CF_PATH)).toBe(true);
+
+  const homeDir = await createIsolatedHome();
+  const homesRoot = join(homeDir, SAPTOOLS_DIR_NAME, "cf-debugger-homes-v2");
+  const env = createFakeEnv(homeDir, { CF_DEBUGGER_FAKE_LOCK_HOME: "1" });
+  let session: StartedSession | undefined;
+
+  try {
+    const port = await findFreeLocalPort();
+    session = await startCli(env, ["start", ...TARGET_ARGS, "--port", port.toString()], 10_000);
+
+    const stop = await runCliCommand(env, ["stop", ...TARGET_ARGS]);
+    expect(stop.code, stop.stderr).toBe(70);
+    expect(stop.stderr).toContain("could not be deleted");
+    await waitForCliExitWithin(session.child, 10_000);
+  } finally {
+    for (const sessionHome of await readdir(homesRoot).catch(() => [])) {
+      await chmod(join(homesRoot, sessionHome, "locked"), 0o700).catch(() => undefined);
+    }
     if (session !== undefined) {
       await stopCli(session.child);
     }

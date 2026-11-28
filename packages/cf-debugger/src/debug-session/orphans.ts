@@ -7,13 +7,17 @@ import {
   CF_DEBUGGER_STATE_FILENAME,
   saptoolsDir,
 } from "../paths.js";
-import { readAndPruneActiveSessions } from "../state.js";
+import { readAndPruneActiveSessions, readSessionSnapshot } from "../state.js";
 import type { StateAccessOptions } from "../state.js";
 import type { ActiveSession } from "../types.js";
 
+import { discoverOrphanHomes } from "./doctor-homes.js";
 import { tryRemoveOwnedSessionCfHome } from "./session-home.js";
 
 const STALE_TEMP_AGE_MS = 24 * 60 * 60 * 1_000;
+// A session writes its record before it creates its home, so an unclaimed home this old cannot
+// belong to a session that is still registering.
+const UNCLAIMED_HOME_GRACE_MS = 10 * 60 * 1_000;
 
 export interface PruneCleanupResult {
   readonly sessions: readonly ActiveSession[];
@@ -46,6 +50,22 @@ async function cleanupStaleStateTemps(): Promise<void> {
   }
 }
 
+// A prune killed between rewriting the state and deleting a home leaves a credential-bearing home
+// that no record claims; a later prune removes it instead of waiting for `doctor --cleanup`.
+async function removeUnclaimedHomes(stateAccess?: StateAccessOptions): Promise<void> {
+  const { candidates } = await discoverOrphanHomes(await readSessionSnapshot(stateAccess));
+  const now = Date.now();
+  for (const candidate of candidates) {
+    if (!candidate.cleanupEligible) {
+      continue;
+    }
+    const mtimeMs = await modifiedAt(candidate.path);
+    if (mtimeMs !== undefined && now - mtimeMs >= UNCLAIMED_HOME_GRACE_MS) {
+      await tryRemoveOwnedSessionCfHome(candidate.sessionId, candidate.path);
+    }
+  }
+}
+
 export async function pruneAndCleanupOrphans(
   stateAccess?: StateAccessOptions,
 ): Promise<PruneCleanupResult> {
@@ -56,6 +76,7 @@ export async function pruneAndCleanupOrphans(
       await tryRemoveOwnedSessionCfHome(removed.sessionId, removed.cfHomeDir);
     }
   }
+  await removeUnclaimedHomes(stateAccess);
   await cleanupStaleStateTemps();
   return result;
 }

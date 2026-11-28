@@ -78,8 +78,8 @@ function synthesizeApiEndpoint(regionKey: string): string {
   return `https://api.cf.${regionKey}.${domain}`;
 }
 
-// The rejected value is echoed for context, but only the parts that cannot carry a credential: a
-// parseable URL keeps its scheme and host, with userinfo, path, query, and fragment replaced.
+const KNOWN_SCHEMES: ReadonlySet<string> = new Set(["ftp:", "http:", "https:", "ws:", "wss:"]);
+
 function parseHierarchicalUrl(raw: string): URL | undefined {
   try {
     const parsed = new URL(raw.trim());
@@ -90,37 +90,37 @@ function parseHierarchicalUrl(raw: string): URL | undefined {
   }
 }
 
-// A value the URL parser rejects (an invalid port, a password containing "?" or "#") keeps only its
-// scheme and its host, read after the last "@"; userinfo and any path, query, or fragment after the
-// host are replaced, because their boundaries cannot be trusted.
-function redactUnparsedEndpoint(raw: string): string {
-  const schemeEnd = raw.indexOf("//");
-  const authorityStart = schemeEnd === -1 ? 0 : schemeEnd + 2;
-  const at = raw.lastIndexOf("@");
-  const hostStart = at >= authorityStart ? at + 1 : authorityStart;
-  const hostLength = raw.slice(hostStart).search(/[/?#]/);
-  const host = hostLength === -1 ? raw.slice(hostStart) : raw.slice(hostStart, hostStart + hostLength);
-  const userinfo = at >= authorityStart ? "<redacted>@" : "";
-  const tail = hostLength === -1 ? "" : "<redacted>";
-  return `${raw.slice(0, authorityStart)}${userinfo}${host}${tail}`;
+function schemeLabel(parsed: URL): string {
+  return KNOWN_SCHEMES.has(parsed.protocol) ? parsed.protocol : "<redacted>:";
 }
 
-function redactEndpointUserinfo(raw: string): string {
+/**
+ * An API endpoint as it may appear in an error, showing only what cannot carry a credential.
+ * Any "@" makes the host boundary untrustworthy (a password may contain "?", "#", "/", or digits
+ * that parse as a port), so only the scheme survives; a value that is not a URL with a host, such
+ * as a pasted token, is not shown at all.
+ */
+export function redactApiEndpoint(raw: string): string {
+  if (raw.trim().length === 0) {
+    return raw;
+  }
   const parsed = parseHierarchicalUrl(raw);
   if (parsed === undefined) {
-    return redactUnparsedEndpoint(raw);
+    return "<redacted>";
   }
-  const userinfo = parsed.username === "" && parsed.password === "" ? "" : "<redacted>@";
+  if (raw.includes("@")) {
+    return `${schemeLabel(parsed)}//<redacted>`;
+  }
   const path = parsed.pathname.length > 1 ? "/<redacted>" : "";
   const query = parsed.search === "" ? "" : "?<redacted>";
   const fragment = parsed.hash === "" ? "" : "#<redacted>";
-  return `${parsed.protocol}//${userinfo}${parsed.host}${path}${query}${fragment}`;
+  return `${schemeLabel(parsed)}//${parsed.host}${path}${query}${fragment}`;
 }
 
 function rejectApiEndpoint(raw: string, reason: string): CfDebuggerError {
   return new CfDebuggerError(
     "UNSAFE_INPUT",
-    `Invalid --api-endpoint ${JSON.stringify(redactEndpointUserinfo(raw))}: ${reason}. ` +
+    `Invalid --api-endpoint ${JSON.stringify(redactApiEndpoint(raw))}: ${reason}. ` +
       "Expected an absolute https URL such as https://api.cf.<region>.hana.ondemand.com.",
   );
 }
@@ -152,9 +152,10 @@ export function validateApiEndpointOverride(raw: unknown): string {
     throw rejectApiEndpoint(raw, "it is not a parseable absolute URL");
   }
   if (parsed.protocol !== "https:") {
-    // A value without a host (such as "user:pw@host") parses its first word as the scheme, so the
-    // scheme is named only when the value really has one.
-    const scheme = parsed.host === "" ? "" : `, not ${parsed.protocol.replace(":", "")}`;
+    // A value without a host (such as "user:pw@host") parses its first word as the scheme, so only
+    // a well-known scheme of a URL with a host is named.
+    const known = parsed.host !== "" && KNOWN_SCHEMES.has(parsed.protocol);
+    const scheme = known ? `, not ${parsed.protocol.replace(":", "")}` : "";
     throw rejectApiEndpoint(
       raw,
       `the scheme must be https${scheme} (credentials are sent to this endpoint)`,

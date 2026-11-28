@@ -233,7 +233,9 @@ token retain the compatible PID-only check. A ready record is healthy only when
 the complete listener-owner set contains its recorded tunnel PID. Ownership
 that cannot be inspected remains explicit rather than being guessed. Like
 `start`, `list` and `status` remove the owned, credential-bearing `CF_HOME` of
-each record they prune, and state and lock temp files older than a day.
+each record they prune, any owned `CF_HOME` that no record from any host claims
+once it is ten minutes old (left by an interrupted prune), and state and lock
+temp files older than a day.
 
 `status` prints `null` only when no exact session matches. Ambiguity is a coded
 `SESSION_AMBIGUOUS` failure; refine with session ID, API endpoint, or Node PID.
@@ -379,8 +381,10 @@ editing the v2 JSON by hand.
 Credentials are passed to `cf auth` as `CF_USERNAME` and `CF_PASSWORD` in the
 child environment, never argv. Every other `cf` child, including the
 long-lived tunnel, starts without `SAP_EMAIL`, `SAP_PASSWORD`, `CF_USERNAME`,
-and `CF_PASSWORD` in its environment. A rejected `--api-endpoint` is echoed with
-only its scheme and host, so embedded credentials or tokens never reach the error. CF command and tunnel diagnostics are bounded
+and `CF_PASSWORD` in its environment. An `--api-endpoint` shown in an error keeps
+at most its scheme and host. A value containing `@`, or one that does not parse as
+a URL with a host, is not shown, so embedded credentials or tokens never reach the
+error. CF command and tunnel diagnostics are bounded
 and redact sensitive values before they reach errors or verbose output.
 `CF_COLOR=false` is forced so ANSI escapes cannot corrupt output parsing.
 
@@ -427,7 +431,7 @@ domain code; it is never converted into success.
 | --- | --- |
 | `0` | Clean completion |
 | `1` | Coded operational/startup error, including `STARTUP_TIMEOUT` |
-| `70` | Tunnel or lifecycle cleanup failed; ownership state or a credential-bearing home may remain, even when a signal started the stop. The startup error is printed first, then each cleanup step that did not finish |
+| `70` | Tunnel or lifecycle cleanup failed; ownership state or a credential-bearing home may remain, even when a signal started the stop, or after a `stop` that removed the record but not the home. The startup error is printed first, then each cleanup step that did not finish |
 | SSH child's nonzero code | An unexpected numeric SSH exit is preserved, for example `255` |
 | `128 + signal` | Tunnel child died from a signal, for example `137` for `SIGKILL` |
 | `129`, `130`, `143` | Stopped by `SIGHUP` (terminal closed), `SIGINT`, or `SIGTERM` after an orderly stop |

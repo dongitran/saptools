@@ -71,6 +71,7 @@ vi.mock("../../src/cf.js", () => ({
 }));
 
 vi.mock("../../src/paths.js", () => ({
+  CF_DEBUGGER_HOMES_DIRNAME: "cf-debugger-homes-v2",
   CF_DEBUGGER_LOCK_FILENAME: "cf-debugger-state-v2.lock",
   CF_DEBUGGER_STATE_FILENAME: "cf-debugger-state-v2.json",
   isOwnedSessionCfHomeDir: (sessionId: string, candidate: string): boolean =>
@@ -2335,8 +2336,8 @@ describe("session readers", () => {
 
     await expect(listSessions()).resolves.toEqual([session]);
 
+    // The full snapshot is read only to tell claimed CF homes from orphans, never to answer.
     expect(mocks.readAndPruneActiveSessions).toHaveBeenCalledTimes(1);
-    expect(mocks.readSessionSnapshot).not.toHaveBeenCalled();
   });
 
   it("gets a session through the same pruned state view as list", async () => {
@@ -2345,7 +2346,6 @@ describe("session readers", () => {
     await expect(getSession(key)).resolves.toEqual(session);
 
     expect(mocks.readAndPruneActiveSessions).toHaveBeenCalledTimes(1);
-    expect(mocks.readSessionSnapshot).not.toHaveBeenCalled();
   });
 
   it.each(["list", "status"] as const)(

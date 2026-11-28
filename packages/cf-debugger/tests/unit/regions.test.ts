@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import { regionKeyFromSapApiEndpoint } from "../../src/cloud-foundry/commands.js";
 import {
   listKnownRegionKeys,
+  redactApiEndpoint,
   resolveApiEndpoint,
   validateApiEndpointOverride,
 } from "../../src/regions.js";
@@ -160,6 +161,11 @@ describe("resolveApiEndpoint", () => {
     ["scheme-less userinfo", "user:s3cret-value@api.example.com"],
     ["a query behind an invalid port", "https://api.cf.eu10.hana.ondemand.com:99999?token=s3cret-value"],
     ["a path behind an invalid port", "https://api.example.com:99999/token/s3cret-value"],
+    ["an @ in the query behind an invalid port", "https://api.example.com:99999/?user=me@corp.example&token=s3cret-value"],
+    ["an @ in the fragment behind an invalid port", "https://api.example.com:99999#frag@s3cret-value"],
+    ["a password whose digits parse as a port", "https://alice:1234?s3cret-value@api.example.com"],
+    ["a bare token", "s3cret-value"],
+    ["a scheme-less password", "alice:s3cret-value"],
   ])("never echoes embedded credentials when rejecting %s", (_name, endpoint) => {
     let message = "";
     try {
@@ -170,6 +176,21 @@ describe("resolveApiEndpoint", () => {
     expect(message).toContain("Invalid --api-endpoint");
     expect(message).not.toContain("s3cret-value");
     expect(message).not.toContain("user:");
+  });
+
+  it.each([
+    ["https://api.cf.eu10.hana.ondemand.com", "https://api.cf.eu10.hana.ondemand.com"],
+    ["http://plaintext.example", "http://plaintext.example"],
+    ["https://h.example/x?y=1#z", "https://h.example/<redacted>?<redacted>#<redacted>"],
+    ["https://u:p@h.example", "https://<redacted>"],
+    ["https://alice:1234?p@h.example", "https://<redacted>"],
+    ["https://h.example:99999?token=t", "<redacted>"],
+    ["user:pw@host.example", "<redacted>"],
+    ["not-a-url", "<redacted>"],
+    ["secret://h.example", "<redacted>://h.example"],
+    ["", ""],
+  ])("describes %j for errors as %j", (endpoint, described) => {
+    expect(redactApiEndpoint(endpoint)).toBe(described);
   });
 
   it("accepts a private HTTPS API endpoint without host allowlisting", () => {
