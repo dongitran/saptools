@@ -133,7 +133,10 @@ export interface CdpEvalResult {
 
 export interface CdpProperty {
   name?: unknown;
-  value?: { type?: unknown; value?: unknown; description?: unknown; objectId?: unknown };
+  value?: { type?: unknown; subtype?: unknown; value?: unknown; description?: unknown; objectId?: unknown };
+  /** Present on accessor properties, which have no `value`. */
+  get?: unknown;
+  set?: unknown;
 }
 
 export interface ScriptParsedParams {

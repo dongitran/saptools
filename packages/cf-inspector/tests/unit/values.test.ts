@@ -88,8 +88,8 @@ describe("toStructuredValue scalar branches", () => {
 });
 
 describe("toStructuredValue collection branches", () => {
-  it("returns a dense array when all children look numeric (and length is ignored)", () => {
-    const arr = variable("arr", "[1,2,3]", "object", [
+  it("returns a dense array for an array (and length is ignored)", () => {
+    const arr = variable("arr", "Array(3)", "object", [
       variable("0", "1", "number"),
       variable("1", "2", "number"),
       variable("2", "3", "number"),
@@ -99,10 +99,43 @@ describe("toStructuredValue collection branches", () => {
   });
 
   it("fills sparse holes with null when indexes skip entries", () => {
-    const sparse = variable("arr", "[, 'b']", "object", [
+    const sparse = variable("arr", "Array(2)", "object", [
       variable("1", '"b"', "string"),
     ]);
     expect(toStructuredValue(sparse)).toEqual([null, "b"]);
+  });
+
+  it("keeps an object keyed by numbers as an object", () => {
+    const byId = variable("byId", "Object", "object", [
+      variable("50000000", '"order"', "string"),
+      variable("50000001", '"invoice"', "string"),
+    ]);
+    expect(toStructuredValue(byId)).toEqual({ 50000000: "order", 50000001: "invoice" });
+  });
+
+  it("keeps a very sparse array as an object instead of allocating every hole", () => {
+    const sparse = variable("sparse", "Array(50000001)", "object", [
+      variable("50000000", '"last"', "string"),
+      variable("length", "50000001", "number"),
+    ]);
+    expect(toStructuredValue(sparse)).toEqual({ 50000000: "last", length: 50000001 });
+  });
+
+  it("keeps the named properties of an array, such as those of a match result", () => {
+    const match = variable("match", "Array(1)", "object", [
+      variable("0", '"b"', "string"),
+      variable("index", "1", "number"),
+      variable("length", "1", "number"),
+    ]);
+    expect(toStructuredValue(match)).toEqual({ 0: "b", index: 1, length: 1 });
+  });
+
+  it("renders typed arrays and buffers as arrays", () => {
+    const bytes = variable("bytes", "Uint8Array(2)", "object", [
+      variable("0", "7", "number"),
+      variable("1", "9", "number"),
+    ]);
+    expect(toStructuredValue(bytes)).toEqual([7, 9]);
   });
 
   it("rejects leading-zero indexes so '01' stays a string key", () => {
@@ -137,7 +170,7 @@ describe("toStructuredValue collection branches", () => {
         variable("id", "7", "number"),
         variable("name", '"alice"', "string"),
       ]),
-      variable("ids", "[1,2]", "object", [
+      variable("ids", "Array(2)", "object", [
         variable("0", "1", "number"),
         variable("1", "2", "number"),
         variable("length", "2", "number"),

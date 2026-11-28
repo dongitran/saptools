@@ -15,6 +15,8 @@ export interface EvaluateOnFrameOptions {
 export interface GetPropertiesOptions {
   /** Ask V8 for a preview of every property value (default: true). */
   readonly generatePreview?: boolean;
+  /** Leave out indexed properties, such as array elements (default: false). */
+  readonly nonIndexedPropertiesOnly?: boolean;
 }
 
 export interface StepIntoOptions {
@@ -158,6 +160,7 @@ export async function getProperties(
     ownProperties: true,
     accessorPropertiesOnly: false,
     generatePreview: options.generatePreview ?? true,
+    ...(options.nonIndexedPropertiesOnly === true ? { nonIndexedPropertiesOnly: true } : {}),
   });
   if (!Array.isArray(result.result)) {
     return [];

@@ -13,6 +13,7 @@ import type { LimitedValue } from "./values.js";
 
 interface CdpExceptionData {
   readonly type?: unknown;
+  readonly subtype?: unknown;
   readonly description?: unknown;
   readonly value?: unknown;
   readonly objectId?: unknown;
@@ -108,6 +109,13 @@ export async function captureException(
   }
   if (typeof candidate.value === "number" || typeof candidate.value === "boolean") {
     return buildResult(type, description, String(candidate.value), maxValueLength);
+  }
+  // `throw null` and `throw undefined` carry no object and no description.
+  if (candidate.subtype === "null" || candidate.value === null) {
+    return buildResult(type, description, "null", maxValueLength);
+  }
+  if (type === "undefined") {
+    return buildResult(type, description, "undefined", maxValueLength);
   }
   const objectId = asString(candidate.objectId);
   if (objectId === undefined) {

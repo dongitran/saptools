@@ -112,6 +112,9 @@ export function evalResultToCaptured(
   if ((type === "number" || type === "boolean" || type === "bigint") && isPrimitive(inner.value)) {
     return buildCaptured(formatPrimitive(inner.value));
   }
+  if (inner.subtype === "null" || inner.value === null) {
+    return buildCaptured("null");
+  }
   if (typeof inner.description === "string") {
     return buildCaptured(inner.description);
   }

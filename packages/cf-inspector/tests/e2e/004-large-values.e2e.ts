@@ -1,0 +1,61 @@
+import { readFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { expect, test } from "@playwright/test";
+
+import type { SnapshotResult } from "../../src/types.js";
+
+import { ensureCliBuilt, runCli, spawnFixture } from "./helpers.js";
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const FIXTURE = resolve(HERE, "fixtures", "005-large-values.mjs");
+const LINE = readFileSync(FIXTURE, "utf8")
+  .split("\n")
+  .findIndex((line) => line.includes("cf-inspector-large-values")) + 1;
+const AT = `fixtures/005-large-values.mjs:${LINE.toString()}`;
+
+function captureOf(result: SnapshotResult, expression: string): SnapshotResult["captures"][number] {
+  const capture = result.captures.find((candidate) => candidate.expression === expression);
+  if (capture === undefined) {
+    throw new Error(`No capture for ${expression}`);
+  }
+  return capture;
+}
+
+test("snapshot captures huge, sparse, and numerically keyed values without reading them in full", async () => {
+  ensureCliBuilt();
+  const fixture = await spawnFixture({ fixturePath: FIXTURE, readyText: "large-values ready" });
+  try {
+    const started = Date.now();
+    const result = await runCli([
+      "snapshot",
+      "--port", fixture.port.toString(),
+      "--bp", AT,
+      "--capture", "rows, sparse, byId, small, holder",
+      "--timeout", "20",
+      "--quiet",
+    ], 60_000);
+    expect(result.exitCode, `stderr: ${result.stderr}`).toBe(0);
+    expect(Date.now() - started).toBeLessThan(20_000);
+    expect(result.stdout.length).toBeLessThan(100_000);
+    const snapshot = JSON.parse(result.stdout) as SnapshotResult;
+    expect(snapshot.pausedDurationMs ?? Number.POSITIVE_INFINITY).toBeLessThan(5_000);
+
+    const rows = JSON.parse(captureOf(snapshot, "rows").value ?? "null") as unknown;
+    expect(Array.isArray(rows)).toBe(true);
+    expect((rows as readonly unknown[]).slice(0, 2)).toEqual([{ index: 0 }, { index: 1 }]);
+    expect(captureOf(snapshot, "rows").omittedCount).toBeGreaterThan(999_000);
+
+    expect(captureOf(snapshot, "sparse").value?.length ?? 0).toBeLessThan(1_000);
+    expect(JSON.parse(captureOf(snapshot, "byId").value ?? "null")).toEqual({
+      50000000: "order",
+      50000001: "invoice",
+    });
+    expect(JSON.parse(captureOf(snapshot, "small").value ?? "null")).toEqual([1, 2, 3]);
+    const holder = JSON.parse(captureOf(snapshot, "holder").value ?? "null") as Record<string, unknown>;
+    expect(Object.keys(holder)).toEqual(["rows", "sparse", "byId", "small"]);
+  } finally {
+    await fixture.close();
+  }
+});

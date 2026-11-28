@@ -1,0 +1,153 @@
+import { describe, expect, it } from "vitest";
+
+import type { InspectorSession } from "../../src/inspector/index.js";
+import { internalsForTesting } from "../../src/snapshot/capture.js";
+import { captureException } from "../../src/snapshot/exception.js";
+import { withSerializedObjectCapture } from "../../src/snapshot/objects.js";
+import { captureProperties, LARGE_ARRAY_LENGTH } from "../../src/snapshot/properties.js";
+import type { PauseEvent } from "../../src/types.js";
+
+const { describeProperty, evalResultToCaptured } = internalsForTesting;
+
+interface RecordedCall {
+  readonly method: string;
+  readonly params: Record<string, unknown>;
+}
+
+type Responder = (method: string, params: Record<string, unknown>) => unknown;
+
+function sessionAnswering(respond: Responder): { readonly session: InspectorSession; readonly calls: RecordedCall[] } {
+  const calls: RecordedCall[] = [];
+  const session = {
+    client: {
+      send: async (method: string, params: Record<string, unknown> = {}): Promise<unknown> => {
+        calls.push({ method, params });
+        return await Promise.resolve(respond(method, params));
+      },
+    },
+  } as unknown as InspectorSession;
+  return { session, calls };
+}
+
+function element(index: number): unknown {
+  return { name: index.toString(), value: { type: "number", value: index * 10 } };
+}
+
+/**
+ * A V8 stand-in holding one array of `length` elements under objectId "big".
+ * Reading it without `nonIndexedPropertiesOnly` fails the test: that answer
+ * would hold one property per element.
+ */
+function bigArraySession(length: number): ReturnType<typeof sessionAnswering> {
+  return sessionAnswering((method, params) => {
+    if (method === "Runtime.getProperties" && params["objectId"] === "big") {
+      if (params["nonIndexedPropertiesOnly"] !== true) {
+        throw new Error("the whole array was read");
+      }
+      return { result: [{ name: "length", value: { type: "number", value: length } }] };
+    }
+    if (method === "Runtime.callFunctionOn" && params["objectId"] === "big") {
+      const count = (params["arguments"] as readonly { readonly value: number }[])[0]?.value ?? 0;
+      return { result: { type: "object", subtype: "array", description: `Array(${count.toString()})`, objectId: "head" } };
+    }
+    if (method === "Runtime.getProperties" && params["objectId"] === "head") {
+      return { result: [element(0), element(1), element(2), { name: "length", value: { type: "number", value: 3 } }] };
+    }
+    if (method === "Runtime.getProperties" && params["objectId"] === "holder") {
+      return {
+        result: [{
+          name: "rows",
+          value: { type: "object", subtype: "array", description: `Array(${length.toString()})`, objectId: "big" },
+        }],
+      };
+    }
+    return { result: [] };
+  });
+}
+
+describe("values that used to render wrongly", () => {
+  it("renders null as null for properties and for captures", () => {
+    expect(describeProperty({ name: "n", value: { type: "object", subtype: "null", value: null } }))
+      .toEqual({ value: "null", type: "object" });
+    expect(evalResultToCaptured("nothing", { result: { type: "object", subtype: "null", value: null } }))
+      .toEqual({ expression: "nothing", value: "null", type: "object" });
+  });
+
+  it("names accessor properties instead of calling them undefined", () => {
+    const fn = { type: "function", description: "get total() {}" };
+    const missing = { type: "undefined" };
+    expect(describeProperty({ name: "a", get: fn, set: missing }).value).toBe("[getter]");
+    expect(describeProperty({ name: "b", get: missing, set: fn }).value).toBe("[setter]");
+    expect(describeProperty({ name: "c", get: fn, set: fn }).value).toBe("[getter/setter]");
+    expect(describeProperty({ name: "d" }).value).toBe("undefined");
+  });
+
+  it("reports thrown null and undefined values", async () => {
+    const { session } = sessionAnswering(() => ({ result: [] }));
+    const pause = (data: unknown): PauseEvent => ({ reason: "exception", hitBreakpoints: [], callFrames: [], data });
+    expect(await captureException(session, pause({ type: "object", subtype: "null", value: null }), 1_000))
+      .toMatchObject({ value: "null" });
+    expect(await captureException(session, pause({ type: "undefined" }), 1_000))
+      .toMatchObject({ value: "undefined" });
+  });
+
+  it("renders a top-level array as an array and a RegExp by its source", async () => {
+    const { session } = sessionAnswering((method, params) => {
+      if (method === "Runtime.getProperties" && params["objectId"] === "list") {
+        return { result: [element(0), element(1), { name: "length", value: { type: "number", value: 2 } }] };
+      }
+      if (method === "Runtime.getProperties" && params["objectId"] === "pattern") {
+        return { result: [{ name: "lastIndex", value: { type: "number", value: 0 } }] };
+      }
+      return { result: [] };
+    });
+    const list = { result: { type: "object", subtype: "array", description: "Array(2)", objectId: "list" } };
+    expect(await withSerializedObjectCapture(session, "list", list, evalResultToCaptured("list", list), 1_000))
+      .toMatchObject({ value: "[0,10]" });
+    const pattern = { result: { type: "object", subtype: "regexp", description: "/a+b/g", objectId: "pattern" } };
+    expect(await withSerializedObjectCapture(session, "pattern", pattern, evalResultToCaptured("pattern", pattern), 1_000))
+      .toMatchObject({ value: "/a+b/g" });
+  });
+});
+
+describe("capturing large arrays", () => {
+  it("reads only the shown elements of an array longer than the large-array limit", async () => {
+    const length = 1_000_000;
+    const { session, calls } = bigArraySession(length);
+    const captured = await captureProperties(session, "big", 3, 1, 1_000, length);
+    expect(captured.variables.map((variable) => variable.name)).toEqual(["0", "1", "2"]);
+    expect(captured.omittedCount).toBe(length + 1 - 3);
+    const slice = calls.find((call) => call.method === "Runtime.callFunctionOn");
+    expect(slice?.params["arguments"]).toEqual([{ value: 3 }]);
+    expect(slice?.params["throwOnSideEffect"]).toBe(true);
+  });
+
+  it("reads an array at the limit in full, as before", async () => {
+    const { session, calls } = sessionAnswering(() => ({ result: [element(0)] }));
+    await captureProperties(session, "small", 3, 1, 1_000, LARGE_ARRAY_LENGTH);
+    expect(calls.map((call) => call.method)).toEqual(["Runtime.getProperties"]);
+    expect(calls[0]?.params["nonIndexedPropertiesOnly"]).toBeUndefined();
+  });
+
+  it("counts the elements of a large array at the depth limit without reading them", async () => {
+    const length = 5_000;
+    const { session } = bigArraySession(length);
+    const captured = await captureProperties(session, "holder", 8, 0, 1_000);
+    expect(captured.variables[0]).toMatchObject({ name: "rows", value: "Array(5000)", omittedCount: length + 1 });
+  });
+
+  it("still shows what it can when the slice of a large array is refused", async () => {
+    const { session } = sessionAnswering((method, params) => {
+      if (method === "Runtime.callFunctionOn") {
+        throw new Error("EvalError: Possible side-effect in debug-evaluate");
+      }
+      if (method === "Runtime.getProperties" && params["nonIndexedPropertiesOnly"] === true) {
+        return { result: [{ name: "length", value: { type: "number", value: 2_000 } }] };
+      }
+      throw new Error("the whole array was read");
+    });
+    const captured = await captureProperties(session, "big", 3, 1, 1_000, 2_000);
+    expect(captured.variables.map((variable) => variable.name)).toEqual(["length"]);
+    expect(captured.omittedCount).toBe(2_000);
+  });
+});
