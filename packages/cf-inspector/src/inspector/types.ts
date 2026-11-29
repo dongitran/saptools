@@ -23,6 +23,13 @@ export interface DebuggerState {
   currentPause?: PauseEvent;
   lastResumedAtMs?: number;
   paused?: boolean;
+  /**
+   * Set on a worker's session once the worker's own default context is
+   * destroyed, which is the worker ending. Node reports it before it answers
+   * the worker's pending requests with errors and before it reports the
+   * worker detached.
+   */
+  isolateEnded?: boolean;
 }
 
 export interface InspectorSession {

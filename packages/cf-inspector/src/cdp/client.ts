@@ -156,6 +156,10 @@ export class CdpClient {
     transport.on("message", this.handleMessage);
     transport.on("close", this.handleClose);
     transport.on("error", this.handleError);
+    // A worker transport can close while its client is still being created.
+    if (transport.readyState !== 1) {
+      this.markClosed(new CfInspectorError("INSPECTOR_CONNECTION_FAILED", "Inspector connection closed"));
+    }
   }
 
   public static async connect(options: CdpClientOptions): Promise<CdpClient> {
@@ -350,6 +354,14 @@ export class CdpClient {
     return this.closed;
   }
 
+  /** The error that requests fail with once the connection has closed. */
+  public get closedReason(): Error | undefined {
+    if (!this.closed) {
+      return undefined;
+    }
+    return this.closeReason ?? new CfInspectorError("INSPECTOR_CONNECTION_FAILED", "Connection closed");
+  }
+
   /** Removes a request from the pending set, with its timer and progress listeners. */
   private takePending(id: number): PendingRequest | undefined {
     const pending = this.pending.get(id);
@@ -514,7 +526,11 @@ class NodeWorkerTransport implements CdpTransport {
     if (this.readyState !== 1) {
       return;
     }
-    this.emitter.emit("error", error);
+    // Nobody listens yet while the client is being created, and an "error"
+    // event without a listener would be thrown as an uncaught exception.
+    if (this.emitter.listenerCount("error") > 0) {
+      this.emitter.emit("error", error);
+    }
     this.finishClose();
   }
 
@@ -552,10 +568,20 @@ export async function createNodeWorkerClient(
   sessionId: string,
   requestTimeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
 ): Promise<CdpClient> {
+  const closed = parent.closedReason;
+  if (closed !== undefined) {
+    throw closed;
+  }
   const transport = new NodeWorkerTransport(parent, sessionId);
-  return await CdpClient.connect({
+  const client = await CdpClient.connect({
     url: `node-worker://${sessionId}`,
     transportFactory: (): Promise<CdpTransport> => Promise.resolve(transport),
     requestTimeoutMs,
   });
+  // The parent closed while the client was created, such as when the target exits.
+  const parentClosed = parent.closedReason;
+  if (client.isClosed && parentClosed !== undefined) {
+    throw parentClosed;
+  }
+  return client;
 }

@@ -13,6 +13,7 @@ import {
 } from "../../inspector/index.js";
 import type { SessionBreakpointOutcome } from "../../inspector/index.js";
 import type { InspectorSession, InspectorSessionGroup } from "../../inspector/types.js";
+import { endedOnItsOwn } from "../../inspector/workerEnd.js";
 import { parseBreakpointSpec } from "../../pathMapper.js";
 import { captureSnapshot } from "../../snapshot/capture.js";
 import { DEFAULT_STREAM_MAX_VALUE_LENGTH } from "../../snapshot/values.js";
@@ -231,6 +232,11 @@ async function runWatchGroup(
         throw error;
       }
       const event = await captureWatchEvent(hit.session, command, hit.pause, emitted + 1, opts);
+      if (endedOnItsOwn(hit.session, group)) {
+        // Its captures failed part way, and there is nothing left to resume.
+        warnOnEndedWorkerHit(hit.session);
+        continue;
+      }
       emitted += 1;
       writeWatchEvent({ ...event, isolate: hit.session.isolate ?? { kind: "main" } }, opts.json);
       const stopAfterEvent = stopReasonAfterEvent(command, emitted, signal, deadline);
@@ -239,7 +245,7 @@ async function runWatchGroup(
         // pause the target again before cleanup runs.
         void fanout.disarm();
       }
-      if (!await resumeOrConfirmRunning(hit.session)) {
+      if (!await resumeOrConfirmRunning(hit.session) && !endedOnItsOwn(hit.session, group)) {
         warnOnFailedResume(hit.session);
         stoppedReason = "transport-closed";
         break;
@@ -572,6 +578,13 @@ function isConnectionGone(error: unknown, group: InspectorSessionGroup): boolean
     group.list().every((session) => session.client.isClosed);
 }
 
+function warnOnEndedWorkerHit(session: InspectorSession): void {
+  const workerId = session.isolate?.kind === "worker" ? session.isolate.workerId : "?";
+  process.stderr.write(
+    `[cf-inspector] notice: worker ${workerId} ended while its hit was being captured; the hit was skipped.\n`,
+  );
+}
+
 /**
  * A resume fails on its own only on an open connection; once the connection
  * has closed, such as when the target exits, the trailer's "transport-closed"
@@ -606,6 +619,7 @@ export const internalsForTesting = {
   remainingForLoop,
   parseSetupEvals,
   prepareWatchCommand,
+  runWatchGroup,
   runWatchLoop,
   stopReasonAfterEvent,
   writeJson,

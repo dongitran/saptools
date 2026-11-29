@@ -59,6 +59,27 @@ test("eval stops at once on SIGINT while the expression is still running", async
   }
 });
 
+test("eval lets the target exit at once when the expression makes it exit", async () => {
+  ensureCliBuilt();
+  const fixture = await spawnFixture();
+  const fixtureExited = new Promise<void>((resolveExit) => {
+    fixture.child.once("exit", () => {
+      resolveExit();
+    });
+  });
+  try {
+    const started = Date.now();
+    // Before, the target waited for this client until the 60 s request timeout.
+    const result = await runCli(["eval", "--port", fixture.port.toString(), "--expr", "process.exit(0)"], 20_000);
+    await fixtureExited;
+    expect(Date.now() - started).toBeLessThan(10_000);
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr).toContain("Error [INSPECTOR_CONNECTION_FAILED]: The target process is exiting");
+  } finally {
+    await fixture.close();
+  }
+});
+
 test("eval warns before running a mutation-capable expression", async () => {
   ensureCliBuilt();
   const fixture = await spawnFixture();

@@ -413,6 +413,36 @@ describe("CdpClient", () => {
     parent.dispose();
   });
 
+  it("refuses a worker client on a parent connection that has closed, without an uncaught error", async () => {
+    const { client: parent } = await connect();
+    parent.dispose(new CfInspectorError("INSPECTOR_CONNECTION_FAILED", "The target process is exiting"));
+    const uncaught = vi.fn();
+    process.on("uncaughtException", uncaught);
+    try {
+      await expect(createNodeWorkerClient(parent, "worker-session-1")).rejects.toThrow("The target process is exiting");
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(uncaught).not.toHaveBeenCalled();
+    } finally {
+      process.off("uncaughtException", uncaught);
+    }
+  });
+
+  it("closes a worker client whose parent closes before the client is listening", async () => {
+    const { client: parent, transport } = await connect();
+    const pending = createNodeWorkerClient(parent, "worker-session-1");
+    // The parent closes while the worker client is still being created.
+    transport.emit("close");
+    const worker = await pending.catch(() => undefined);
+    expect(worker === undefined || worker.isClosed).toBe(true);
+  });
+
+  it("fails a worker client whose parent closes while it is created with the parent's reason", async () => {
+    const { client: parent } = await connect();
+    const pending = createNodeWorkerClient(parent, "worker-session-1");
+    parent.dispose(new CfInspectorError("INSPECTOR_CONNECTION_FAILED", "The target process is exiting"));
+    await expect(pending).rejects.toThrow("The target process is exiting");
+  });
+
   it("closes only the matching nested client when a worker detaches", async () => {
     const { client: parent, transport } = await connect();
     const first = await createNodeWorkerClient(parent, "worker-session-1");
@@ -594,6 +624,83 @@ describe("CdpClient progress events", () => {
     transport.receive({ method: "Runtime.executionContextDestroyed", params: { executionContextId: 1 } });
     transport.receive({ method: "Runtime.executionContextDestroyed", params: { executionContextId: 1 } });
     expect(onTargetExit).toHaveBeenCalledTimes(1);
+    expect(client.isClosed).toBe(false);
+    client.dispose();
+  });
+
+  it("bounds the scripts V8 keeps, and keeps scripts without a URL out of the session", async () => {
+    const { client, transport } = await connect();
+    const target = {
+      description: "node.js instance",
+      id: "target-1",
+      type: "node",
+      title: "fixture",
+      url: "file:///app.js",
+      webSocketDebuggerUrl: "ws://test",
+    };
+    const setup = sessionInternals.initSession(client, target, { kind: "main" });
+    const sent = transport.sent.map((raw) => JSON.parse(raw) as { id: number; method: string; params: Record<string, unknown> });
+    // Every breakpoint condition run is a new script; V8 keeps them all without a cap.
+    expect(sent.find((message) => message.method === "Debugger.enable")?.params["maxScriptsCacheSize"]).toBeGreaterThan(0);
+    for (const message of sent) {
+      transport.receive({ id: message.id, result: {} });
+    }
+    const session = await setup;
+    transport.receive({ method: "Debugger.scriptParsed", params: { scriptId: "1", url: "file:///app/a.js" } });
+    transport.receive({ method: "Debugger.scriptParsed", params: { scriptId: "2", url: "" } });
+    expect([...session.scripts.keys()]).toEqual(["1"]);
+    client.dispose();
+  });
+
+  it("forgets a buffered pause once the isolate has resumed", async () => {
+    const { client, transport } = await connect();
+    const target = {
+      description: "node.js instance",
+      id: "target-1",
+      type: "node",
+      title: "fixture",
+      url: "file:///app.js",
+      webSocketDebuggerUrl: "ws://test",
+    };
+    const setup = sessionInternals.initSession(client, target, { kind: "main" });
+    for (const raw of transport.sent) {
+      transport.receive({ id: (JSON.parse(raw) as { id: number }).id, result: {} });
+    }
+    const session = await setup;
+    const paused = { reason: "other", hitBreakpoints: ["bp-1"], callFrames: [] };
+    // A pause that lost a race is resumed by the race; the next wait must not
+    // return it, since its call frames are gone.
+    transport.receive({ method: "Debugger.paused", params: paused });
+    transport.receive({ method: "Debugger.resumed", params: {} });
+    expect(session.pauseBuffer).toEqual([]);
+    transport.receive({ method: "Debugger.paused", params: paused });
+    expect(session.pauseBuffer).toHaveLength(1);
+    client.dispose();
+  });
+
+  it("marks a worker ended once its own default context is destroyed", async () => {
+    const { client, transport } = await connect();
+    const target = {
+      description: "Node worker sub-session",
+      id: "1",
+      title: "pool",
+      type: "worker",
+      url: "file:///pool.js",
+      webSocketDebuggerUrl: "node-worker://w1",
+    };
+    const setup = sessionInternals.initSession(client, target, { kind: "worker", workerId: "1" });
+    transport.receive({ method: "Runtime.executionContextCreated", params: { context: { id: 1, auxData: { isDefault: true } } } });
+    transport.receive({ method: "Runtime.executionContextCreated", params: { context: { id: 2, auxData: { isDefault: false } } } });
+    for (const raw of transport.sent) {
+      transport.receive({ id: (JSON.parse(raw) as { id: number }).id, result: {} });
+    }
+    const session = await setup;
+    // A vm context of the worker is not the worker.
+    transport.receive({ method: "Runtime.executionContextDestroyed", params: { executionContextId: 2 } });
+    expect(session.debuggerState.isolateEnded).toBeUndefined();
+    transport.receive({ method: "Runtime.executionContextDestroyed", params: { executionContextId: 1 } });
+    expect(session.debuggerState.isolateEnded).toBe(true);
+    // Only the main isolate's end closes the connection.
     expect(client.isClosed).toBe(false);
     client.dispose();
   });
