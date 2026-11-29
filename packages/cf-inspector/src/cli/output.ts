@@ -9,6 +9,8 @@ import type {
   WatchEvent,
 } from "../types.js";
 
+import { checkOutputBacklog } from "./signals.js";
+
 interface TruncationSummary {
   readonly truncated?: true;
   readonly originalLength?: number;
@@ -109,6 +111,11 @@ function appendExceptionLines(lines: string[], exception: ExceptionSnapshot): vo
 }
 
 export function writeLogEvent(event: LogpointEvent, json: boolean): void {
+  writeLogEventText(event, json);
+  checkOutputBacklog();
+}
+
+function writeLogEventText(event: LogpointEvent, json: boolean): void {
   if (json) {
     process.stdout.write(`${JSON.stringify(event)}\n`);
     return;
@@ -122,6 +129,11 @@ export function writeLogEvent(event: LogpointEvent, json: boolean): void {
 }
 
 export function writeWatchEvent(event: WatchEvent, json: boolean): void {
+  writeWatchEventText(event, json);
+  checkOutputBacklog();
+}
+
+function writeWatchEventText(event: WatchEvent, json: boolean): void {
   if (json) {
     process.stdout.write(`${JSON.stringify(event)}\n`);
     return;

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import type { InspectorSession } from "../../src/inspector/index.js";
-import { internalsForTesting } from "../../src/snapshot/capture.js";
+import { captureSnapshot, internalsForTesting, wasTerminated } from "../../src/snapshot/capture.js";
 import { evaluateCapture } from "../../src/snapshot/evaluation.js";
 import { captureException } from "../../src/snapshot/exception.js";
 import { withSerializedObjectCapture } from "../../src/snapshot/objects.js";
@@ -149,6 +149,74 @@ describe("capture expressions", () => {
     await evaluateCapture(session, "frame-1", "user.id", { maxValueLength: 100, throwOnSideEffect: true });
     const sent = calls.map((call) => call.params["expression"]);
     expect(sent).toEqual(["(\n{ a: m, b: s } // both\n)", "user.id"]);
+  });
+});
+
+describe("boxed values and other special values in captures", () => {
+  /** V8's view of `new Number(3)`, `new String("str")`, a Promise with a property, and `-0`. */
+  function boxedSession(): ReturnType<typeof sessionAnswering> {
+    return sessionAnswering((method, params) => {
+      if (method === "Debugger.evaluateOnCallFrame") {
+        return { result: { type: "object", className: "Number", description: "Number", objectId: "n" } };
+      }
+      if (method !== "Runtime.getProperties") {
+        return { result: [] };
+      }
+      const primitive = (value: unknown): unknown => ({ result: [], internalProperties: [{ name: "[[PrimitiveValue]]", value }] });
+      switch (params["objectId"]) {
+        case "holder": {
+          return {
+            result: [
+              { name: "n", value: { type: "object", className: "Number", description: "Number", objectId: "n" } },
+              { name: "s", value: { type: "object", className: "String", description: "String", objectId: "s" } },
+              { name: "p", value: { type: "object", subtype: "promise", className: "Promise", description: "Promise", objectId: "p" } },
+              { name: "z", value: { type: "number", unserializableValue: "-0", description: "-0" } },
+            ],
+          };
+        }
+        case "n": {
+          return primitive({ type: "number", value: 3, description: "3" });
+        }
+        case "s": {
+          // Read without its indexed properties, one per character.
+          return params["nonIndexedPropertiesOnly"] === true
+            ? primitive({ type: "string", value: "str" })
+            : { result: [{ name: "0", value: { type: "string", value: "s" } }] };
+        }
+        default: {
+          return { result: [{ name: "tag", value: { type: "string", value: "t" } }] };
+        }
+      }
+    });
+  }
+
+  it("writes a Number, String, or other boxed value as its primitive, at any depth", async () => {
+    const { session } = boxedSession();
+    const holder = { result: { type: "object", description: "Object", objectId: "holder" } };
+    const nested = await withSerializedObjectCapture(session, "holder", holder, evalResultToCaptured("holder", holder), 1_000);
+    expect(JSON.parse(nested.value ?? "null")).toEqual({ n: 3, s: "str", p: "Promise", z: "-0" });
+    expect(await evaluateCapture(session, "frame-1", "n", { maxValueLength: 1_000, throwOnSideEffect: true }))
+      .toEqual({ expression: "n", value: "3", type: "number" });
+  });
+});
+
+describe("an isolate terminated while it is paused", () => {
+  it("tells captures that V8 refused because the isolate's execution was terminated", async () => {
+    // What V8 answers once `worker.terminate()` hits a worker paused at the breakpoint.
+    const { session } = sessionAnswering(() => {
+      throw new Error("CDP request 9 failed: Execution was terminated");
+    });
+    const pause: PauseEvent = {
+      reason: "other",
+      hitBreakpoints: ["bp"],
+      callFrames: [{ callFrameId: "f1", functionName: "work", lineNumber: 1, columnNumber: 0, scopeChain: [] }],
+    };
+    const terminated = await captureSnapshot(session, pause, { captures: ["k"], stackDepth: 1 });
+    expect(wasTerminated(terminated)).toBe(true);
+    expect(wasTerminated({ captures: [], stack: [{ functionName: "f", line: 1, column: 1, captures: terminated.captures }] }))
+      .toBe(true);
+    expect(wasTerminated({ captures: [{ expression: "k", error: "ReferenceError: k is not defined" }] })).toBe(false);
+    expect(wasTerminated({ captures: [{ expression: "k", value: "\"Execution was terminated\"" }] })).toBe(false);
   });
 });
 

@@ -1,8 +1,14 @@
 import process from "node:process";
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
-import { isAbortedBy, stoppedByClosedOutput, withTerminationSignal } from "../../src/cli/signals.js";
+import {
+  checkOutputBacklog,
+  isAbortedBy,
+  MAX_UNREAD_OUTPUT_BYTES,
+  stoppedByClosedOutput,
+  withTerminationSignal,
+} from "../../src/cli/signals.js";
 
 const STOP_SIGNALS = ["SIGHUP", "SIGINT", "SIGTERM"] as const;
 
@@ -56,6 +62,43 @@ describe("withTerminationSignal", () => {
     expect(outcome).toEqual({ aborted: true, closed: true });
     // The final output of a one-shot command is written after it returns.
     expect(() => process.stdout.emit("error", epipe)).not.toThrow();
+  });
+
+  it("stops the command, as on a closed output, once its reader leaves too much unread", async () => {
+    const unread = vi.spyOn(process.stdout, "writableLength", "get");
+    try {
+      const results = await withTerminationSignal(async (signal) => {
+        unread.mockReturnValue(MAX_UNREAD_OUTPUT_BYTES);
+        checkOutputBacklog();
+        const before = signal.aborted;
+        unread.mockReturnValue(MAX_UNREAD_OUTPUT_BYTES + 1);
+        checkOutputBacklog();
+        return await Promise.resolve({ before, after: signal.aborted, closed: stoppedByClosedOutput(signal) });
+      });
+      expect(results).toEqual({ before: false, after: true, closed: true });
+    } finally {
+      unread.mockRestore();
+    }
+  });
+
+  it("ends the process a second after a backlog stop, as the reader still holds the output", async () => {
+    vi.useFakeTimers();
+    const unread = vi.spyOn(process.stdout, "writableLength", "get");
+    const exit = vi.spyOn(process, "exit").mockImplementation(() => undefined as never);
+    try {
+      await withTerminationSignal(async () => {
+        unread.mockReturnValue(MAX_UNREAD_OUTPUT_BYTES + 1);
+        checkOutputBacklog();
+        await Promise.resolve();
+      });
+      expect(exit).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(1_000);
+      expect(exit).toHaveBeenCalledOnce();
+    } finally {
+      exit.mockRestore();
+      unread.mockRestore();
+      vi.useRealTimers();
+    }
   });
 
   it("keeps running when only stderr can no longer be written to", async () => {

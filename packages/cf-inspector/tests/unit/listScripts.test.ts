@@ -91,7 +91,7 @@ describe("list-scripts selection diagnostics", () => {
     expect(output).not.toContain("main isolate");
   });
 
-  it("retains single-isolate worker advice when --target explicitly narrows the command", () => {
+  it("gives no worker advice when --target picks a raw target, whose workers are listed as well", () => {
     const output = captureStderr(() => {
       warnOnListScriptsSelection(
         { kind: "port", port: 9229, host: "127.0.0.1", targetIndex: 1 },
@@ -99,8 +99,6 @@ describe("list-scripts selection diagnostics", () => {
       );
     });
 
-    expect(output).not.toContain("target 1 of 2");
-    expect(output).toContain("main isolate");
-    expect(output).toContain("--worker-id <id>");
+    expect(output).toBe("");
   });
 });

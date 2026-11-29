@@ -80,6 +80,26 @@ test("eval lets the target exit at once when the expression makes it exit", asyn
   }
 });
 
+test("eval waits for a promise, and a rejected one fails eval instead of the target", async () => {
+  ensureCliBuilt();
+  const fixture = await spawnFixture();
+  try {
+    const port = fixture.port.toString();
+    const resolved = await runCli(["eval", "--port", port, "--expr", "Promise.resolve(42)", "--no-json"], 30_000);
+    expect(resolved.exitCode, resolved.stderr).toBe(0);
+    expect(resolved.stdout.trim()).toBe("42");
+    // An unhandled rejection would end the target's process.
+    const rejected = await runCli(["eval", "--port", port, "--expr", "Promise.reject(new Error(\"nope\"))", "--no-json"], 30_000);
+    expect(rejected.exitCode).toBe(1);
+    expect(rejected.stderr).toContain("nope");
+    const alive = await runCli(["eval", "--port", port, "--expr", "1 + 1", "--no-json"], 30_000);
+    expect(alive.stdout.trim()).toBe("2");
+    expect(fixture.child.exitCode).toBeNull();
+  } finally {
+    await fixture.close();
+  }
+});
+
 test("eval warns before running a mutation-capable expression", async () => {
   ensureCliBuilt();
   const fixture = await spawnFixture();

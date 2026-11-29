@@ -1,4 +1,4 @@
-import { getProperties } from "../inspector/runtime.js";
+import { getPrimitiveValue, getProperties } from "../inspector/runtime.js";
 import type { CdpProperty, InspectorSession } from "../inspector/types.js";
 import type { VariableSnapshot } from "../types.js";
 
@@ -37,7 +37,32 @@ export const DESCRIPTION_ONLY_SUBTYPES: ReadonlySet<unknown> = new Set([
   "weakmap",
   "weakset",
   "date",
+  "promise",
 ]);
+
+/** Classes of boxed values, which are written as the primitive they hold. */
+const BOXED_CLASSES: ReadonlySet<unknown> = new Set(["Number", "String", "Boolean", "BigInt", "Symbol"]);
+
+/** True for a boxed value, such as `new Number(3)`, which V8 describes by its class only. */
+export function isBoxedValue(value: CdpProperty["value"]): value is NonNullable<CdpProperty["value"]> & { readonly objectId: string } {
+  return value?.type === "object" && value.subtype === undefined && BOXED_CLASSES.has(value.className) &&
+    typeof value.objectId === "string";
+}
+
+/** A boxed value as the primitive it holds, one round trip each; any other value as it is. */
+export async function unboxValue<T extends CdpProperty["value"]>(
+  session: InspectorSession,
+  value: T,
+): Promise<T | NonNullable<CdpProperty["value"]>> {
+  if (!isBoxedValue(value)) {
+    return value;
+  }
+  return await getPrimitiveValue(session, value.objectId) ?? value;
+}
+
+async function unboxProperty(session: InspectorSession, prop: CdpProperty): Promise<CdpProperty> {
+  return isBoxedValue(prop.value) ? { ...prop, value: await unboxValue(session, prop.value) } : prop;
+}
 
 interface DescribedProperty {
   value: string;
@@ -285,7 +310,7 @@ async function captureProperty(
   maxValueLength: number,
 ): Promise<VariableSnapshot> {
   const name = typeof prop.name === "string" ? prop.name : "?";
-  const described = describeProperty(prop);
+  const described = describeProperty(await unboxProperty(session, prop));
   const capturedChildren = await capturePropertyChildren(
     session,
     described,

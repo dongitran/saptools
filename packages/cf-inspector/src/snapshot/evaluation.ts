@@ -5,6 +5,7 @@ import { CfInspectorError } from "../types.js";
 import type { CapturedExpression } from "../types.js";
 
 import { withSerializedObjectCapture } from "./objects.js";
+import { unboxValue } from "./properties.js";
 import {
   DEFAULT_MAX_VALUE_LENGTH,
   formatPrimitive,
@@ -66,11 +67,14 @@ export async function evaluateCapture(
     if (isSideEffectRefusal(result)) {
       return sideEffectRefusalToCaptured(expression);
     }
-    const captured = evalResultToCaptured(expression, result, maxValueLength);
+    // A boxed value, such as `new Number(3)`, is written as the primitive it holds.
+    const unboxed = result.exceptionDetails === undefined ? await unboxValue(session, result.result) : undefined;
+    const value: CdpEvalResult = unboxed === undefined || unboxed === result.result ? result : { result: unboxed };
+    const captured = evalResultToCaptured(expression, value, maxValueLength);
     const serialized = await withSerializedObjectCapture(
       session,
       expression,
-      result,
+      value,
       captured,
       maxValueLength,
     );

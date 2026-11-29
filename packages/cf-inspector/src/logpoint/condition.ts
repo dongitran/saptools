@@ -11,6 +11,9 @@ import { CfInspectorError } from "../types.js";
 const SENTINEL_PREFIX = "__CFI_LOG_";
 const SENTINEL_SUFFIX = "__";
 
+/** How many objects and arrays deep a logpoint value is written before "[Too deep]". */
+const MAX_RENDER_DEPTH = 500;
+
 /**
  * Global function installed by `Runtime.addBinding`. Calling it sends its
  * string argument to this inspector session as `Runtime.bindingCalled`
@@ -56,7 +59,7 @@ function buildReporter(sentinel: string, bindingName: string, maxValueLength: nu
     "((read) => {",
     `const globalObject = ${GLOBAL_OBJECT};`,
     "const { JSON: json, Date: date, String: text, Number: numbers, Object: objects } = globalObject;",
-    "const { Array: list, ArrayBuffer: buffers, Boolean: booleans, BigInt: bigInts, Map: maps } = globalObject;",
+    "const { Array: list, ArrayBuffer: buffers, Boolean: booleans, BigInt: bigInts, Map: maps, Symbol: symbols } = globalObject;",
     ...buildRenderer(maxValueLength),
     "let payload;",
     "try {",
@@ -155,14 +158,15 @@ function buildBigIntText(maxValueLength: number | undefined): readonly string[] 
 
 /**
  * Source of `primitiveOf`, what JSON.stringify writes for a Number, String, or
- * Boolean object, or the object itself. As in JSON.stringify, the internal
- * slot tells, so an object that only inherits from Number.prototype is a
- * plain object, and one made in another realm, which instanceof cannot tell,
- * is still unwrapped. `slotKind` asks each valueOf in turn, and each throws on
- * an object without its slot. A plain object of the frame's realm is not
- * asked at all; for any other object, its prototype chain is asked first, once
- * per prototype, since a Number, String, or Boolean object inherits from a
- * prototype that holds the slot itself, such as Number.prototype.
+ * Boolean object, or the object itself; a BigInt object is a BigInt, written
+ * as text like one. As in JSON.stringify, the internal slot tells, so an object
+ * that only inherits from Number.prototype is a plain object, and one made in
+ * another realm, which instanceof cannot tell, is still unwrapped. `slotKind`
+ * asks each valueOf in turn, and each throws on an object without its slot.
+ * An object is asked only when its prototype chain holds such a prototype,
+ * which owns a `valueOf` and holds the slot itself, as Number.prototype does,
+ * or is BigInt.prototype. Each prototype is looked at once per hit, without
+ * running a getter; for a Proxy, the prototype is asked for once.
  */
 function buildPrimitiveOf(): readonly string[] {
   return [
@@ -170,29 +174,31 @@ function buildPrimitiveOf(): readonly string[] {
     "try { numbers.prototype.valueOf.call(item); return 0; } catch {}",
     "try { text.prototype.valueOf.call(item); return 1; } catch {}",
     "try { booleans.prototype.valueOf.call(item); return 2; } catch {}",
+    "try { bigInts.prototype.valueOf.call(item); return 3; } catch {}",
     "return -1;",
     "};",
-    "let wrapperChains;",
-    "const mayHoldSlot = (prototype) => {",
-    "wrapperChains ??= new maps();",
-    "let verdict = wrapperChains.get(prototype);",
+    "let wrapperPrototypes;",
+    "const isWrapperPrototype = (link) => {",
+    "wrapperPrototypes ??= new maps([[objects.prototype, false], [list.prototype, false]]);",
+    "let verdict = wrapperPrototypes.get(link);",
     "if (verdict === void 0) {",
-    "verdict = false;",
-    "for (let link = prototype; link !== null && !verdict; link = objects.getPrototypeOf(link)) { verdict = slotKind(link) >= 0; }",
-    "wrapperChains.set(prototype, verdict);",
+    "verdict = objects.prototype.hasOwnProperty.call(link, \"valueOf\") &&",
+    "(slotKind(link) >= 0 || objects.getOwnPropertyDescriptor(link, symbols.toStringTag)?.value === \"BigInt\");",
+    "wrapperPrototypes.set(link, verdict);",
     "}",
     "return verdict;",
     "};",
     "const primitiveOf = (item) => {",
-    "if (item instanceof objects && !(item instanceof numbers || item instanceof text || item instanceof booleans)) { return item; }",
-    "const prototype = objects.getPrototypeOf(item);",
-    "if (prototype === null || !mayHoldSlot(prototype)) { return item; }",
+    "let link = objects.getPrototypeOf(item);",
+    "while (link !== null && !isWrapperPrototype(link)) { link = objects.getPrototypeOf(link); }",
+    "if (link === null) { return item; }",
     "const kind = slotKind(item);",
     // ToNumber and ToString, as JSON.stringify, go through valueOf and
     // toString; a Boolean object is written as its slot.
     "if (kind === 0) { return numbers(item); }",
     "if (kind === 1) { return text(item); }",
-    "return kind === 2 ? booleans.prototype.valueOf.call(item) : item;",
+    "if (kind === 2) { return booleans.prototype.valueOf.call(item); }",
+    "return kind === 3 ? bigInts.prototype.valueOf.call(item) : item;",
     "};",
   ];
 }
@@ -215,6 +221,9 @@ function buildValueWriter(): readonly string[] {
     "}",
     "if (type === \"bigint\") { emitString(bigIntText(item)); return; }",
     "if (ancestors.includes(item)) { emitString(\"[Circular]\"); return; }",
+    // Each level costs a few stack frames, and a breakpoint may sit deep
+    // already: past this depth, no real value goes on.
+    `if (ancestors.length >= ${MAX_RENDER_DEPTH.toString()}) { emitString("[Too deep]"); return; }`,
     "ancestors.push(item);",
     "if (list.isArray(item)) { writeArray(item); }",
     "else if (buffers.isView(item) && typeof item.length === \"number\") { writeTyped(item); }",

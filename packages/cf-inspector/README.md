@@ -126,9 +126,31 @@ script" warning considers every isolate attached at start: a location that
 binds in one isolate is not reported for the isolates that never load its file.
 
 Use `--worker-id <id>` to pin a stable live worker ID from `list-targets`,
-`--worker <index>` for the legacy positional selector, `--target <index>` to
-pin a raw inspector target, or `--main-only` to deliberately ignore workers.
-Explicit selectors preserve single-isolate behavior.
+`--worker <index>` for the legacy positional selector, or `--main-only` to
+deliberately ignore workers; these keep a command to one isolate.
+`--target <index>` picks the raw inspector target, and the command still
+attaches to its main isolate and every worker.
+
+`--hit-count` is counted per isolate: across workers, `--hit-count 80` fires in
+the first isolate that runs the line 80 times, not after 80 hits in total.
+
+### Targets that wait for a debugger
+
+A process started with `node --inspect-brk` or `--inspect-wait` waits for a
+debugger before it runs. `snapshot`, `watch`, `exception`, and `log` let it run
+once they are armed, with a notice on stderr, so a breakpoint in its startup
+code is hit; the pause `--inspect-brk` then makes on its first statement is
+resumed at once and is not reported. Its files load only once it runs, so no
+"did not bind" warning is given then. Every worker of such a process waits as
+well, and each one a command attaches to is let run once it is armed, also when
+an earlier command started the process; a worker the app starts while no
+command is attached waits for the next one. `list-scripts`, `check-breakpoint`,
+and `eval` leave the target waiting and note that it has loaded only its first
+scripts. With `--main-only`, `--worker-id`, or `--worker`, the isolates the
+command does not attach to keep waiting. Code evaluated before such a target
+runs, by `eval` or `--setup-eval`, runs before Node has finished starting up:
+keep it to plain values, since timers and other Node APIs can fail there or
+break the start.
 
 ### Automation readiness contract
 
@@ -213,7 +235,7 @@ cf-inspector snapshot --port 9229 \
 | `--no-json` | Print a human-readable summary instead of JSON |
 | `--quiet` | Suppress snapshot progress messages on stderr |
 | `--ready-event` | Emit the versioned `breakpoint-armed` JSON event on stderr after every current isolate is armed |
-| `--keep-paused` | Skip `Debugger.resume` after capture |
+| `--keep-paused` | Skip `Debugger.resume` after capture. Node resumes the target once no debugger is attached, so it stays paused after the command exits only while another debugger is attached |
 | `--fail-on-unmatched-pause` | Fail immediately if the target pauses somewhere else instead of waiting cooperatively |
 
 Snapshot progress is printed to `stderr` by default, including Cloud Foundry
@@ -306,10 +328,13 @@ because counting only the present elements would mean walking all of them
 while the target is paused. An array's own `length` property is not counted
 as omitted. Arrays, typed arrays, and array subclasses render as JSON
 arrays, and only while they are dense enough: an object keyed by numbers, and a
-sparse array, keep their keys. A RegExp, Map, Set, WeakMap, WeakSet, or Date
-renders as its description, such as `/ab/g` or `Map(2)`, at any depth: its own
-properties say little about it, and one added to it, such as `map[5] = "x"`,
-would otherwise stand in for the whole value. A capture that starts with `{` is evaluated as an
+sparse array, keep their keys. A RegExp, Map, Set, WeakMap, WeakSet, Date, or
+Promise renders as its description, such as `/ab/g` or `Map(2)`, at any depth:
+its own properties say little about it, and one added to it, such as
+`map[5] = "x"`, would otherwise stand in for the whole value. A boxed value,
+such as `new Number(3)` or `new String("ab")`, renders as the primitive it
+holds, and `NaN`, the infinities, and `-0` inside a value as text such as
+`"-0"`, since JSON has no form for them. A capture that starts with `{` is evaluated as an
 object literal. CDP messages up to 512 MiB are accepted, so even a very large
 string capture is received and truncated rather than closing the connection.
 
@@ -336,7 +361,10 @@ If the target pauses somewhere else first, for example another debugger's
 breakpoint or a `debugger;` statement, `snapshot` does not resume it by default.
 It warns once, waits for `Debugger.resumed`, then continues waiting for its own
 breakpoint within the remaining timeout. Use `--fail-on-unmatched-pause` when a
-strict immediate error is preferred.
+strict immediate error is preferred. A `debugger;` statement pauses the app only
+while a debugger is attached, and then nothing else resumes it: the app stays
+paused until `snapshot` or `exception` times out, or until `watch` ends, which
+does not warn about it. `log` skips such statements.
 
 For Cloud Foundry targets, replace `--port` with
 `--region/--org/--space/--app`. Cloud Foundry commands and tunnel readiness
@@ -350,6 +378,12 @@ readiness keeps the 180-second default.
 Set a non-pausing logpoint and stream the evaluated expression each time the
 line executes. The inspectee does not pause, but the expression and condition
 still execute against live state and can mutate it.
+
+A logpoint is not free for the app: V8 compiles its condition, about 5.6 KB of
+generated code, on every hit. Measured on Node 22 and 24, each hit cost the app
+about 0.33 ms, and about 0.19 ms while `--condition` was false, against
+0.05–0.07 ms for a `watch --condition` that held its hits back. On a line hit
+thousands of times a second, keep `--duration` short.
 
 The expression and condition are evaluated in the frame at the logpoint
 location: `this`, `arguments`, and locals refer to that frame, as with
@@ -391,7 +425,9 @@ A property whose name alone uses up the limit is not read either: its cut name
 is shown even when its getter would return `undefined`, which JSON.stringify
 leaves out. A Number, String, or Boolean object is written as its value, as
 JSON.stringify writes it, also when it was made in another realm such as a
-`vm` context.
+`vm` context, and a BigInt object as a BigInt. Objects and arrays nested more
+than 500 deep are cut there with `"[Too deep]"`, where JSON.stringify would go
+on. A Proxy is asked for its prototype, which JSON.stringify never does.
 For a value longer than the limit, `originalLength` therefore counts what was
 rendered rather than the whole value; a large value, a long nested string, or
 a graph of shared references would otherwise be serialized in full on every
@@ -432,7 +468,8 @@ When the user expression throws, the event is emitted with `error` instead of `v
 | Flag | Description |
 | --- | --- |
 | `--port <number>` | Local port the inspector or tunnel listens on. **Required** unless `--app/--region/--org/--space` are all set |
-| `--target <index>` / `--worker <index>` / `--worker-id <id>` | Pin one raw target or worker instead of automatic fan-out |
+| `--target <index>` | Raw `/json/list` target index (default: `0`); its isolates are still all attached |
+| `--worker <index>` / `--worker-id <id>` | Pin one worker instead of automatic fan-out |
 | `--main-only` | Ignore workers and attach only to the main isolate |
 | `--at <file:line>` | **Required.** Source location to log at |
 | `--expr <expression>` | **Required.** JavaScript expression evaluated at each hit, wrapped in try/catch on the inspectee side. It is mutation-capable; recognizable risks produce a warning |
@@ -474,10 +511,18 @@ Each event is a `WatchEvent`:
 {"stopped":"max-events","emitted":50}
 ```
 
+On a line hit hundreds of times a second, a `watch --condition` with `--capture`
+that runs for minutes makes the app pause at each full garbage collection,
+longer each time: in tests, from about 0.15 s after 3.5 minutes to 1 s after 8
+minutes and 5 s after 14. The pauses end when the command detaches. They come
+from V8 handling conditions compiled on every hit together with
+side-effect-checked captures. Keep such a watch to a few minutes, or use `log`.
+
 | Flag | Description |
 | --- | --- |
 | `--port <number>` | Local port the inspector or tunnel listens on. Otherwise pass all explicit Cloud Foundry selectors |
-| `--target <index>` / `--worker <index>` / `--worker-id <id>` | Pin one raw target or worker instead of automatic fan-out |
+| `--target <index>` | Raw `/json/list` target index (default: `0`); its isolates are still all attached |
+| `--worker <index>` / `--worker-id <id>` | Pin one worker instead of automatic fan-out |
 | `--main-only` | Ignore workers and attach only to the main isolate |
 | `--bp <file:line>` | **Required.** Source location to capture on (repeatable) |
 | `--capture <expr,…>` | Top-level comma-separated expressions evaluated per hit under V8's side-effect guard |
@@ -487,7 +532,7 @@ Each event is a `WatchEvent`:
 | `--remote-root <value>` | Path-mapping anchor (same DSL as `snapshot`) |
 | `--duration <seconds>` | Stop streaming after N seconds (default: until SIGINT) |
 | `--max-events <n>` | Stop streaming after emitting N events |
-| `--timeout <seconds>` | How long to wait for the next hit before giving up (default: `30`) |
+| `--timeout <seconds>` | How long each wait for a hit lasts before the stop conditions are checked again (default: `30`). It does not end the watch: `--duration`, `--max-events`, or a signal does |
 | `--max-value-length <chars>` | Maximum characters per captured value (streaming default: `4096`) |
 | `--stack-depth <n>` | Walk this many call frames per hit (default: `1`) |
 | `--stack-captures <expr,…>` | Expressions evaluated on each call frame under the capture side-effect guard |
@@ -528,7 +573,8 @@ Result is a `SnapshotResult` with an extra `exception` field:
 | Flag | Description |
 | --- | --- |
 | `--port` or explicit `--region/--org/--space/--app` | Select the local inspector or deterministic Cloud Foundry target |
-| `--target <index>` / `--worker <index>` / `--worker-id <id>` | Pin one raw target or worker instead of automatic fan-out |
+| `--target <index>` | Raw `/json/list` target index (default: `0`); its isolates are still all attached |
+| `--worker <index>` / `--worker-id <id>` | Pin one worker instead of automatic fan-out |
 | `--main-only` | Ignore workers and attach only to the main isolate |
 | `--type <state>` | Pause on which exceptions: `uncaught` (default), `caught`, or `all` |
 | `--capture <expr,…>` | Top-level expressions evaluated in the paused frame under V8's side-effect guard |
@@ -539,7 +585,7 @@ Result is a `SnapshotResult` with an extra `exception` field:
 | `--remote-root <value>` | Path-mapping anchor (only used if you also wire snapshot helpers) |
 | `--timeout <seconds>` | How long to wait for an exception (default: `30`) |
 | `--max-value-length <chars>` | Maximum characters per captured value (one-shot default: `131072`) |
-| `--keep-paused` | Skip `Debugger.resume` after capture |
+| `--keep-paused` | Skip `Debugger.resume` after capture. Node resumes the target once no debugger is attached, so it stays paused after the command exits only while another debugger is attached |
 | `--no-json` | Print a human-readable summary instead of JSON |
 | `--ready-event` | Emit the versioned `breakpoint-armed` JSON event on stderr after pause-on-exception is active in every current isolate |
 
@@ -565,6 +611,16 @@ session (another client with the Debugger domain enabled would still stop
 there). Programmatic callers get the same connection with
 `connectInspector({ port, enableDomains: false })`.
 
+A promise the expression returns is awaited in the same request: `eval` prints
+its value, and a rejection is reported as an exception, with exit code 1,
+instead of reaching the app as an unhandled rejection that ends it. Node
+answers such a request only when the target runs, so a target that another
+debugger holds paused answers once it resumes, and after 5 seconds `eval` says
+why it waits; Ctrl+C stops waiting. A target that waits for a debugger
+(`node --inspect-brk` or `--inspect-wait`) answers at once and is not started:
+a promise comes back unsettled, with a rejection handler attached so that it
+cannot end the target once it runs. `--setup-eval` behaves the same way.
+
 ### 📜 `cf-inspector list-scripts`
 
 Print every script with a URL known by the main isolate and each currently
@@ -584,8 +640,9 @@ cf-inspector list-scripts --port 9229 --filter 'dist/.+\.js'
 
 With `--no-json`, rows are
 `scriptId<TAB>url<TAB>isolate`, where isolate is `main` or
-`worker:<workerId>`. `--main-only`, `--worker-id`, `--worker`, and `--target`
-retain their normal narrowing behavior.
+`worker:<workerId>`. `--main-only`, `--worker-id`, and `--worker` narrow the
+listing to one isolate; `--target` picks the raw target, whose isolates are all
+listed.
 
 A script whose source map is inline, a `data:` URL, carries
 `inlineSourceMap: true` instead of the whole map in `sourceMapURL`: across an
@@ -768,14 +825,16 @@ pre-existing session.
 
 Path mapping uses CDP's first-class `urlRegex`:
 
-| `--remote-root` | Resulting urlRegex (line `42` of `src/handler.ts`) |
+| `--remote-root` | Resulting urlRegex (line `42` of `dist/handler.js`) |
 | --- | --- |
-| _omitted_ | `(?:^|/)src/handler\.(?:ts\|js\|mts\|mjs\|cts\|cjs)$` |
-| `/home/vcap/app` (literal) | `^file:///home/vcap/app/src/handler\.(?:ts\|js\|mts\|mjs\|cts\|cjs)$` |
-| `regex:^/example-root-.*$` | `^file:///example-root-.*/src/handler\.(?:ts\|js\|mts\|mjs\|cts\|cjs)$` |
-| `regex:^/(home/vcap/app\|example-root-.*)$` | `^file:///(home/vcap/app\|example-root-.*)/src/handler\.(?:ts\|js\|mts\|mjs\|cts\|cjs)$` |
+| _omitted_ | `(?:^|/)dist/handler\.(?:js\|mjs\|cjs)$` |
+| `/home/vcap/app` (literal) | `^file:///home/vcap/app/dist/handler\.(?:js\|mjs\|cjs)$` |
+| `regex:^/example-root-.*$` | `^file:///example-root-.*/dist/handler\.(?:js\|mjs\|cjs)$` |
+| `regex:^/(home/vcap/app\|example-root-.*)$` | `^file:///(home/vcap/app\|example-root-.*)/dist/handler\.(?:js\|mjs\|cjs)$` |
 
-`.ts ↔ .js` is folded into the regex automatically because Node's V8 inspector normally serves both the source-mapped TypeScript URL and the runtime JavaScript URL — matching either is correct.
+Extensions fold within their language: `dist/handler.js` also matches `.mjs` and `.cjs`, and `src/handler.ts` matches `.ts`, `.mts`, and `.cts`. A `.ts` location never binds to the `.js` compiled from it: V8 lists the compiled file alone, with other line numbers, and cf-inspector reads no source map, so the line would be wrong. Set breakpoints on the compiled `.js` path and line that `list-scripts` shows. A `.ts` URL appears only for TypeScript that Node runs itself: with type stripping its lines are the source's, but `--experimental-transform-types` and loaders such as tsx or ts-node can shift them, so V8 may report a move to another line; `check-breakpoint` shows where a line binds.
+
+Node percent-encodes spaces, non-ASCII letters, `#`, `%`, and a few other characters in the file URL of a script, so a path such as `my app/x.js` or `café/x.js`, and a literal `--remote-root` holding such characters, match both the encoded and the plain form. A regex root is used as written; each of its top-level alternatives loses its `^` and `$`, and a trailing slash, written `/` or `\/`.
 
 ---
 
@@ -797,7 +856,10 @@ waiting for it at once.
 When the reader of stdout goes away, as with `| head -n 1`, `log` and `watch`
 stop the same way, with the trailer `{"stopped":"output-closed"}`, and resume
 anything they paused. Any command ignores a write to a closed stdout or stderr
-instead of crashing on it.
+instead of crashing on it. A reader that stops reading without going away, as
+`| sleep 600` does, counts as gone once 64 MiB of output wait unread; then, as
+once a signal has stopped a command, output still unread a second later is
+dropped so that the process can end.
 
 On a large app, `Debugger.enable` streams every loaded script before it
 answers, which over a slow tunnel can take well over a minute. The command
@@ -810,8 +872,23 @@ alive for good, and `log` and `watch` end with `{"stopped":"transport-closed"}`.
 A worker that ends on its own, as a pool recycles its workers, ends only that
 worker's session, also while it is being armed; the command goes on with the
 other isolates, and `--ready-event` leaves it out of its counts. A hit of a
-worker that ends while `watch` captures it is skipped, with a notice on
-stderr, since its captures are incomplete. With `--worker-id` or `--worker`,
+worker that ends while `watch` or `snapshot` captures it, also one that the app
+terminates with `worker.terminate()` while it is paused, is skipped, with a
+notice on stderr, since its captures are incomplete; `snapshot` then waits for
+the next hit, or, pinned to that worker, fails.
+
+Node can abort a process whose workers end within moments of a debugger
+setting them up, all the more once a logpoint has added its binding to them:
+on a pool that recycles its workers within milliseconds, that takes from
+seconds to minutes. So once 10 workers that started while the command was
+attached have ended within 10 seconds, each while being set up or within 250 ms
+of it, the commands that attach to every isolate set up no worker that starts
+later, and say so on stderr; the isolates already set up stay attached. Workers
+that a pool keeps for longer, even ones ending many at once, never count, and
+neither do the workers already running when the command connects. On such an app,
+use `--main-only`, or `--worker-id` for one long-lived worker, and do not run
+command after command against it, since every new connection sets its workers
+up again. With `--worker-id` or `--worker`,
 and for `eval`, Node itself reports that the process is waiting for the
 debugger to disconnect, and the command releases its worker and disconnects
 then, also while it is still attaching. `eval --expr 'process.exit(0)'` thus

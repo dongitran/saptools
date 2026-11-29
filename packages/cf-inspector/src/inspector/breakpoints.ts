@@ -80,6 +80,12 @@ export async function setBreakpoint(
   session: InspectorSession,
   input: SetBreakpointInput,
 ): Promise<BreakpointHandle> {
+  if (!Number.isInteger(input.line) || input.line < 1) {
+    throw new CfInspectorError(
+      "INVALID_BREAKPOINT",
+      `Breakpoint line must be a positive integer, received: ${String(input.line)}`,
+    );
+  }
   const remoteRoot: RemoteRootSetting = input.remoteRoot ?? { kind: "none" };
   const urlRegex = buildBreakpointUrlRegex({ file: input.file, remoteRoot });
   const params: Record<string, unknown> = {

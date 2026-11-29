@@ -40,6 +40,19 @@ interface NodeSystemError extends Error {
 
 class InvalidDiscoveryPayloadError extends CfInspectorError {}
 
+const MAX_TCP_PORT = 65_535;
+
+/** The discovery endpoint at `path`; a port that no URL can hold is a coded error. */
+function discoveryUrl(host: string, port: number, path: string): string {
+  if (!Number.isInteger(port) || port < 1 || port > MAX_TCP_PORT) {
+    throw new CfInspectorError(
+      "INVALID_ARGUMENT",
+      `Invalid inspector port ${String(port)}: expected an integer from 1 to ${MAX_TCP_PORT.toString()}`,
+    );
+  }
+  return `http://${host}:${port.toString()}${path}`;
+}
+
 /** The error of a connection attempt that was stopped through its signal. */
 export function connectAbortedError(): CfInspectorError {
   return new CfInspectorError("ABORTED", "Interrupted while connecting to the inspector");
@@ -235,7 +248,7 @@ export async function discoverInspectorTargets(
   timeoutMs: number,
   signal?: AbortSignal,
 ): Promise<readonly InspectorTarget[]> {
-  const url = `http://${host}:${port.toString()}/json/list`;
+  const url = discoveryUrl(host, port, "/json/list");
   const raw = await fetchJson<unknown>(url, timeoutMs, signal);
   if (!Array.isArray(raw) || raw.length === 0) {
     throw new CfInspectorError(
@@ -263,7 +276,7 @@ export async function fetchInspectorVersion(
   timeoutMs: number,
   signal?: AbortSignal,
 ): Promise<InspectorVersion> {
-  const url = `http://${host}:${port.toString()}/json/version`;
+  const url = discoveryUrl(host, port, "/json/version");
   const raw = await fetchJson<unknown>(url, timeoutMs, signal);
   if (typeof raw !== "object" || raw === null) {
     throw new CfInspectorError(
@@ -299,6 +312,10 @@ export function startInspectorKeepalive(
   let rejectFailure: ((error: Error) => void) | undefined;
   const failure = new Promise<never>((_resolve, reject) => {
     rejectFailure = reject;
+  });
+  // A caller that never awaits `failure` must not get an unhandled rejection.
+  failure.catch(() => {
+    // Observed by the caller through `failure` itself, when it awaits it.
   });
   const schedule = (): void => {
     if (cancelled) {

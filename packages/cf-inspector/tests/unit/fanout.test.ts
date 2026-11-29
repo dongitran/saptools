@@ -526,6 +526,33 @@ describe("BreakpointFanout", () => {
     await fanout.cleanup();
   });
 
+  it("counts the workers that ended before they were armed", async () => {
+    const group = new FakeGroup();
+    const main = fakeSession({ kind: "main" }, "bp-main");
+    const early = fakeSession({ kind: "worker", workerId: "9" }, "bp-early");
+    const armed = fakeSession({ kind: "worker", workerId: "10" }, "bp-armed");
+    let failEarlySetup: (error: Error) => void = () => undefined;
+    const fanout = new BreakpointFanout(group, async (session) => {
+      if (session === early.session) {
+        await new Promise<void>((_resolve, reject) => {
+          failEarlySetup = reject;
+        });
+      }
+      return { handles: [breakpoint(session.target.id)] };
+    });
+    group.add(main.session);
+    group.add(early.session);
+    group.add(armed.session);
+    const readiness = fanout.ready({ includeNewSessions: true });
+    group.remove(early.session);
+    failEarlySetup(new CfInspectorError("INSPECTOR_CONNECTION_FAILED", "Inspector connection closed"));
+    await readiness;
+    // A worker that ends once armed does not count.
+    group.remove(armed.session);
+    expect(fanout.endedWhileArming).toBe(1);
+    await fanout.cleanup();
+  });
+
   it("fails when a pinned worker ends while it is being armed", async () => {
     // The pinned worker is the command's target: its end ends the command.
     const group = new FakeGroup();

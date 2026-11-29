@@ -30,6 +30,18 @@ export interface DebuggerState {
    * worker detached.
    */
   isolateEnded?: boolean;
+  /**
+   * Set on a main isolate's session when its process waits for a debugger
+   * before it runs, as `node --inspect-brk` and `--inspect-wait` make it.
+   * `runIfWaitingForDebugger` starts it.
+   */
+  waitingForDebugger?: boolean;
+  /**
+   * Set once `runIfWaitingForDebugger` started the process. The pause Node
+   * then makes on the first statement of an `--inspect-brk` process is this
+   * session's doing: it is resumed at once and reaches no wait.
+   */
+  startedFromWait?: boolean;
 }
 
 export interface InspectorSession {
@@ -52,6 +64,13 @@ export interface InspectorSessionGroup {
   readonly targetIndex: number;
   readonly targetCount: number;
   readonly workerDiscoverySupported: boolean;
+  /**
+   * True once workers ended so soon after being set up that the group stopped
+   * setting up new ones; see `InspectorConnectOptions.onWorkerChurn`.
+   */
+  readonly workersLeftAlone?: boolean;
+  /** How many workers ended while the group was still setting them up, so before any command armed them. */
+  readonly workersEndedWhileAttaching?: number;
   list(): readonly InspectorSession[];
   onSession(listener: (session: InspectorSession) => void): () => void;
   onSessionRemoved(listener: (session: InspectorSession) => void): () => void;
@@ -140,7 +159,15 @@ export interface CdpEvalResult {
 
 export interface CdpProperty {
   name?: unknown;
-  value?: { type?: unknown; subtype?: unknown; value?: unknown; description?: unknown; objectId?: unknown };
+  value?: {
+    type?: unknown;
+    subtype?: unknown;
+    className?: unknown;
+    value?: unknown;
+    unserializableValue?: unknown;
+    description?: unknown;
+    objectId?: unknown;
+  };
   /** Present on accessor properties, which have no `value`. */
   get?: unknown;
   set?: unknown;

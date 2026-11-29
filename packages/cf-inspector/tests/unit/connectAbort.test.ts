@@ -3,7 +3,7 @@ import type { Server } from "node:http";
 import { createServer as createNetServer } from "node:net";
 import type { AddressInfo, Socket } from "node:net";
 
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { WebSocketServer } from "ws";
 import type { WebSocket } from "ws";
 
@@ -203,6 +203,55 @@ describe("connecting with an abort signal", () => {
     await expect(connectInspectorGroup({ port: inspector.port, signal: controller.signal }))
       .rejects.toMatchObject({ code: "ABORTED" });
     expect(inspector.connections()).toBe(0);
+  });
+
+  it.each([
+    ["connectInspector", connectInspector],
+    ["connectInspectorGroup", connectInspectorGroup],
+  ] as const)("stops %s at once while the WebSocket handshake never completes", async (_name, connect) => {
+    // Answers /json/list, then takes the WebSocket upgrade and never answers it.
+    const upgrades = new Set<Socket>();
+    const hanging: Server = createServer((_req, res) => {
+      const { port } = hanging.address() as AddressInfo;
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify([{
+        description: "node.js instance",
+        id: "fake",
+        title: "fake",
+        type: "node",
+        url: "file:///fake.js",
+        webSocketDebuggerUrl: `ws://127.0.0.1:${port.toString()}/fake`,
+      }]));
+    });
+    hanging.on("upgrade", (_req, socket: Socket) => {
+      upgrades.add(socket);
+      socket.on("error", () => undefined);
+    });
+    await new Promise<void>((resolve) => {
+      hanging.listen(0, "127.0.0.1", resolve);
+    });
+    try {
+      const { port } = hanging.address() as AddressInfo;
+      const controller = new AbortController();
+      const connecting = connect({ port, signal: controller.signal });
+      await vi.waitFor(() => {
+        expect(upgrades.size).toBe(1);
+      });
+      const started = performance.now();
+      controller.abort();
+      // Without the signal, the handshake waits for its 5 s timeout.
+      await expect(connecting).rejects.toMatchObject({ code: "ABORTED" });
+      expect(performance.now() - started).toBeLessThan(1_000);
+    } finally {
+      for (const socket of upgrades) {
+        socket.destroy();
+      }
+      await new Promise<void>((resolve) => {
+        hanging.close(() => {
+          resolve();
+        });
+      });
+    }
   });
 
   it("stops the worker discovery of a raw target while the inspector never answers", async () => {

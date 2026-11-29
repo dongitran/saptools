@@ -6,6 +6,8 @@ import type { CdpTransport, CdpTransportEventMap } from "./client.js";
 
 export interface WsTransportOptions {
   readonly connectTimeoutMs?: number;
+  /** Aborting drops the handshake still in flight, which rejects with `ABORTED`. */
+  readonly signal?: AbortSignal;
 }
 
 /**
@@ -29,7 +31,7 @@ export async function wsTransportFactory(
   options: WsTransportOptions = {},
 ): Promise<CdpTransport> {
   const socket = new WebSocket(url, { perMessageDeflate: false, maxPayload: MAX_CDP_MESSAGE_BYTES });
-  await waitForOpen(socket, url, options.connectTimeoutMs);
+  await waitForOpen(socket, url, options.connectTimeoutMs, options.signal);
   // Keyed by `(event, listener)` — registering the same listener function for
   // two different events must produce two distinct wrappers; otherwise `off`
   // for one event would unsubscribe the wrong wrapper.
@@ -85,12 +87,18 @@ function closeWithinGrace(socket: WebSocket): void {
   });
 }
 
-async function waitForOpen(socket: WebSocket, url: string, timeoutMs: number | undefined): Promise<void> {
+async function waitForOpen(
+  socket: WebSocket,
+  url: string,
+  timeoutMs: number | undefined,
+  signal: AbortSignal | undefined,
+): Promise<void> {
   await new Promise<void>((resolve, reject) => {
     let settled = false;
     const cleanup = (): void => {
       socket.off("open", onOpen);
       socket.off("error", onError);
+      signal?.removeEventListener("abort", onAbort);
       if (timer !== undefined) {
         clearTimeout(timer);
       }
@@ -116,7 +124,8 @@ async function waitForOpen(socket: WebSocket, url: string, timeoutMs: number | u
         ),
       );
     };
-    const timer = timeoutMs === undefined ? undefined : setTimeout(() => {
+    /** Drops the handshake still in flight and rejects with `error`. */
+    const drop = (error: CfInspectorError): void => {
       if (settled) {
         return;
       }
@@ -133,15 +142,24 @@ async function waitForOpen(socket: WebSocket, url: string, timeoutMs: number | u
       } catch {
         // best-effort
       }
-      reject(
-        new CfInspectorError(
-          "INSPECTOR_CONNECTION_FAILED",
-          `WebSocket handshake to ${url} timed out after ${timeoutMs.toString()}ms`,
-        ),
-      );
+      reject(error);
+    };
+    const onAbort = (): void => {
+      drop(new CfInspectorError("ABORTED", `Interrupted while connecting to the inspector at ${url}`));
+    };
+    const timer = timeoutMs === undefined ? undefined : setTimeout(() => {
+      drop(new CfInspectorError(
+        "INSPECTOR_CONNECTION_FAILED",
+        `WebSocket handshake to ${url} timed out after ${timeoutMs.toString()}ms`,
+      ));
     }, timeoutMs);
     socket.once("open", onOpen);
     socket.once("error", onError);
+    if (signal?.aborted === true) {
+      onAbort();
+    } else {
+      signal?.addEventListener("abort", onAbort, { once: true });
+    }
   });
 }
 

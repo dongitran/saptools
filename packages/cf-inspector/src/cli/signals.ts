@@ -35,9 +35,12 @@ export async function withTerminationSignal<T>(
   const onSignal = (): void => {
     abort.abort();
   };
-  const onOutputClosed = (): void => {
+  const onOutputClosed = (stalled: boolean): void => {
     if (!abort.signal.aborted) {
       closedOutputSignals.add(abort.signal);
+      if (stalled) {
+        stalledOutputSignals.add(abort.signal);
+      }
       abort.abort();
     }
   };
@@ -53,12 +56,59 @@ export async function withTerminationSignal<T>(
     for (const [name, listener] of listeners) {
       process.off(name, listener);
     }
+    // A reader that went away holds nothing; one that stopped reading, or a
+    // stop by signal, may hold the process for as long as it waits.
+    if (abort.signal.aborted &&
+      (!closedOutputSignals.has(abort.signal) || stalledOutputSignals.has(abort.signal))) {
+      endDespiteUnreadOutput();
+    }
   }
 }
 
-/** Signals of commands that stopped because stdout's reader went away. */
+/**
+ * How long output may still drain once a signal stopped a command. A reader
+ * that stopped reading, as `| sleep 600` does, would otherwise hold the
+ * process for as long as it waits, although the user asked it to stop.
+ */
+const OUTPUT_DRAIN_GRACE_MS = 1_000;
+
+/**
+ * How much stdout may hold unread before a stream stops as on a closed
+ * output: a reader that stopped reading would otherwise make it keep events
+ * in memory without bound.
+ */
+export const MAX_UNREAD_OUTPUT_BYTES = 64 * 1024 * 1024;
+
+/** Stops the running command, as on a closed output, once stdout holds too much unread output. */
+export function checkOutputBacklog(): void {
+  if (process.stdout.writableLength <= MAX_UNREAD_OUTPUT_BYTES) {
+    return;
+  }
+  for (const listener of [...outputClosedListeners]) {
+    listener(true);
+  }
+}
+
+/**
+ * Ends the process once the grace period is over if stdout still holds unread
+ * output then. Node keeps stdout open, so its unread output would keep the
+ * process alive; what the reader never took is dropped. The timer is unref'd,
+ * so output that drains in time lets the process end on its own.
+ */
+function endDespiteUnreadOutput(): void {
+  if (process.stdout.writableLength === 0) {
+    return;
+  }
+  setTimeout(() => {
+    process.exit();
+  }, OUTPUT_DRAIN_GRACE_MS).unref();
+}
+
+/** Signals of commands that stopped because stdout's reader went away or stopped reading. */
 const closedOutputSignals = new WeakSet<AbortSignal>();
-const outputClosedListeners = new Set<() => void>();
+/** Of those, the ones whose reader is still there but stopped reading. */
+const stalledOutputSignals = new WeakSet<AbortSignal>();
+const outputClosedListeners = new Set<(stalled: boolean) => void>();
 let outputStreamsGuarded = false;
 
 /**
@@ -84,7 +134,7 @@ function guardOutputStreams(): void {
   outputStreamsGuarded = true;
   process.stdout.on("error", () => {
     for (const listener of [...outputClosedListeners]) {
-      listener();
+      listener(false);
     }
   });
   process.stderr.on("error", ignoreOutputError);

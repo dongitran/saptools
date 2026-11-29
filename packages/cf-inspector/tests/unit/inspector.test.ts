@@ -448,6 +448,14 @@ describe("setBreakpoint", () => {
       CfInspectorError,
     );
   });
+
+  it.each([0, -3, 2.5])("rejects line %s before sending anything, as the CLI does", async (line) => {
+    const { calls, session } = makeSendSession(() => ({ breakpointId: "bp-1", locations: [] }));
+    await expect(setBreakpoint(session, { file: "x.js", line })).rejects.toMatchObject({
+      code: "INVALID_BREAKPOINT",
+    });
+    expect(calls).toHaveLength(0);
+  });
 });
 
 describe("buildHitCountedCondition", () => {
@@ -689,6 +697,43 @@ describe("evaluateOnFrame / evaluateGlobal / getProperties", () => {
     await evaluateGlobal(session, "1+1");
     expect(calls[0]?.method).toBe("Runtime.evaluate");
     expect(calls[0]?.params["silent"]).toBe(true);
+  });
+
+  it("evaluateGlobal awaits a returned promise in the same request when the isolate can run", async () => {
+    const { session, calls } = makeSendSession(() => ({ result: { type: "number", value: 42 } }));
+    await evaluateGlobal(session, "Promise.resolve(42)");
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.params["awaitPromise"]).toBe(true);
+  });
+
+  it.each([
+    ["waits for a debugger", { waitingForDebugger: true }],
+    ["is paused", { paused: true }],
+  ] as const)("evaluateGlobal in an isolate that %s returns a promise unawaited, with a rejection handler", async (_label, state) => {
+    const { session, calls } = makeSendSession((call) => (call.method === "Runtime.evaluate"
+      ? { result: { type: "object", subtype: "promise", objectId: "promise-1" } }
+      : {}));
+    Object.assign(session.debuggerState, state);
+    const result = await evaluateGlobal(session, "Promise.reject(new Error('x'))");
+    expect(result.result?.subtype).toBe("promise");
+    expect(calls.map((call) => call.method)).toEqual(["Runtime.evaluate", "Runtime.callFunctionOn"]);
+    expect(calls[0]?.params).not.toHaveProperty("awaitPromise");
+    expect(calls[1]?.params["objectId"]).toBe("promise-1");
+  });
+
+  it("evaluateGlobal in a paused isolate leaves a result that is no promise alone", async () => {
+    const { session, calls } = makeSendSession(() => ({ result: { type: "number", value: 2 } }));
+    session.debuggerState.paused = true;
+    await evaluateGlobal(session, "1+1");
+    expect(calls.map((call) => call.method)).toEqual(["Runtime.evaluate"]);
+  });
+
+  it("runSetupEvals stops waiting for an expression's promise once its signal aborts", async () => {
+    const { session } = makeSendSession(async () => await new Promise<never>(() => undefined));
+    const controller = new AbortController();
+    const setup = runSetupEvals(session, ["new Promise(() => {})"], controller.signal);
+    controller.abort();
+    await expect(setup).rejects.toMatchObject({ code: "ABORTED" });
   });
 
 

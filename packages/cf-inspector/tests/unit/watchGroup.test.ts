@@ -24,7 +24,7 @@ interface SentMessage {
 class ScriptedTransport extends EventEmitter implements CdpTransport {
   public readonly sent: SentMessage[] = [];
   public readyState = 1;
-  public onRequest: ((method: string) => "hold" | undefined) | undefined;
+  public onRequest: ((method: string) => "hold" | "terminated" | undefined) | undefined;
 
   public constructor(private readonly name: string) {
     super();
@@ -33,7 +33,15 @@ class ScriptedTransport extends EventEmitter implements CdpTransport {
   public send(payload: string): void {
     const message = JSON.parse(payload) as SentMessage;
     this.sent.push(message);
-    if (this.onRequest?.(message.method) === "hold") {
+    const scripted = this.onRequest?.(message.method);
+    if (scripted === "hold") {
+      return;
+    }
+    if (scripted === "terminated") {
+      // What V8 answers once the isolate's execution was terminated while paused.
+      queueMicrotask(() => {
+        this.receive({ id: message.id, error: { code: -32000, message: "Execution was terminated" } });
+      });
       return;
     }
     queueMicrotask(() => {
@@ -206,13 +214,23 @@ interface WorkerEnd {
   readonly context: (heldMethod: string) => void;
 }
 
+interface PoolWatch {
+  readonly result: Awaited<ReturnType<typeof runWatchGroup>>;
+  readonly stdout: string;
+  readonly stderr: string;
+  /** Methods sent to the isolate that paused. */
+  readonly sentToPaused: readonly string[];
+}
+
 async function watchPool(
-  onWorkerRequest: (method: string, end: WorkerEnd) => "hold" | undefined,
-): Promise<{ readonly result: Awaited<ReturnType<typeof runWatchGroup>>; readonly stdout: string; readonly stderr: string }> {
+  onRequest: (method: string, end: WorkerEnd) => "hold" | "terminated" | undefined,
+  pauseIn: "worker" | "main" = "worker",
+): Promise<PoolWatch> {
   const output = captureOutput();
   const group = new WatchedGroup();
   const main = await makeSession("main", { kind: "main" });
   const worker = await makeSession("worker", { kind: "worker", workerId: "1" });
+  const paused = pauseIn === "worker" ? worker : main;
   group.add(main.session);
   group.add(worker.session);
   const end: WorkerEnd = {
@@ -227,19 +245,24 @@ async function watchPool(
       });
     },
   };
-  worker.transport.onRequest = (method): "hold" | undefined => onWorkerRequest(method, end);
+  paused.transport.onRequest = (method): "hold" | "terminated" | undefined => onRequest(method, end);
   const command = {
     ...prepareWatchCommand({ bp: ["app/pool-worker.mjs:1"], capture: "v", json: true, timeout: "30" }, target),
     durationMs: 400,
   };
   const running = runWatchGroup(group, command, { bp: [], json: true }, new AbortController().signal);
   await vi.waitFor(() => {
-    expect(worker.transport.sent.some((message) => message.method === "Debugger.setBreakpointByUrl")).toBe(true);
+    expect(paused.transport.sent.some((message) => message.method === "Debugger.setBreakpointByUrl")).toBe(true);
   });
-  worker.transport.receive({ method: "Debugger.paused", params: pauseAtBreakpoint("worker") });
+  paused.transport.receive({ method: "Debugger.paused", params: pauseAtBreakpoint(pauseIn) });
   const result = await running;
   main.session.client.dispose();
-  return { result, stdout: output.stdout(), stderr: output.stderr() };
+  return {
+    result,
+    stdout: output.stdout(),
+    stderr: output.stderr(),
+    sentToPaused: paused.transport.sent.map((message) => message.method),
+  };
 }
 
 describe("watch across a worker pool", () => {
@@ -297,5 +320,28 @@ describe("watch across a worker pool", () => {
 
     expect(result).toEqual({ emitted: 1, stoppedReason: "duration" });
     expect(JSON.parse(stdout.trim())).toMatchObject({ isolate: { kind: "worker", workerId: "1" } });
+  });
+
+  it("skips, and resumes, a hit whose worker is terminated while it is paused", async () => {
+    // `worker.terminate()` lands while the worker is paused: V8 refuses every
+    // evaluation, and the worker ends only once it is resumed.
+    const { result, stdout, stderr, sentToPaused } = await watchPool((method) =>
+      method === "Debugger.evaluateOnCallFrame" ? "terminated" : undefined);
+
+    expect(result).toEqual({ emitted: 0, stoppedReason: "duration" });
+    expect(stdout).toBe("");
+    expect(stderr).toContain("worker 1 ended while its hit was being captured");
+    expect(sentToPaused).toContain("Debugger.resume");
+  });
+
+  it("keeps a hit of the main isolate whose execution was terminated, as a vm timeout does", async () => {
+    const { result, stdout } = await watchPool((method) =>
+      method === "Debugger.evaluateOnCallFrame" ? "terminated" : undefined, "main");
+
+    expect(result).toEqual({ emitted: 1, stoppedReason: "duration" });
+    expect(JSON.parse(stdout.trim())).toMatchObject({
+      isolate: { kind: "main" },
+      captures: [expect.objectContaining({ error: expect.stringContaining("Execution was terminated") })],
+    });
   });
 });

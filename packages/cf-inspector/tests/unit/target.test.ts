@@ -11,6 +11,7 @@ import { main } from "../../src/cli/program.js";
 import {
   formatCfTunnelStatus,
   openTarget,
+  parseSeconds,
   resolveTarget,
   resolveTargetWithCurrentCfTarget,
 } from "../../src/cli/target.js";
@@ -279,6 +280,45 @@ describe("Cloud Foundry target timeout", () => {
 
     expect(stdout).toContain("--api-endpoint <url>");
     expect(stdout).not.toContain("default: current cf target");
+  });
+});
+
+describe("waits longer than a timer can hold", () => {
+  it("accepts the longest wait a Node.js timer can hold", () => {
+    expect(parseSeconds("2147483", "--timeout")).toBe(2_147_483);
+    expect(parseSeconds(undefined, "--timeout")).toBeUndefined();
+  });
+
+  it("rejects a longer wait instead of letting the timer fire at once", () => {
+    expect(() => parseSeconds("2147484", "--duration")).toThrow(expect.objectContaining({
+      code: "INVALID_ARGUMENT",
+      message: expect.stringContaining("2147483"),
+    }));
+    expect(() => resolveTarget({ region: "eu10", org: "org-a", space: "dev", app: "demo", timeout: "2147484" }))
+      .toThrow(expect.objectContaining({ code: "INVALID_ARGUMENT" }));
+  });
+
+  it.each<{ readonly command: string; readonly args: readonly string[]; readonly flag: string }>([
+    { command: "snapshot", args: ["--bp", "src/app.js:1"], flag: "--timeout" },
+    { command: "watch", args: ["--bp", "src/app.js:1"], flag: "--timeout" },
+    { command: "watch", args: ["--bp", "src/app.js:1"], flag: "--duration" },
+    { command: "exception", args: [], flag: "--timeout" },
+    { command: "log", args: ["--at", "src/app.js:1", "--expr", "value"], flag: "--duration" },
+  ])("rejects it for $command $flag before connecting", async ({ command, args, flag }) => {
+    const stateDir = join(tmpdir(), `cf-inspector-limits-${randomUUID()}`);
+    const previous = process.env["CF_INSPECTOR_STATE_DIR"];
+    process.env["CF_INSPECTOR_STATE_DIR"] = stateDir;
+    try {
+      await expect(main(["node", "cf-inspector", command, "--port", "1", ...args, flag, "2147484"]))
+        .rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
+    } finally {
+      if (previous === undefined) {
+        delete process.env["CF_INSPECTOR_STATE_DIR"];
+      } else {
+        process.env["CF_INSPECTOR_STATE_DIR"] = previous;
+      }
+      await rm(stateDir, { recursive: true, force: true });
+    }
   });
 });
 

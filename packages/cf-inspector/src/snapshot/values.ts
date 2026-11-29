@@ -94,7 +94,8 @@ function scalarFromVariable(variable: VariableSnapshot): unknown {
   }
   if (variable.type === "number") {
     const parsed = Number(value);
-    return Number.isFinite(parsed) ? parsed : value;
+    // JSON has no form for NaN, the infinities, or -0, so they stay text.
+    return Number.isFinite(parsed) && !Object.is(parsed, -0) ? parsed : value;
   }
   if (variable.type === "boolean") {
     if (value === "true") {

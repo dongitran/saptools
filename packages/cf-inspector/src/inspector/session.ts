@@ -13,6 +13,8 @@ import type {
   InspectorSessionGroup,
   InspectorWorkerTarget,
 } from "./types.js";
+import { isOwnStartPause, trackWaitingForDebugger } from "./waitingTarget.js";
+import { EARLY_WORKER_END_MS, WorkerChurnGuard } from "./workerEnd.js";
 
 const DEFAULT_CONNECT_TIMEOUT_MS = 5_000;
 const DEFAULT_HOST = "127.0.0.1";
@@ -21,11 +23,14 @@ const WORKER_DISCOVERY_SETTLE_MS = 500;
 
 /**
  * How many bytes of scripts that are no longer referenced V8's debugger may
- * keep, as DevTools does. Every run of a breakpoint condition compiles a new
- * script, so without a cap a logpoint on a hot line grows the target's memory
- * for as long as it is attached.
+ * keep: none. Every run of a breakpoint condition compiles a new script, so
+ * without a cap a logpoint on a hot line grows the target's memory for as long
+ * as it is attached. The cap counts only source bytes, while each kept script
+ * takes many times its source, so even the 10 MB DevTools uses let a short
+ * condition hold about 120 MB per isolate; nothing here needs a script back
+ * once V8 has collected it.
  */
-const MAX_SCRIPTS_CACHE_BYTES = 10_000_000;
+const MAX_SCRIPTS_CACHE_BYTES = 0;
 
 export class NodeWorkerDiscovery {
   private readonly workers = new Map<string, InspectorWorkerTarget>();
@@ -246,13 +251,20 @@ async function selectTarget(
   return { target, targetIndex, targetCount: targets.length };
 }
 
+/** Opens the WebSocket of a target; an abort during the handshake rejects with `ABORTED`. */
+async function connectClient(url: string, connectTimeoutMs: number, signal: AbortSignal | undefined): Promise<CdpClient> {
+  throwIfConnectAborted(signal);
+  try {
+    return await CdpClient.connect({ url, connectTimeoutMs, ...(signal === undefined ? {} : { signal }) });
+  } catch (error: unknown) {
+    throw signal?.aborted === true ? connectAbortedError() : error;
+  }
+}
+
 export async function connectInspector(options: InspectorConnectOptions): Promise<InspectorSession> {
   const connectTimeoutMs = options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
   const { target, targetIndex, targetCount } = await selectTarget(options, connectTimeoutMs);
-  const client = await CdpClient.connect({
-    url: target.webSocketDebuggerUrl,
-    connectTimeoutMs,
-  });
+  const client = await connectClient(target.webSocketDebuggerUrl, connectTimeoutMs, options.signal);
   const workerDiscovery = new NodeWorkerDiscovery(client);
   const enableDomains = options.enableDomains !== false;
   const skipAllPauses = options.skipAllPauses === true;
@@ -370,7 +382,7 @@ export async function connectInspectorGroup(
 ): Promise<InspectorSessionGroup> {
   const connectTimeoutMs = options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
   const { target, targetIndex, targetCount } = await selectTarget(options, connectTimeoutMs);
-  const parent = await CdpClient.connect({ url: target.webSocketDebuggerUrl, connectTimeoutMs });
+  const parent = await connectClient(target.webSocketDebuggerUrl, connectTimeoutMs, options.signal);
   const discovery = new NodeWorkerDiscovery(parent);
   const skipAllPauses = options.skipAllPauses === true;
   const exitRelay = createExitRelay(parent);
@@ -382,7 +394,12 @@ export async function connectInspectorGroup(
         discovery.enable(),
         initSession(parent, target, { kind: "main" }, { skipAllPauses, onTargetExit: exitRelay.onTargetExit }),
       ]);
-      const group = new DynamicInspectorSessionGroup(parent, discovery, main, { targetIndex, targetCount, skipAllPauses });
+      const group = new DynamicInspectorSessionGroup(parent, discovery, main, {
+        targetIndex,
+        targetCount,
+        skipAllPauses,
+        ...(options.onWorkerChurn === undefined ? {} : { onWorkerChurn: options.onWorkerChurn }),
+      });
       exitRelay.attach(group);
       await group.initialize();
       return group;
@@ -402,9 +419,18 @@ class DynamicInspectorSessionGroup implements InspectorSessionGroup {
   private readonly errorListeners = new Set<(error: Error) => void>();
   private readonly pending = new Set<Promise<void>>();
   private readonly detachedSessionIds = new Set<string>();
+  /** Workers whose session is still being set up. */
+  private readonly attachingSessionIds = new Set<string>();
+  /**
+   * When the setup of each worker began that Node reported as it started; the
+   * workers already running when the group connected end at any moment.
+   */
+  private readonly attachStartedAt = new Map<string, number>();
+  private endedWhileAttachingCount = 0;
   /** Clients of workers whose session is still being set up. */
   private readonly attachingClients = new Set<CdpClient>();
   private readonly detachDiscoveryListeners: readonly (() => void)[];
+  private readonly churn: WorkerChurnGuard;
   private initializationError: Error | undefined;
   private initializing = true;
   private disposed = false;
@@ -418,16 +444,22 @@ class DynamicInspectorSessionGroup implements InspectorSessionGroup {
     private readonly parent: CdpClient,
     private readonly discovery: NodeWorkerDiscovery,
     main: InspectorSession,
-    placement: { readonly targetIndex: number; readonly targetCount: number; readonly skipAllPauses: boolean },
+    placement: {
+      readonly targetIndex: number;
+      readonly targetCount: number;
+      readonly skipAllPauses: boolean;
+      readonly onWorkerChurn?: (endedWorkers: number, windowMs: number) => void;
+    },
   ) {
     this.targetIndex = placement.targetIndex;
     this.targetCount = placement.targetCount;
     this.skipAllPauses = placement.skipAllPauses;
+    this.churn = new WorkerChurnGuard(placement.onWorkerChurn);
     this.workerDiscoverySupported = discovery.supported;
     this.sessions.set("main", main);
     this.detachDiscoveryListeners = [
       discovery.onAttached((worker) => {
-        this.queueWorker(worker);
+        this.queueWorker(worker, true);
       }),
       discovery.onDetached((sessionId) => {
         void this.detachWorker(sessionId);
@@ -435,9 +467,17 @@ class DynamicInspectorSessionGroup implements InspectorSessionGroup {
     ];
   }
 
+  public get workersLeftAlone(): boolean {
+    return this.churn.tripped;
+  }
+
+  public get workersEndedWhileAttaching(): number {
+    return this.endedWhileAttachingCount;
+  }
+
   public async initialize(): Promise<void> {
     for (const worker of this.discovery.list()) {
-      this.queueWorker(worker);
+      this.queueWorker(worker, false);
     }
     await this.waitForPending();
     this.initializing = false;
@@ -520,9 +560,14 @@ class DynamicInspectorSessionGroup implements InspectorSessionGroup {
     this.parent.dispose();
   }
 
-  private queueWorker(worker: InspectorWorkerTarget): void {
-    if (this.disposed || this.sessions.has(worker.sessionId)) {
+  /** `started` tells a worker that Node reported as it started from one running already. */
+  private queueWorker(worker: InspectorWorkerTarget, started: boolean): void {
+    if (this.disposed || this.churn.tripped || this.sessions.has(worker.sessionId)) {
       return;
+    }
+    this.attachingSessionIds.add(worker.sessionId);
+    if (started) {
+      this.attachStartedAt.set(worker.sessionId, performance.now());
     }
     const pending = this.attachWorker(worker).catch((error: unknown) => {
       const normalized = error instanceof Error ? error : new Error("Worker inspector attachment failed");
@@ -534,6 +579,8 @@ class DynamicInspectorSessionGroup implements InspectorSessionGroup {
       }
     }).finally(() => {
       this.pending.delete(pending);
+      this.attachingSessionIds.delete(worker.sessionId);
+      this.detachedSessionIds.delete(worker.sessionId);
     });
     this.pending.add(pending);
   }
@@ -568,9 +615,20 @@ class DynamicInspectorSessionGroup implements InspectorSessionGroup {
   }
 
   private async detachWorker(sessionId: string): Promise<void> {
+    const attaching = this.attachingSessionIds.has(sessionId);
+    const startedAt = this.attachStartedAt.get(sessionId);
+    this.attachStartedAt.delete(sessionId);
+    if (startedAt !== undefined && (attaching || performance.now() - startedAt < EARLY_WORKER_END_MS)) {
+      this.churn.noteEnd();
+    }
     const session = this.sessions.get(sessionId);
     if (session === undefined) {
-      this.detachedSessionIds.add(sessionId);
+      // A worker still being set up is dropped once that ends. Any other was
+      // never set up, such as one started after the churn guard tripped.
+      if (attaching) {
+        this.endedWhileAttachingCount += 1;
+        this.detachedSessionIds.add(sessionId);
+      }
       return;
     }
     this.sessions.delete(sessionId);
@@ -636,8 +694,7 @@ export async function discoverNodeWorkerTargets(
   connectTimeoutMs = DEFAULT_CONNECT_TIMEOUT_MS,
   signal?: AbortSignal,
 ): Promise<NodeWorkerTargetsResult> {
-  throwIfConnectAborted(signal);
-  const client = await CdpClient.connect({ url: target.webSocketDebuggerUrl, connectTimeoutMs });
+  const client = await connectClient(target.webSocketDebuggerUrl, connectTimeoutMs, signal);
   let discovery: NodeWorkerDiscovery | undefined;
   try {
     return await abortableConnectStep(client, signal, async () => {
@@ -701,6 +758,8 @@ async function initSession(
     // no `debugger` statement can stop the target in between.
     await Promise.all([
       client.send("Runtime.enable"),
+      // Any isolate of a process started with --inspect-brk or --inspect-wait waits.
+      trackWaitingForDebugger(client, debuggerState),
       ...(skipAllPauses ? [client.send("Debugger.setSkipAllPauses", { skip: true })] : []),
       client.send(
         "Debugger.enable",
@@ -708,6 +767,9 @@ async function initSession(
         { progressEvents: ["Debugger.scriptParsed"] },
       ),
     ]);
+  } else {
+    // An evaluation in a waiting isolate must not await a promise; see evaluateGlobal.
+    await trackWaitingForDebugger(client, debuggerState);
   }
   return createSession(
     client,
@@ -835,6 +897,12 @@ function registerPauseTracking(
 ): void {
   client.on("Debugger.paused", (raw) => {
     const event = toPauseEvent(raw, performance.now(), scripts);
+    if (isOwnStartPause(event.reason, debuggerState)) {
+      client.send("Debugger.resume").catch(() => {
+        // The connection closed; nothing is left paused by this session.
+      });
+      return;
+    }
     debuggerState.paused = true;
     debuggerState.currentPause = event;
     if (pauseWaitGate.active) {

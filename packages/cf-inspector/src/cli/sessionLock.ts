@@ -299,9 +299,21 @@ function alreadyDebuggedError(owner: SessionLockMetadata): CfInspectorError {
   );
 }
 
+/**
+ * One spelling per address, as a URL parser reads it: `127.1` and
+ * `0x7f.0.0.1` are `127.0.0.1`, and every form of the IPv6 loopback is `[::1]`.
+ * Loopback names all map to `127.0.0.1`.
+ */
 function normalizeHost(host: string): string {
-  const normalized = host.trim().toLowerCase();
-  return normalized === "localhost" || normalized === "::1" ? "127.0.0.1" : normalized;
+  const trimmed = host.trim().toLowerCase();
+  const bracketed = trimmed.includes(":") && !trimmed.startsWith("[") ? `[${trimmed}]` : trimmed;
+  let hostname = trimmed;
+  try {
+    hostname = new URL(`http://${bracketed}`).hostname;
+  } catch {
+    // Not a host a URL can hold: keep it as written.
+  }
+  return hostname === "localhost" || hostname === "[::1]" ? "127.0.0.1" : hostname;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

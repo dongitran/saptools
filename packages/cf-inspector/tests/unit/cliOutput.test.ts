@@ -17,6 +17,7 @@ import {
   pauseEndedAt,
   warnOnMutationRisk,
   warnOnUnboundBreakpoints,
+  warnOnWorkerChurn,
 } from "../../src/cli/warnings.js";
 import type { InspectorSession } from "../../src/inspector/types.js";
 import type { LogpointEvent } from "../../src/logpoint/events.js";
@@ -335,9 +336,9 @@ describe("mutation warnings", () => {
 });
 
 describe("initial arming warnings", () => {
-  const sessionA = { target: { id: "a" } } as unknown as InspectorSession;
-  const sessionB = { target: { id: "b" } } as unknown as InspectorSession;
-  const late = { target: { id: "late" } } as unknown as InspectorSession;
+  const sessionA = { target: { id: "a" }, debuggerState: {} } as unknown as InspectorSession;
+  const sessionB = { target: { id: "b" }, debuggerState: {} } as unknown as InspectorSession;
+  const late = { target: { id: "late" }, debuggerState: {} } as unknown as InspectorSession;
   const unbound: BreakpointHandle = {
     breakpointId: "bp-a",
     file: "src/worker.js",
@@ -389,11 +390,61 @@ describe("initial arming warnings", () => {
     expect(output.match(/did not bind/g)).toHaveLength(1);
   });
 
+  it("only notes an unbound location when an initial worker ended before it was armed", () => {
+    // On a pool that recycles its workers, the isolates that loaded the file
+    // may all have ended, leaving only isolates that never load it.
+    const output = captureStderr(() => {
+      const warnings = new InitialArmingWarnings();
+      warnings.expect(sessionA);
+      warnings.expect(sessionB);
+      warnings.completeRegistration();
+      warnings.settle(sessionA, unbound);
+      warnings.settleEnded(sessionB);
+    });
+    expect(output).not.toContain("Check the path");
+    expect(output).toContain("did not bind in the isolates still attached");
+    expect(output).toContain("1 worker that ended before it was armed may have loaded it.");
+    expect(output).not.toContain("armed too");
+  });
+
   it("does not report before session registration is complete", () => {
     const output = captureStderr(() => {
       const warnings = new InitialArmingWarnings();
       warnings.expect(sessionA);
       warnings.settle(sessionA, unbound);
+    });
+    expect(output).toBe("");
+  });
+
+  it("notes an unbound location once the session group leaves new workers alone", () => {
+    const output = captureStderr(() => {
+      const warnings = new InitialArmingWarnings({ workersLeftAlone: true });
+      warnings.expect(sessionA);
+      warnings.completeRegistration();
+      warnings.settle(sessionA, unbound);
+    });
+    expect(output).toContain("workers are no longer set up");
+  });
+
+  it("counts the workers that ended while the session group was still setting them up", () => {
+    const output = captureStderr(() => {
+      const warnings = new InitialArmingWarnings({ workersEndedWhileAttaching: 3 });
+      warnings.expect(sessionA);
+      warnings.completeRegistration();
+      warnings.settle(sessionA, unbound);
+    });
+    expect(output).toContain("3 workers that ended before they were armed may have loaded it.");
+    expect(output).not.toContain("Check the path");
+  });
+
+  it("stays silent about an unbound location in a target this command let run", () => {
+    // A target that waited for a debugger had loaded none of its files yet.
+    const started = { target: { id: "main" }, debuggerState: { startedFromWait: true } } as unknown as InspectorSession;
+    const output = captureStderr(() => {
+      const warnings = new InitialArmingWarnings();
+      warnings.expect(started);
+      warnings.completeRegistration();
+      warnings.settle(started, unbound);
     });
     expect(output).toBe("");
   });
@@ -437,6 +488,15 @@ describe("worker diagnostics", () => {
     expect(output).toContain("--target <index>");
     expect(output).toContain("main isolate");
     expect(output).toContain("--worker-id <id>");
+  });
+
+  it("says why workers that start after fast worker churn are not debugged", () => {
+    const output = captureStderr(() => {
+      warnOnWorkerChurn(10, 10_000);
+    });
+    expect(output).toContain("10 workers ended right after being set up, all within 10 s");
+    expect(output).toContain("not debugged");
+    expect(output).toContain("--main-only");
   });
 
   it("does not warn when raw-target and worker selectors are explicit", () => {
@@ -528,6 +588,17 @@ describe("worker diagnostics", () => {
       ]);
     });
     expect(output.match(/src\/router\.js:140 resolved to line 141/g)).toHaveLength(1);
+  });
+
+  it("notes, rather than blaming the path, that new workers are no longer set up", () => {
+    const output = captureStderr(() => {
+      warnOnUnboundBreakpoints([
+        { breakpointId: "main-1", file: "src/worker.js", line: 8, urlRegex: "worker", resolvedLocations: [] },
+      ], { workersLeftAlone: true });
+    });
+    expect(output).toContain("note: breakpoint src/worker.js:8 did not bind in the isolates attached");
+    expect(output).toContain("workers are no longer set up");
+    expect(output).not.toContain("did not bind to any loaded script");
   });
 
   it("does not warn about a move when any isolate bound the exact line", () => {
