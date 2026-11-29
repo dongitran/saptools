@@ -182,6 +182,9 @@ function buildContainerWriters(): readonly string[] {
     "emit(\"[\");",
     "for (let i = 0; i < array.length && room > 0; i += 1) {",
     "if (i > 0) { emit(\",\"); }",
+    // The separator may have used up the budget: then the element cannot show,
+    // and it is not read.
+    "if (room <= 0) { break; }",
     "const element = resolve(array[i], text(i));",
     "if (writable(element)) { write(element); } else { emit(\"null\"); }",
     "}",
@@ -192,6 +195,7 @@ function buildContainerWriters(): readonly string[] {
     "let i = 0;",
     "for (; i < typed.length && room > 0; i += 1) {",
     "emit((i > 0 ? \",\" : \"\") + json.stringify(text(i)) + \":\");",
+    "if (room <= 0) { break; }",
     "write(resolve(typed[i], text(i)));",
     "}",
     // Named properties follow the elements, as in JSON.stringify. Listing them

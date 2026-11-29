@@ -181,6 +181,21 @@ describe("buildLogpointCondition", () => {
     expect(event["v"]).toBe(`{"a":1,"${"k".repeat(92)}`);
   });
 
+  it("does not read an array element once the separator before it used up the budget", () => {
+    const list = [
+      "(() => {",
+      "globalThis.__reads = 0;",
+      "const list = [1, 0];",
+      "Object.defineProperty(list, 1, { enumerable: true, get() { globalThis.__reads += 1; return 2; } });",
+      "return list;",
+      "})()",
+    ].join(" ");
+    // "[1," uses all three characters of a limit of two plus one.
+    const evaluation = evaluateInFrame(`${buildLogpointCondition(sentinel, list, { maxValueLength: 2 })} || globalThis.__reads`);
+    expect(evaluation.results).toEqual([0]);
+    expect((JSON.parse(evaluation.payloads[0] ?? "{}") as Record<string, unknown>)["v"]).toBe("[1");
+  });
+
   it("still leaves out a property with a long name whose value JSON leaves out", () => {
     const skipped = "(() => { const o = {}; o[\"k\".repeat(200)] = undefined; o.b = 1; return o; })()";
     expect(payloadsOf(buildLogpointCondition(sentinel, skipped, { maxValueLength: 100 }))[0]).toMatchObject({ v: "{\"b\":1}" });
