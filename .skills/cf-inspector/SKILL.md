@@ -224,7 +224,9 @@ When a breakpoint does not bind:
 Before retrying, use `check-breakpoint` with the same file and
 `--remote-root`. `script-not-loaded` means the file/path mapping does not match
 any loaded script; `unbreakable` means the file is loaded but the exact line is
-not executable; `breakable` reports concrete locations across attached isolates.
+not executable, and each script's `movedTo` names the line V8 would bind a
+breakpoint to instead; `breakable` reports concrete locations across attached
+isolates. A script entry with `error` could not be checked.
 
 ```bash
 cf-inspector check-breakpoint --port 9229 --bp dist/handler.js:42
@@ -241,6 +243,8 @@ Pass comma-separated expressions with `--capture` or `--stack-captures`. The par
 Use `--include-scopes` only when local scope expansion is needed. Scope capture can be large and may expose secrets.
 
 Use `--max-value-length <chars>` when values can be large. Default capture output is bounded, but captured object JSON can still contain sensitive data.
+
+Arrays longer than 1000 elements are read only as far as they are shown, but strings inside a shorter array or inside an object, and every property of an object, are read in full while the target is paused. For an array of large strings or an object with a huge number of keys, capture a narrower expression, such as `items.length`, `items.slice(0, 5)`, or `Object.keys(map).length`.
 
 Use `--stack-depth <n>` and `--stack-captures <expr,...>` for call stack questions. Stack depth is clamped by implementation.
 
@@ -264,7 +268,7 @@ Default command output is JSON except stream trailers:
 
 - `snapshot`, `exception`, `eval`, `list-scripts`, and `attach` print formatted JSON to stdout.
 - `log` and `watch` print one compact JSON object per event to stdout.
-- `log` and `watch` write a JSON summary trailer to stderr in JSON mode, such as `{"stopped":"max-events","emitted":3}`.
+- `log` and `watch` write a JSON summary trailer to stderr in JSON mode, such as `{"stopped":"max-events","emitted":3}`. `stopped` is `duration`, `max-events`, `signal`, `transport-closed` (the connection went, for example because the target exited), or `output-closed` (the reader of stdout went away, as with `| head -n 1`).
 - With `--ready-event`, `snapshot`, `watch`, `exception`, and `log` first write one versioned `{"event":"breakpoint-armed",...}` JSON line to stderr after arming. Treat it separately from stream summary trailers.
 - `eval` exits non-zero when JSON output contains `exceptionDetails`.
 

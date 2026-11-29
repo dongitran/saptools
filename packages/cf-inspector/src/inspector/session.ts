@@ -5,7 +5,7 @@ import { CfInspectorError } from "../types.js";
 import type { InspectorConnectOptions, PauseEvent, ScriptInfo } from "../types.js";
 
 import { asString, isRecord, toPauseEvent, toScriptInfo } from "./conversions.js";
-import { discoverInspectorTargets } from "./discovery.js";
+import { connectAbortedError, discoverInspectorTargets } from "./discovery.js";
 import type { InspectorTarget } from "./discovery.js";
 import type {
   DebuggerState,
@@ -179,10 +179,6 @@ export async function startNodeWorkerDiscovery(client: CdpClient): Promise<NodeW
   return discovery;
 }
 
-function connectAbortedError(): CfInspectorError {
-  return new CfInspectorError("ABORTED", "Interrupted while connecting to the inspector");
-}
-
 function throwIfConnectAborted(signal: AbortSignal | undefined): void {
   if (signal?.aborted === true) {
     throw connectAbortedError();
@@ -216,20 +212,35 @@ async function abortableConnectStep<T>(
   }
 }
 
-export async function connectInspector(options: InspectorConnectOptions): Promise<InspectorSession> {
+interface SelectedTarget {
+  readonly target: InspectorTarget;
+  readonly targetIndex: number;
+  readonly targetCount: number;
+}
+
+/** Reads `/json/list` and picks the target at `options.targetIndex` (default 0). */
+async function selectTarget(
+  options: Pick<InspectorConnectOptions, "host" | "port" | "targetIndex" | "signal">,
+  connectTimeoutMs: number,
+): Promise<SelectedTarget> {
   const host = options.host ?? DEFAULT_HOST;
-  const connectTimeoutMs = options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
   throwIfConnectAborted(options.signal);
-  const targets = await discoverInspectorTargets(host, options.port, connectTimeoutMs);
+  const targets = await discoverInspectorTargets(host, options.port, connectTimeoutMs, options.signal);
   const targetIndex = options.targetIndex ?? 0;
   const target = targets[targetIndex];
-  if (!target) {
+  if (target === undefined) {
     throw new CfInspectorError(
       "INSPECTOR_DISCOVERY_FAILED",
       `No inspector target at index ${targetIndex.toString()} on ${host}:${options.port.toString()} (available: ${targets.length.toString()})`,
     );
   }
   throwIfConnectAborted(options.signal);
+  return { target, targetIndex, targetCount: targets.length };
+}
+
+export async function connectInspector(options: InspectorConnectOptions): Promise<InspectorSession> {
+  const connectTimeoutMs = options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
+  const { target, targetIndex, targetCount } = await selectTarget(options, connectTimeoutMs);
   const client = await CdpClient.connect({
     url: target.webSocketDebuggerUrl,
     connectTimeoutMs,
@@ -243,19 +254,21 @@ export async function connectInspector(options: InspectorConnectOptions): Promis
         // Independent CDP domains: sent together to save a round trip.
         const [, session] = await Promise.all([
           workerDiscovery.enable(),
-          initSession(client, target, { kind: "main" }, enableDomains, skipAllPauses),
+          initSession(client, target, { kind: "main" }, { enableDomains, skipAllPauses }),
         ]);
-        return withWorkerMetadata(session, workerDiscovery, targetIndex, targets.length);
+        return withWorkerMetadata(session, workerDiscovery, targetIndex, targetCount);
       }
       await workerDiscovery.enable();
-      return await initWorkerSession(
+      const workerSession = await initWorkerSession(
         client,
         workerDiscovery,
         { workerIndex: options.workerIndex, workerId: options.workerId },
         targetIndex,
-        targets.length,
+        targetCount,
         { enableDomains, skipAllPauses },
       );
+      await releaseWorkerOnTargetExit(client, workerSession);
+      return workerSession;
     });
   } catch (err: unknown) {
     // The inspector handshake failed before the session reached the caller.
@@ -309,43 +322,55 @@ async function initWorkerSession(
   const session = await initSession(client, workerToInspectorTarget(worker), {
     kind: "worker",
     workerId: worker.workerId,
-  }, setup.enableDomains, setup.skipAllPauses);
+  }, setup);
   return withWorkerMetadata(session, discovery, targetIndex, targetCount, workerIndex, parent);
+}
+
+interface ExitRelay {
+  readonly onTargetExit: () => void;
+  readonly attach: (group: DynamicInspectorSessionGroup) => void;
+}
+
+/**
+ * Passes the main isolate's exit to the group once it exists, which releases
+ * its workers before it closes the connection. While the group is still being
+ * set up there are no workers to release, and the connection simply closes.
+ */
+function createExitRelay(parent: CdpClient): ExitRelay {
+  let release = (): void => {
+    parent.dispose(targetExitError());
+  };
+  return {
+    onTargetExit: (): void => {
+      release();
+    },
+    attach: (group): void => {
+      release = (): void => {
+        void group.releaseForTargetExit();
+      };
+    },
+  };
 }
 
 export async function connectInspectorGroup(
   options: Omit<InspectorConnectOptions, "workerIndex" | "workerId" | "enableDomains">,
 ): Promise<InspectorSessionGroup> {
-  const host = options.host ?? DEFAULT_HOST;
   const connectTimeoutMs = options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
-  throwIfConnectAborted(options.signal);
-  const targets = await discoverInspectorTargets(host, options.port, connectTimeoutMs);
-  const targetIndex = options.targetIndex ?? 0;
-  const target = targets[targetIndex];
-  if (target === undefined) {
-    throw new CfInspectorError(
-      "INSPECTOR_DISCOVERY_FAILED",
-      `No inspector target at index ${targetIndex.toString()} on ${host}:${options.port.toString()} (available: ${targets.length.toString()})`,
-    );
-  }
-  throwIfConnectAborted(options.signal);
+  const { target, targetIndex, targetCount } = await selectTarget(options, connectTimeoutMs);
   const parent = await CdpClient.connect({ url: target.webSocketDebuggerUrl, connectTimeoutMs });
   const discovery = new NodeWorkerDiscovery(parent);
   const skipAllPauses = options.skipAllPauses === true;
+  const exitRelay = createExitRelay(parent);
   try {
     return await abortableConnectStep(parent, options.signal, async () => {
       // Independent CDP domains: sent together to save a round trip. Workers
       // reported meanwhile are kept by the discovery and attached below.
       const [, main] = await Promise.all([
         discovery.enable(),
-        initSession(parent, target, { kind: "main" }, true, skipAllPauses),
+        initSession(parent, target, { kind: "main" }, { skipAllPauses, onTargetExit: exitRelay.onTargetExit }),
       ]);
-      const group = new DynamicInspectorSessionGroup(
-        parent,
-        discovery,
-        main,
-        { targetIndex, targetCount: targets.length, skipAllPauses },
-      );
+      const group = new DynamicInspectorSessionGroup(parent, discovery, main, { targetIndex, targetCount, skipAllPauses });
+      exitRelay.attach(group);
       await group.initialize();
       return group;
     });
@@ -364,6 +389,8 @@ class DynamicInspectorSessionGroup implements InspectorSessionGroup {
   private readonly errorListeners = new Set<(error: Error) => void>();
   private readonly pending = new Set<Promise<void>>();
   private readonly detachedSessionIds = new Set<string>();
+  /** Clients of workers whose session is still being set up. */
+  private readonly attachingClients = new Set<CdpClient>();
   private readonly detachDiscoveryListeners: readonly (() => void)[];
   private initializationError: Error | undefined;
   private initializing = true;
@@ -434,6 +461,20 @@ class DynamicInspectorSessionGroup implements InspectorSessionGroup {
     };
   }
 
+  /**
+   * Called once the main isolate's default context is destroyed, that is,
+   * when the process is exiting. Node waits for attached clients before it
+   * lets the process end, and a worker left paused never ends, so every
+   * worker is released before the connection is closed.
+   */
+  public async releaseForTargetExit(): Promise<void> {
+    const main = this.sessions.get("main");
+    const workers = this.list().filter((session) => session !== main).map((session) => session.client);
+    // A worker still being attached has no session yet, but it may be paused.
+    await Promise.allSettled([...workers, ...this.attachingClients].map(releaseWorker));
+    this.parent.dispose(targetExitError());
+  }
+
   public async dispose(): Promise<void> {
     if (this.disposed) {
       return;
@@ -486,11 +527,14 @@ class DynamicInspectorSessionGroup implements InspectorSessionGroup {
 
   private async attachWorker(worker: InspectorWorkerTarget): Promise<void> {
     const client = await createNodeWorkerClient(this.parent, worker.sessionId);
+    this.attachingClients.add(client);
     try {
       const session = await initSession(client, workerToInspectorTarget(worker), {
         kind: "worker",
         workerId: worker.workerId,
-      }, true, this.skipAllPauses);
+      }, { skipAllPauses: this.skipAllPauses }).finally(() => {
+        this.attachingClients.delete(client);
+      });
       if (this.disposed || this.detachedSessionIds.delete(worker.sessionId)) {
         await session.dispose();
         return;
@@ -501,7 +545,10 @@ class DynamicInspectorSessionGroup implements InspectorSessionGroup {
       }
     } catch (error: unknown) {
       client.dispose();
-      if (!this.disposed) {
+      // A worker that ended while it was being attached, as a pool recycles
+      // its workers, is simply gone: Node reports it detached before its
+      // pending messages fail.
+      if (!this.disposed && !this.detachedSessionIds.delete(worker.sessionId)) {
         throw error;
       }
     }
@@ -581,13 +628,28 @@ export async function discoverNodeWorkerTargets(
   }
 }
 
+interface SessionSetup {
+  /** Enable the Runtime and Debugger domains (default: true). */
+  readonly enableDomains?: boolean;
+  /** Skip every pause, set before the Debugger domain is enabled (default: false). */
+  readonly skipAllPauses?: boolean;
+  /**
+   * Called on a main isolate when its default context is destroyed, which is
+   * the process exiting (default: close the connection). Node waits for
+   * attached clients before it lets the process end. A worker's own exit is
+   * handled by NodeWorker.detachedFromWorker instead.
+   */
+  readonly onTargetExit?: () => void;
+}
+
 async function initSession(
   client: CdpClient,
   target: InspectorSession["target"],
   isolate: NonNullable<InspectorSession["isolate"]>,
-  enableDomains = true,
-  skipAllPauses = false,
+  setup: SessionSetup = {},
 ): Promise<InspectorSession> {
+  const enableDomains = setup.enableDomains !== false;
+  const skipAllPauses = setup.skipAllPauses === true;
   const scripts = new Map<string, ScriptInfo>();
   const pauseBuffer: PauseEvent[] = [];
   const pauseWaitGate = { active: false };
@@ -595,7 +657,11 @@ async function initSession(
   if (enableDomains) {
     registerScriptTracking(client, scripts);
     registerPauseTracking(client, scripts, pauseBuffer, pauseWaitGate, debuggerState);
-    registerExitTracking(client);
+    if (isolate.kind === "main") {
+      registerExitTracking(client, setup.onTargetExit ?? ((): void => {
+        client.dispose(targetExitError());
+      }));
+    }
     // Independent domains: sent together to save a round trip. Debugger.enable
     // answers after one scriptParsed per loaded script; a large app sends many
     // megabytes, so the request times out only once that stream stalls.
@@ -616,14 +682,21 @@ async function initSession(
   );
 }
 
+function targetExitError(): CfInspectorError {
+  return new CfInspectorError(
+    "INSPECTOR_CONNECTION_FAILED",
+    "The target process is exiting; the inspector connection was closed to let it exit",
+  );
+}
+
 /**
- * Closes the connection once the isolate's default context is destroyed,
- * which is the process or worker exiting. Node then waits for every attached
- * client to disconnect before it lets the process end, so staying connected
- * would hold a stopping app, such as one being restarted, until the command
- * itself ended.
+ * Calls `onExit` once the main isolate's default context is destroyed, which
+ * is the process exiting. Node then waits for every attached client to
+ * disconnect before it lets the process end, so staying connected would hold
+ * a stopping app, such as one being restarted, until the command itself
+ * ended.
  */
-function registerExitTracking(client: CdpClient): void {
+function registerExitTracking(client: CdpClient, onExit: () => void): void {
   const defaultContexts = new Set<number>();
   client.on("Runtime.executionContextCreated", (raw) => {
     const context = isRecord(raw) ? raw["context"] : undefined;
@@ -638,12 +711,55 @@ function registerExitTracking(client: CdpClient): void {
   client.on("Runtime.executionContextDestroyed", (raw) => {
     const contextId = isRecord(raw) ? raw["executionContextId"] : undefined;
     if (typeof contextId === "number" && defaultContexts.has(contextId)) {
-      client.dispose(new CfInspectorError(
-        "INSPECTOR_CONNECTION_FAILED",
-        "The target is exiting; the inspector connection was closed so that it can",
-      ));
+      defaultContexts.delete(contextId);
+      onExit();
     }
   });
+}
+
+/** Resolves when `work` settles or after `ms`, whichever comes first. */
+async function settleWithin(work: Promise<unknown>, ms: number): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  await Promise.race([
+    Promise.allSettled([work]),
+    new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, ms);
+    }),
+  ]);
+  clearTimeout(timer);
+}
+
+/**
+ * With one worker pinned, nothing tracks the main isolate on `parent`, so the
+ * process's exit is learned from Node itself: asked to, it reports
+ * `NodeRuntime.waitingForDisconnect` once the process ends and waits for this
+ * client. The worker is released, then the connection closed, as a group
+ * does. A runtime without that notification keeps the process until the
+ * command ends, as before.
+ */
+async function releaseWorkerOnTargetExit(parent: CdpClient, worker: InspectorSession): Promise<void> {
+  parent.on("NodeRuntime.waitingForDisconnect", () => {
+    void releaseWorker(worker.client).then(() => {
+      parent.dispose(targetExitError());
+    });
+  });
+  try {
+    await parent.send("NodeRuntime.notifyWhenWaitingForDisconnect", { enabled: true });
+  } catch {
+    // Not supported here: the command ends on its own terms instead.
+  }
+}
+
+/**
+ * Lets a worker run on while its process exits: it skips every further pause
+ * and resumes if it is paused. A worker left paused keeps the process alive
+ * for good, because Node waits for it.
+ */
+async function releaseWorker(client: CdpClient): Promise<void> {
+  await settleWithin(Promise.allSettled([
+    client.send("Debugger.setSkipAllPauses", { skip: true }),
+    client.send("Debugger.resume"),
+  ]), 1_000);
 }
 
 function registerScriptTracking(client: CdpClient, scripts: Map<string, ScriptInfo>): void {

@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
+import { existsSync, readdirSync } from "node:fs";
 import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -213,6 +214,43 @@ test("a SIGKILL-stale lock is reclaimed by the next real CLI session", async () 
     await rm(stateRoot, { recursive: true, force: true });
   }
 });
+
+test("log writes its trailer only once it has released the target lock", async () => {
+  ensureCliBuilt();
+  const fixture = await spawnFixture();
+  const stateRoot = await mkdtemp(join(tmpdir(), "cf-inspector-log-trailer-lock-e2e-"));
+  const run = spawnCli([
+    "log", "--port", fixture.port.toString(), "--at", "fixtures/sample-app.mjs:14",
+    "--expr", "counter", "--max-events", "1", "--duration", "20",
+  ], { CF_INSPECTOR_STATE_DIR: stateRoot, SAPTOOLS_AUTO_UPDATE: "off" });
+  try {
+    // A command chained on the trailer must find the target free, so the
+    // lock is checked the moment the trailer arrives.
+    const locksAtTrailer = await new Promise<number>((resolveTrailer, rejectTrailer) => {
+      let stderr = "";
+      run.child.stderr?.on("data", (chunk: Buffer) => {
+        stderr += chunk.toString("utf8");
+        if (stderr.includes("\"stopped\"")) {
+          resolveTrailer(countLockFiles(stateRoot));
+        }
+      });
+      run.child.once("exit", () => {
+        rejectTrailer(new Error(`log ended without a trailer: ${stderr}`));
+      });
+    });
+    expect(locksAtTrailer).toBe(0);
+    expect((await run.result).exitCode).toBe(0);
+  } finally {
+    await stop(run.child);
+    await fixture.close();
+    await rm(stateRoot, { recursive: true, force: true });
+  }
+});
+
+function countLockFiles(stateRoot: string): number {
+  const directory = join(stateRoot, "cf-inspector", "locks");
+  return existsSync(directory) ? readdirSync(directory).length : 0;
+}
 
 function spawnCli(args: readonly string[], env: Readonly<Record<string, string>>): RunningCli {
   const child = spawn(process.execPath, [CLI_PATH, ...args], {

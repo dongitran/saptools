@@ -1,5 +1,59 @@
 # Changelog
 
+## 0.10.2
+
+### Fixed
+
+- A worker that ends on its own no longer ends `log`, `watch`, `snapshot`, or `exception` (a regression in 0.10.1).
+  - When a pool recycled a worker, `log` stopped with `transport-closed`, and the other commands failed with `INSPECTOR_CONNECTION_FAILED` before their timeout.
+  - Only the exit of the main isolate now closes the connection. A worker's own exit ends only that worker's session, also while the worker is still being attached.
+- The target can exit while a command keeps one of its workers paused (a regression in 0.10.1).
+  - The connection used to close with the worker still paused. Node then waited for that worker for good, and the process hung until it was killed.
+  - The command now resumes every worker and makes it skip further pauses before it disconnects.
+  - `watch` ends with its `transport-closed` trailer whether or not it had a worker paused, without a resume warning. Before, it failed with `INSPECTOR_CONNECTION_FAILED` and no trailer when nothing was paused.
+- With `--worker-id` or `--worker`, the target can exit while the command runs. The process used to wait until the command ended on its own. Node now reports that it is waiting for the debugger to disconnect, and the command releases its worker and disconnects.
+- `watch` and `log` no longer crash when the reader of stdout goes away, as with `| head -n 1`.
+  - The next write failed with an unhandled `EPIPE`. Workers stayed paused, the target lock stayed in place, and in Cloud Foundry mode the tunnel stayed open.
+  - They now stop as on a signal, resume what they paused, and end with `{"stopped":"output-closed"}`. Every command ignores a write to a closed stdout or stderr.
+- After a signal during a slow connection, `log` and `watch` exit within about a second instead of 30 s. Closing the WebSocket no longer waits for an answer from an inspector that is still sending the scripts it has loaded.
+- Signals are no longer ignored in two places:
+  - while `/json/list` or `/json/version` gets no answer, for every command including `list-targets` and `attach`. Discovery kept retrying for 5 s and then failed with `INSPECTOR_DISCOVERY_FAILED`;
+  - while `eval` waits for its expression. It now stops waiting at once and reports `ABORTED`; the expression may still run to its end in the target.
+- `log` and `watch` write their trailer even when closing the tunnel fails after the stream ended, and then report that error.
+- An array subclass longer than 1000 elements shows its first elements again (a regression in 0.10.1). Its bounded read used `Array.prototype.slice`, which the side-effect guard refuses for a subclass. Array subclasses now render as JSON arrays.
+- `omittedCount` no longer counts an array's own `length` property. A 1000-element array with 20 elements shown reports 980, not 981.
+- A thrown array renders as an array, as a captured one does, and a large one is read only as far as it is shown.
+- `log` writes its trailer once it has released the target lock and closed the tunnel. A command started on the trailer used to get `TARGET_ALREADY_DEBUGGED`.
+- `check-breakpoint`:
+  - no longer fails as a whole on a script whose break locations V8 cannot list, such as `node:internal/timers`;
+  - reports `movedTo` for a line without code: the line that V8 moves a breakpoint to, and where `log` and `snapshot` bind it;
+  - fails with `INSPECTOR_CONNECTION_FAILED` when the connection is lost, rather than with a check error.
+- Logpoint values:
+  - `NaN`, `Infinity`, `-Infinity`, and `-0` arrive as such instead of `null` and `0`, also inside an object or array, where JSON has no form for them and they are written as text;
+  - a BigInt inside an object is written as `"<digits>n"`, and a reference back to an enclosing object as `"[Circular]"`, instead of an error. A BigInt with more than four times `--max-value-length` digits is written as `[BigInt of more than N digits]`, since its digits alone take long to compute;
+  - objects and arrays are written by a serializer of the logpoint's own that stops once the text passes `--max-value-length`. A long string or property name is cut before it is escaped, and an array, typed array, or object is read only as far as its entries still show, so the getters of the rest do not run. A large value, a long nested string, or a graph of shared references used to be serialized in full on every hit before it was cut. The text is otherwise what JSON.stringify writes. For a value longer than the limit, `originalLength` now counts what was rendered;
+  - getters on the value run once;
+  - error messages are cut to `--max-value-length` inside the inspectee, as values are.
+- `--remote-root` paths of two segments, such as `/opt/ms`, `/srv/gm`, or `/data/v`, are paths. A `/pattern/flags` value is a regex only when the pattern uses regex syntax.
+- "Preparing the Cloud Foundry debugger..." is printed once.
+- `CdpClient` and `CdpSendOptions` are exported as types, as the 0.10.1 notes said.
+
+### Changed
+
+- `list-scripts` JSON reports an inline source map as `inlineSourceMap: true` instead of its `data:` URL, which can hold megabytes.
+- `check-breakpoint` script entries can carry `movedTo` and `error`. The command fails only when no matching script could be checked.
+- `log` and `watch` trailers can report `"stopped":"output-closed"`.
+- The target-exit error reads "The target process is exiting; the inspector connection was closed to let it exit".
+
+### Added
+
+- `discoverInspectorTargets` and `fetchInspectorVersion` accept an optional `signal`.
+
+### Known limitations
+
+- Strings inside an array of 1000 elements or fewer, or inside an object, are still read in full, as is every property of an object. A capture of such a value can pause the target for seconds and can exceed the 512 MiB message limit. Capture a narrower expression for it, such as `items.length` or `items.slice(0, 5)`.
+- A logpoint on an object with hundreds of thousands of properties still lists all their names on every hit, which V8 does before any of them can be read: about 30 ms for 200,000 names.
+
 ## 0.10.1
 
 ### Fixed

@@ -3,9 +3,11 @@ import type { CdpProperty, InspectorSession } from "../inspector/types.js";
 import type { VariableSnapshot } from "../types.js";
 
 import {
+  ARRAY_DESCRIPTION,
   formatPrimitive,
   isPrimitive,
   limitValueLength,
+  markArrayVariable,
   textTruncationFields,
 } from "./values.js";
 
@@ -20,8 +22,6 @@ export const MAX_VARIABLE_DEPTH = 2;
  * Only the elements that are shown are read instead.
  */
 export const LARGE_ARRAY_LENGTH = 1_000;
-
-const ARRAY_LIKE_DESCRIPTION = /^[A-Za-z_$][\w$]*\((\d+)\)$/u;
 
 interface DescribedProperty {
   value: string;
@@ -47,7 +47,7 @@ export function arrayLengthOf(remote: RemoteObjectShape | undefined): number | u
     return undefined;
   }
   const match = typeof remote.description === "string"
-    ? ARRAY_LIKE_DESCRIPTION.exec(remote.description)
+    ? ARRAY_DESCRIPTION.exec(remote.description)
     : null;
   return match?.[1] === undefined ? undefined : Number(match[1]);
 }
@@ -144,8 +144,22 @@ function isIndexName(name: unknown): boolean {
 }
 
 /**
- * The first `count` elements of a large array, read through a short slice of
- * it; holes are left out. The slice inherits the object group of the array,
+ * Copies the first `count` elements into a new array, element by element and
+ * leaving holes out. `Array.prototype.slice` would construct an array
+ * subclass through its constructor, which the side-effect guard refuses.
+ */
+const COPY_ARRAY_HEAD = [
+  "function (count) {",
+  "  const head = [];",
+  "  const end = Math.min(this.length, count);",
+  "  for (let i = 0; i < end; i += 1) { if (i in this) { head[i] = this[i]; } }",
+  "  return head;",
+  "}",
+].join("\n");
+
+/**
+ * The first `count` elements of a large array, read through a short copy of
+ * them; holes are left out. The copy inherits the object group of the array,
  * so it is released with the capture.
  */
 async function readArrayHead(
@@ -158,7 +172,7 @@ async function readArrayHead(
       "Runtime.callFunctionOn",
       {
         objectId,
-        functionDeclaration: "function (count) { return Array.prototype.slice.call(this, 0, count); }",
+        functionDeclaration: COPY_ARRAY_HEAD,
         arguments: [{ value: count }],
         silent: true,
         generatePreview: false,
@@ -175,6 +189,17 @@ async function readArrayHead(
   }
 }
 
+/**
+ * The own properties that count as entries of an object. An array's own
+ * `length` is not one: it is shown when there is room, but never counted as
+ * omitted.
+ */
+function countEntries(properties: readonly CdpProperty[], arrayLength: number | undefined): number {
+  return arrayLength === undefined
+    ? properties.length
+    : properties.filter((prop) => prop.name !== "length").length;
+}
+
 async function readPropertiesWithin(
   session: InspectorSession,
   objectId: string,
@@ -183,13 +208,13 @@ async function readPropertiesWithin(
 ): Promise<PropertyRead> {
   if (arrayLength === undefined || arrayLength <= LARGE_ARRAY_LENGTH) {
     const properties = await readOwnProperties(session, objectId);
-    return { properties, total: properties.length };
+    return { properties, total: countEntries(properties, arrayLength) };
   }
   const [named, head] = await Promise.all([
     getProperties(session, objectId, { generatePreview: false, nonIndexedPropertiesOnly: true }),
     readArrayHead(session, objectId, limit),
   ]);
-  return { properties: [...head, ...named], total: arrayLength + named.length };
+  return { properties: [...head, ...named], total: arrayLength + countEntries(named, arrayLength) };
 }
 
 export async function captureProperties(
@@ -201,10 +226,21 @@ export async function captureProperties(
   arrayLength?: number,
 ): Promise<CapturedProperties> {
   const read = await readPropertiesWithin(session, objectId, limit, arrayLength);
-  return await captureFetchedProperties(session, read.properties, limit, depth, maxValueLength, read.total);
+  return await captureFetchedProperties(
+    session,
+    read.properties,
+    limit,
+    depth,
+    maxValueLength,
+    read.total,
+    arrayLength,
+  );
 }
 
-/** Like `captureProperties`, for properties the caller has already read. */
+/**
+ * Like `captureProperties`, for properties the caller has already read.
+ * `total` counts entries as `countEntries` does for `arrayLength`.
+ */
 export async function captureFetchedProperties(
   session: InspectorSession,
   properties: readonly CdpProperty[],
@@ -212,6 +248,7 @@ export async function captureFetchedProperties(
   depth: number,
   maxValueLength: number,
   total = properties.length,
+  arrayLength?: number,
 ): Promise<CapturedProperties> {
   const limited = properties.slice(0, limit);
   const variables = await Promise.all(
@@ -219,7 +256,7 @@ export async function captureFetchedProperties(
       return await captureProperty(session, prop, depth, maxValueLength);
     }),
   );
-  const omittedCount = Math.max(total - limited.length, 0);
+  const omittedCount = Math.max(total - countEntries(limited, arrayLength), 0);
   return omittedCount === 0 ? { variables } : { variables, omittedCount };
 }
 
@@ -249,9 +286,10 @@ async function captureProperty(
     ? withType
     : { ...withType, children };
   const omittedCount = capturedChildren?.omittedCount ?? 0;
-  return omittedCount === 0
+  const variable = omittedCount === 0
     ? withChildren
-    : { ...withChildren, truncated: true, omittedCount };
+    : { ...withChildren, truncated: true as const, omittedCount };
+  return described.arrayLength === undefined ? variable : markArrayVariable(variable);
 }
 
 async function capturePropertyChildren(
@@ -287,11 +325,11 @@ async function countDepthOmissions(
 ): Promise<CapturedProperties | undefined> {
   try {
     const count = arrayLength === undefined || arrayLength <= LARGE_ARRAY_LENGTH
-      ? (await readOwnProperties(session, objectId)).length
-      : arrayLength + (await getProperties(session, objectId, {
+      ? countEntries(await readOwnProperties(session, objectId), arrayLength)
+      : arrayLength + countEntries(await getProperties(session, objectId, {
         generatePreview: false,
         nonIndexedPropertiesOnly: true,
-      })).length;
+      }), arrayLength);
     return count === 0 ? undefined : { variables: [], omittedCount: count };
   } catch {
     return undefined;

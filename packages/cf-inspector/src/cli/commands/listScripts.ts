@@ -64,11 +64,20 @@ export function warnOnListScriptsSelection(
   );
 }
 
-function collectListedScripts(sessions: readonly InspectorSession[]): readonly ListedScriptInfo[] {
-  return sessions.flatMap((session) => listScripts(session).map((script) => ({
-    ...script,
-    isolate: session.isolate ?? { kind: "main" },
-  })));
+/**
+ * The scripts of every session, tagged with their isolate. An inline source
+ * map is flagged rather than printed: its data URL can hold a whole bundle's
+ * map, megabytes across an app.
+ */
+export function collectListedScripts(sessions: readonly InspectorSession[]): readonly ListedScriptInfo[] {
+  return sessions.flatMap((session) => listScripts(session).map((script): ListedScriptInfo => {
+    const isolate = session.isolate ?? { kind: "main" };
+    if (script.sourceMapURL?.startsWith("data:") !== true) {
+      return { ...script, isolate };
+    }
+    const { sourceMapURL: inlineMap, ...rest } = script;
+    return { ...rest, inlineSourceMap: true, isolate };
+  }));
 }
 
 function formatIsolate(isolate: InspectorIsolate): string {
@@ -80,7 +89,7 @@ export async function handleListTargets(opts: ListTargetsCommandOptions): Promis
   await withTerminationSignal(async (signal) => {
     const tunnel = await openTarget(target, undefined, signal);
     try {
-      const targets = await discoverInspectorTargets(tunnel.host, tunnel.port, 5_000);
+      const targets = await discoverInspectorTargets(tunnel.host, tunnel.port, 5_000, signal);
       const indexedTargets = await buildListedTargets(targets);
       const workerCount = indexedTargets.reduce((count, targetEntry) => {
         return count + targetEntry.workers.length;

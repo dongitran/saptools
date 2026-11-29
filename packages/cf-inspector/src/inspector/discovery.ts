@@ -40,56 +40,54 @@ interface NodeSystemError extends Error {
 
 class InvalidDiscoveryPayloadError extends CfInspectorError {}
 
-async function fetchJson<T>(url: string, timeoutMs: number): Promise<T> {
+/** The error of a connection attempt that was stopped through its signal. */
+export function connectAbortedError(): CfInspectorError {
+  return new CfInspectorError("ABORTED", "Interrupted while connecting to the inspector");
+}
+
+/** Read through a call so that a check after an `await` is not narrowed away. */
+function isAborted(signal: AbortSignal | undefined): boolean {
+  return signal?.aborted === true;
+}
+
+/** Waits `ms`, or less when `signal` aborts first. */
+async function pause(ms: number, signal: AbortSignal | undefined): Promise<void> {
+  await new Promise<void>((resolve) => {
+    const finish = (): void => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", finish);
+      resolve();
+    };
+    const timer = setTimeout(finish, ms);
+    signal?.addEventListener("abort", finish, { once: true });
+  });
+}
+
+async function fetchJson<T>(url: string, timeoutMs: number, signal?: AbortSignal): Promise<T> {
   const deadline = performance.now() + timeoutMs;
   let lastError: unknown;
 
   while (performance.now() < deadline) {
+    if (isAborted(signal)) {
+      throw connectAbortedError();
+    }
     try {
       const remainingMs = deadline - performance.now();
       if (remainingMs <= 0) {
         break;
       }
-      return await new Promise<T>((resolve, reject) => {
-        const req = request(url, { method: "GET" }, (res) => {
-          const chunks: Buffer[] = [];
-          res.on("data", (chunk: Buffer) => {
-            chunks.push(chunk);
-          });
-          res.on("end", () => {
-            try {
-              resolve(parseJsonResponse(chunks) as T);
-            } catch (err: unknown) {
-              reject(parseDiscoveryError(url, err));
-            }
-          });
-          res.on("error", (err) => {
-            reject(newDiscoveryError(`Inspector discovery response error: ${err.message}`));
-          });
-        });
-        const attemptTimeoutMs = Math.min(2000, remainingMs);
-        req.setTimeout(attemptTimeoutMs, () => {
-          req.destroy(
-            new CfInspectorError(
-              "INSPECTOR_DISCOVERY_FAILED",
-              `Inspector discovery at ${url} timed out after ${timeoutMs.toString()}ms`,
-            ),
-          );
-        });
-        req.on("error", (err) => {
-          reject(err instanceof CfInspectorError ? err : formatDiscoveryRequestError(url, err));
-        });
-        req.end();
-      });
+      return await requestJson<T>(url, { attemptTimeoutMs: Math.min(2000, remainingMs), timeoutMs, signal });
     } catch (err: unknown) {
+      if (isAborted(signal)) {
+        throw connectAbortedError();
+      }
       if (err instanceof InvalidDiscoveryPayloadError) {
         throw err;
       }
       lastError = err;
       const now = performance.now();
       if (now < deadline) {
-        const sleepMs = Math.min(1000, deadline - now);
-        await new Promise((r) => setTimeout(r, sleepMs));
+        await pause(Math.min(1000, deadline - now), signal);
       }
     }
   }
@@ -98,6 +96,51 @@ async function fetchJson<T>(url: string, timeoutMs: number): Promise<T> {
     throw lastError;
   }
   throw new CfInspectorError("INSPECTOR_DISCOVERY_FAILED", `Inspector discovery at ${url} timed out after ${timeoutMs.toString()}ms`);
+}
+
+interface JsonAttempt {
+  readonly attemptTimeoutMs: number;
+  /** The whole discovery's timeout, for the message. */
+  readonly timeoutMs: number;
+  readonly signal: AbortSignal | undefined;
+}
+
+/** One GET of `url`, parsed as JSON. */
+async function requestJson<T>(url: string, { attemptTimeoutMs, timeoutMs, signal }: JsonAttempt): Promise<T> {
+  return await new Promise<T>((resolve, reject) => {
+    const req = request(url, { method: "GET", ...(signal === undefined ? {} : { signal }) }, (res) => {
+      const chunks: Buffer[] = [];
+      res.on("data", (chunk: Buffer) => {
+        chunks.push(chunk);
+      });
+      res.on("end", () => {
+        try {
+          resolve(parseJsonResponse(chunks) as T);
+        } catch (err: unknown) {
+          reject(parseDiscoveryError(url, err));
+        }
+      });
+      res.on("error", (err) => {
+        reject(newDiscoveryError(`Inspector discovery response error: ${err.message}`));
+      });
+    });
+    req.setTimeout(attemptTimeoutMs, () => {
+      req.destroy(
+        new CfInspectorError(
+          "INSPECTOR_DISCOVERY_FAILED",
+          `Inspector discovery at ${url} timed out after ${timeoutMs.toString()}ms`,
+        ),
+      );
+    });
+    req.on("error", (err) => {
+      if (isAborted(signal)) {
+        reject(connectAbortedError());
+        return;
+      }
+      reject(err instanceof CfInspectorError ? err : formatDiscoveryRequestError(url, err));
+    });
+    req.end();
+  });
 }
 
 function isNodeSystemError(err: unknown): err is NodeSystemError {
@@ -182,13 +225,18 @@ function toInspectorTarget(value: unknown, source: string): InspectorTarget {
   };
 }
 
+/**
+ * Reads the targets from `/json/list`, retrying until `timeoutMs`. An abort
+ * through `signal` stops it at once with an `ABORTED` error.
+ */
 export async function discoverInspectorTargets(
   host: string,
   port: number,
   timeoutMs: number,
+  signal?: AbortSignal,
 ): Promise<readonly InspectorTarget[]> {
   const url = `http://${host}:${port.toString()}/json/list`;
-  const raw = await fetchJson<unknown>(url, timeoutMs);
+  const raw = await fetchJson<unknown>(url, timeoutMs, signal);
   if (!Array.isArray(raw) || raw.length === 0) {
     throw new CfInspectorError(
       "INSPECTOR_DISCOVERY_FAILED",
@@ -208,13 +256,15 @@ function readVersionField(value: Record<string, unknown>, ...keys: readonly stri
   return undefined;
 }
 
+/** Reads `/json/version`; like `discoverInspectorTargets`, it stops at once on an abort. */
 export async function fetchInspectorVersion(
   host: string,
   port: number,
   timeoutMs: number,
+  signal?: AbortSignal,
 ): Promise<InspectorVersion> {
   const url = `http://${host}:${port.toString()}/json/version`;
-  const raw = await fetchJson<unknown>(url, timeoutMs);
+  const raw = await fetchJson<unknown>(url, timeoutMs, signal);
   if (typeof raw !== "object" || raw === null) {
     throw new CfInspectorError(
       "INSPECTOR_DISCOVERY_FAILED",

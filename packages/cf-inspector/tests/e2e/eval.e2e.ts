@@ -1,6 +1,8 @@
+import { spawn } from "node:child_process";
+
 import { expect, test } from "@playwright/test";
 
-import { ensureCliBuilt, runCli, spawnFixture } from "./helpers.js";
+import { CLI_PATH, ensureCliBuilt, runCli, spawnFixture } from "./helpers.js";
 
 test("eval prints a primitive value", async () => {
   ensureCliBuilt();
@@ -13,6 +15,46 @@ test("eval prints a primitive value", async () => {
     expect(result.exitCode, `stderr: ${result.stderr}`).toBe(0);
     expect(result.stdout.trim()).toBe("3");
   } finally {
+    await fixture.close();
+  }
+});
+
+test("eval stops at once on SIGINT while the expression is still running", async () => {
+  ensureCliBuilt();
+  const fixture = await spawnFixture();
+  // Blocks the fixture's main thread for 4 s; it says when it starts.
+  const busy = "process.stdout.write('busy\\n'); const end = Date.now() + 4000; while (Date.now() < end) {} 1";
+  const cli = spawn(process.execPath, [CLI_PATH, "eval", "--port", fixture.port.toString(), "--expr", busy], {
+    stdio: ["ignore", "pipe", "pipe"],
+    env: { ...process.env, SAPTOOLS_AUTO_UPDATE: "off" },
+  });
+  let stderr = "";
+  cli.stderr.on("data", (chunk: Buffer) => {
+    stderr += chunk.toString("utf8");
+  });
+  const exited = new Promise<number | null>((resolveExit) => {
+    cli.once("exit", (code) => {
+      resolveExit(code);
+    });
+  });
+  try {
+    await new Promise<void>((resolveBusy) => {
+      fixture.child.stdout?.on("data", (chunk: Buffer) => {
+        if (chunk.toString("utf8").includes("busy")) {
+          resolveBusy();
+        }
+      });
+    });
+    const signalledAt = Date.now();
+    cli.kill("SIGINT");
+    const exitCode = await exited;
+    expect(Date.now() - signalledAt).toBeLessThan(2_000);
+    expect(exitCode).toBe(1);
+    expect(stderr).toContain("Error [ABORTED]");
+  } finally {
+    if (cli.exitCode === null && cli.signalCode === null) {
+      cli.kill("SIGKILL");
+    }
     await fixture.close();
   }
 });

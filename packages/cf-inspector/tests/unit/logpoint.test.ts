@@ -1,3 +1,5 @@
+import { runInNewContext } from "node:vm";
+
 import { describe, expect, it, vi } from "vitest";
 
 import type { InspectorSession } from "../../src/inspector/index.js";
@@ -63,10 +65,230 @@ describe("buildLogpointCondition", () => {
   });
 
   it("reports a value that cannot be serialized as an error instead of throwing out of the condition", () => {
-    const evaluation = evaluateInFrame(buildLogpointCondition(sentinel, "(() => { const loop = {}; loop.self = loop; return loop; })()"));
+    const throwing = "({ get boom() { throw new Error(\"getter failed\"); } })";
+    const evaluation = evaluateInFrame(buildLogpointCondition(sentinel, throwing));
     expect(evaluation.results).toEqual([false]);
     const event = JSON.parse(evaluation.payloads[0] ?? "{}") as Record<string, unknown>;
-    expect(String(event["e"])).toMatch(/circular/i);
+    expect(String(event["e"])).toContain("getter failed");
+  });
+
+  it("renders the numbers that JSON cannot hold as JavaScript prints them", () => {
+    for (const [expression, text] of [["0 / 0", "NaN"], ["1 / 0", "Infinity"], ["-1 / 0", "-Infinity"], ["-0", "-0"], ["1.5", "1.5"]]) {
+      expect(payloadsOf(buildLogpointCondition(sentinel, expression ?? ""))[0], expression).toMatchObject({ v: text, k: "number" });
+    }
+  });
+
+  it("renders BigInt values inside objects and marks circular references", () => {
+    expect(payloadsOf(buildLogpointCondition(sentinel, "({ id: 5n, list: [1n] })"))[0])
+      .toMatchObject({ v: '{"id":"5n","list":["1n"]}', k: "object" });
+    const circular = "(() => { const loop = { name: \"a\" }; loop.self = loop; return loop; })()";
+    expect(payloadsOf(buildLogpointCondition(sentinel, circular))[0])
+      .toMatchObject({ v: '{"name":"a","self":"[Circular]"}', k: "object" });
+    // A value reached twice, but not through itself, is not circular.
+    const shared = "(() => { const shared = { x: 1n }; return { a: shared, b: [shared] }; })()";
+    expect(payloadsOf(buildLogpointCondition(sentinel, shared))[0])
+      .toMatchObject({ v: '{"a":{"x":"1n"},"b":[{"x":"1n"}]}', k: "object" });
+  });
+
+  it("stops rendering a value with cycles soon after the value limit", () => {
+    // Each node holds the same child twice, so the graph expands to 2^21
+    // leaves; the cycle at the root sends it to the cycle-aware rendering.
+    const graph = [
+      "(() => {",
+      "let node = { leaf: \"x\" };",
+      "for (let i = 0; i < 21; i += 1) { node = { a: node, b: node }; }",
+      "const root = { self: null, data: node };",
+      "root.self = root;",
+      "return root;",
+      "})()",
+    ].join(" ");
+    const [event] = payloadsOf(buildLogpointCondition(sentinel, graph, { maxValueLength: 100 }));
+    expect(String(event?.["v"])).toHaveLength(100);
+    expect(String(event?.["v"]).startsWith("{\"self\":\"[Circular]\",\"data\":{\"a\":{\"a\":")).toBe(true);
+    expect(Number(event?.["n"])).toBeLessThan(1_000);
+  });
+
+  it("stops rendering a large value without cycles soon after the value limit", () => {
+    // Shared references only: plain JSON would expand all 2^21 leaves on every hit.
+    const graph = [
+      "(() => {",
+      "let node = { leaf: \"x\" };",
+      "for (let i = 0; i < 21; i += 1) { node = { a: node, b: node }; }",
+      "return { data: node };",
+      "})()",
+    ].join(" ");
+    const [event] = payloadsOf(buildLogpointCondition(sentinel, graph, { maxValueLength: 100 }));
+    expect(String(event?.["v"])).toHaveLength(100);
+    expect(String(event?.["v"]).startsWith("{\"data\":{\"a\":{\"a\":")).toBe(true);
+    expect(Number(event?.["n"])).toBeLessThan(1_000);
+  });
+
+  it("cuts a long string inside a value before it is serialized", () => {
+    const [event] = payloadsOf(buildLogpointCondition(sentinel, "({ body: \"x\".repeat(1_000_000), id: 7 })", {
+      maxValueLength: 100,
+    }));
+    expect(String(event?.["v"])).toBe(`{"body":"${"x".repeat(91)}`);
+    expect(Number(event?.["n"])).toBeLessThan(1_000);
+  });
+
+  it("renders only the head of a long or sparse array", () => {
+    const sparse = "(() => { const list = []; list[5_000_000] = 1; return { list }; })()";
+    const [event] = payloadsOf(buildLogpointCondition(sentinel, sparse, { maxValueLength: 100 }));
+    expect(String(event?.["v"])).toBe(`{"list":[${"null,".repeat(18)}n`);
+    expect(Number(event?.["n"])).toBeLessThan(1_000);
+    const typed = "({ bytes: new Uint8Array(5_000_000) })";
+    const [bytes] = payloadsOf(buildLogpointCondition(sentinel, typed, { maxValueLength: 40 }));
+    expect(String(bytes?.["v"])).toBe("{\"bytes\":{\"0\":0,\"1\":0,\"2\":0,\"3\":0,\"4\":0,");
+    expect(Number(bytes?.["n"])).toBeLessThan(1_000);
+  });
+
+  it("reads only the properties of a large object that can still show", () => {
+    const wide = [
+      "(() => {",
+      "const wide = {};",
+      "for (let i = 0; i < 20000; i += 1) {",
+      "Object.defineProperty(wide, \"k\" + i, { enumerable: true, get() { globalThis.__reads += 1; return i; } });",
+      "}",
+      "globalThis.__reads = 0;",
+      "return { wide };",
+      "})()",
+    ].join(" ");
+    const evaluation = evaluateInFrame(`${buildLogpointCondition(sentinel, wide, { maxValueLength: 100 })} || globalThis.__reads`);
+    expect(evaluation.results[0]).toBeLessThan(200);
+    const event = JSON.parse(evaluation.payloads[0] ?? "{}") as Record<string, unknown>;
+    expect(String(event["v"]).startsWith("{\"wide\":{\"k0\":0,\"k1\":1,")).toBe(true);
+  });
+
+  it("cuts a long property name before it is serialized", () => {
+    const named = "(() => { const o = {}; o[\"k\".repeat(1_000_000)] = 1; return o; })()";
+    const [event] = payloadsOf(buildLogpointCondition(sentinel, named, { maxValueLength: 100 }));
+    expect(String(event?.["v"])).toBe(`{"${"k".repeat(98)}`);
+    expect(Number(event?.["n"])).toBeLessThan(1_000);
+  });
+
+  it("does not run the getter of a property whose name alone uses up the budget", () => {
+    const named = [
+      "(() => {",
+      "globalThis.__reads = 0;",
+      "const o = { a: 1 };",
+      "Object.defineProperty(o, \"k\".repeat(200), { enumerable: true, get() { globalThis.__reads += 1; return 2; } });",
+      "return o;",
+      "})()",
+    ].join(" ");
+    const evaluation = evaluateInFrame(`${buildLogpointCondition(sentinel, named, { maxValueLength: 100 })} || globalThis.__reads`);
+    expect(evaluation.results).toEqual([0]);
+    const event = JSON.parse(evaluation.payloads[0] ?? "{}") as Record<string, unknown>;
+    expect(event["v"]).toBe(`{"a":1,"${"k".repeat(92)}`);
+  });
+
+  it("does not read an array element once the separator before it used up the budget", () => {
+    const list = [
+      "(() => {",
+      "globalThis.__reads = 0;",
+      "const list = [1, 0];",
+      "Object.defineProperty(list, 1, { enumerable: true, get() { globalThis.__reads += 1; return 2; } });",
+      "return list;",
+      "})()",
+    ].join(" ");
+    // "[1," uses all three characters of a limit of two plus one.
+    const evaluation = evaluateInFrame(`${buildLogpointCondition(sentinel, list, { maxValueLength: 2 })} || globalThis.__reads`);
+    expect(evaluation.results).toEqual([0]);
+    expect((JSON.parse(evaluation.payloads[0] ?? "{}") as Record<string, unknown>)["v"]).toBe("[1");
+  });
+
+  it("still leaves out a property with a long name whose value JSON leaves out", () => {
+    const skipped = "(() => { const o = {}; o[\"k\".repeat(200)] = undefined; o.b = 1; return o; })()";
+    expect(payloadsOf(buildLogpointCondition(sentinel, skipped, { maxValueLength: 100 }))[0]).toMatchObject({ v: "{\"b\":1}" });
+  });
+
+  it("cuts a long string after a property name whose escaped form used up the budget", () => {
+    const escaped = "(() => { const o = {}; o[\"\\u0001\".repeat(10)] = \"x\".repeat(1_000_000); return o; })()";
+    const [event] = payloadsOf(buildLogpointCondition(sentinel, escaped, { maxValueLength: 20 }));
+    expect(String(event?.["v"])).toBe(`{"${"\\u0001".repeat(3)}`);
+    expect(Number(event?.["n"])).toBeLessThan(1_000);
+  });
+
+  it("does not turn a BigInt with far more digits than the limit into text", () => {
+    // Formatting a million-bit BigInt in decimal takes tens of milliseconds.
+    expect(payloadsOf(buildLogpointCondition(sentinel, "({ big: 2n ** 1_000_000n, small: -42n })", { maxValueLength: 100 }))[0])
+      .toMatchObject({ v: "{\"big\":\"[BigInt of more than 400 digits]\",\"small\":\"-42n\"}" });
+    expect(payloadsOf(buildLogpointCondition(sentinel, "-(2n ** 1_000_000n)", { maxValueLength: 100 }))[0])
+      .toMatchObject({ v: "[BigInt of more than 400 digits]", k: "bigint" });
+    expect(payloadsOf(buildLogpointCondition(sentinel, "10n ** 100n", { maxValueLength: 100 }))[0])
+      .toMatchObject({ v: `1${"0".repeat(99)}`, n: 102 });
+  });
+
+  it("copies only the bytes of a Buffer that can show, instead of calling its toJSON", () => {
+    // A stand-in for Node's Buffer, whose toJSON copies every byte first.
+    const buffer = [
+      "(() => {",
+      "globalThis.__toJSONCalls = 0;",
+      "globalThis.Buffer = class Buffer extends Uint8Array {",
+      "toJSON() { globalThis.__toJSONCalls += 1; return { type: \"Buffer\", data: Array.from(this) }; }",
+      "};",
+      "return { payload: new globalThis.Buffer(1_000_000) };",
+      "})()",
+    ].join(" ");
+    const evaluation = evaluateInFrame(`${buildLogpointCondition(sentinel, buffer, { maxValueLength: 40 })} || globalThis.__toJSONCalls`);
+    expect(evaluation.results).toEqual([0]);
+    const event = JSON.parse(evaluation.payloads[0] ?? "{}") as Record<string, unknown>;
+    expect(event["v"]).toBe("{\"payload\":{\"type\":\"Buffer\",\"data\":[0,0,");
+    expect(Number(event["n"])).toBeLessThan(1_000);
+  });
+
+  it("renders ordinary values exactly as JSON.stringify does", () => {
+    const cases = [
+      "({ b: 1, a: [1, \"two\", null, true], 2: \"two\", 1: \"one\", nested: { deep: { x: 0.1 } } })",
+      "({ when: new Date(0), skip: undefined, fn() { return 1; }, sym: Symbol(\"s\"), list: [undefined, () => 1, Symbol(\"t\")] })",
+      "({ custom: { toJSON(key) { return \"key:\" + key; } }, boxed: [new Number(3), new String(\"s\"), new Boolean(false)] })",
+      "(() => { const sparse = [1]; sparse[3] = 4; return { sparse, typed: new Uint8Array([1, 2]), map: new Map([[1, 2]]) }; })()",
+      "(() => { const bare = Object.create(null); bare.z = 1; bare.y = \"é\\n\\u0001😀\"; return [bare, {}, [], \"\"]; })()",
+      "(() => { class Point { constructor() { this.x = 1; } get y() { return 2; } } return new Point(); })()",
+      "(() => { const tagged = [1, 2]; tagged.extra = 3; return { tagged, error: new Error(\"boom\") }; })()",
+      "({ fn: Object.assign(() => 1, { toJSON(key) { return \"custom:\" + key; } }) })",
+      "Object.assign(() => 1, { toJSON() { return 7; } })",
+      "(() => { const bytes = new Uint8Array([1, 2]); bytes.note = \"x\"; bytes[\"07\"] = \"keyed\"; return { bytes }; })()",
+      "true",
+      "null",
+    ];
+    for (const expression of cases) {
+      const expected = JSON.stringify(runInNewContext(expression) as unknown);
+      expect(payloadsOf(buildLogpointCondition(sentinel, expression))[0]?.["v"], expression).toBe(expected);
+    }
+  });
+
+  it("keeps NaN, infinities, and -0 inside a value as text", () => {
+    const special = "({ a: 0 / 0, b: 1 / 0, c: -1 / 0, d: -0, e: [0 / 0], f: 1.5, g: 0 })";
+    expect(payloadsOf(buildLogpointCondition(sentinel, special, { maxValueLength: 1_000 }))[0]).toMatchObject({
+      v: "{\"a\":\"NaN\",\"b\":\"Infinity\",\"c\":\"-Infinity\",\"d\":\"-0\",\"e\":[\"NaN\"],\"f\":1.5,\"g\":0}",
+      k: "object",
+    });
+  });
+
+  it("keeps an own property named __proto__ of a large object", () => {
+    const tricky = "(() => { const o = JSON.parse('{\"__proto__\":1,\"b\":2,\"c\":3}'); return o; })()";
+    expect(payloadsOf(buildLogpointCondition(sentinel, tricky, { maxValueLength: 1 }))[0]).toMatchObject({ v: "{" });
+    expect(payloadsOf(buildLogpointCondition(sentinel, tricky, { maxValueLength: 12 }))[0])
+      .toMatchObject({ v: "{\"__proto__\"" });
+  });
+
+  it("still marks a reference back to an array that was cut to its head", () => {
+    const loop = "(() => { const list = [1, 2, 3, 4, 5, 6, 7, 8, 9]; list[0] = list; return list; })()";
+    const [event] = payloadsOf(buildLogpointCondition(sentinel, loop, { maxValueLength: 12 }));
+    expect(String(event?.["v"])).toBe("[\"[Circular]");
+  });
+
+  it("calls a getter of the value once", () => {
+    const counted = "(() => { globalThis.__getterCalls = 0; return { get id() { globalThis.__getterCalls += 1; return 7n; } }; })()";
+    const evaluation = evaluateInFrame(`${buildLogpointCondition(sentinel, counted)} || globalThis.__getterCalls`);
+    expect(evaluation.results).toEqual([1]);
+  });
+
+  it("cuts a long error message inside the inspectee and reports its full length", () => {
+    const [event] = payloadsOf(buildLogpointCondition(sentinel, "(() => { throw new Error(\"x\".repeat(50)); })()", {
+      maxValueLength: 10,
+    }));
+    expect(event).toMatchObject({ e: "xxxxxxxxxx", n: 50 });
   });
 
   it("keeps reporting when the frame has locals named JSON, Date, or String", () => {
@@ -236,6 +458,14 @@ describe("parseLogEvent", () => {
     const event = parseLogEvent(payload({ v: "!err:not an error" }), sentinel, location);
     expect(event?.error).toBeUndefined();
     expect(event?.value).toBe("!err:not an error");
+  });
+
+  it("takes the full length of an error from the inspectee when it cut the message itself", () => {
+    expect(parseLogEvent(payload({ e: "abcd", n: 50 }), sentinel, location, 4)).toMatchObject({
+      error: "abcd",
+      truncated: true,
+      originalLength: 50,
+    });
   });
 
   it("truncates long errors and values to the requested limit", () => {

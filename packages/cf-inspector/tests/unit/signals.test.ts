@@ -2,7 +2,7 @@ import process from "node:process";
 
 import { describe, expect, it } from "vitest";
 
-import { isAbortedBy, withTerminationSignal } from "../../src/cli/signals.js";
+import { isAbortedBy, stoppedByClosedOutput, withTerminationSignal } from "../../src/cli/signals.js";
 
 const STOP_SIGNALS = ["SIGHUP", "SIGINT", "SIGTERM"] as const;
 
@@ -45,6 +45,34 @@ describe("withTerminationSignal", () => {
     expect(process.stderr.listenerCount("error")).toBeGreaterThan(0);
     expect(() => process.stderr.emit("error", new Error("write EIO"))).not.toThrow();
     expect(() => process.stdout.emit("error", new Error("write EIO"))).not.toThrow();
+  });
+
+  it("stops the command when stdout's reader goes away, and says so", async () => {
+    const epipe = Object.assign(new Error("write EPIPE"), { code: "EPIPE" });
+    const outcome = await withTerminationSignal(async (signal) => {
+      process.stdout.emit("error", epipe);
+      return await Promise.resolve({ aborted: signal.aborted, closed: stoppedByClosedOutput(signal) });
+    });
+    expect(outcome).toEqual({ aborted: true, closed: true });
+    // The final output of a one-shot command is written after it returns.
+    expect(() => process.stdout.emit("error", epipe)).not.toThrow();
+  });
+
+  it("keeps running when only stderr can no longer be written to", async () => {
+    const aborted = await withTerminationSignal(async (signal) => {
+      process.stderr.emit("error", Object.assign(new Error("write EPIPE"), { code: "EPIPE" }));
+      return await Promise.resolve(signal.aborted);
+    });
+    expect(aborted).toBe(false);
+  });
+
+  it("reports a stop by signal as such when stdout fails afterwards", async () => {
+    const closed = await withTerminationSignal(async (signal) => {
+      process.emit("SIGHUP");
+      process.stdout.emit("error", new Error("write EIO"));
+      return await Promise.resolve(stoppedByClosedOutput(signal));
+    });
+    expect(closed).toBe(false);
   });
 
   it("detaches its listeners when the command fails", async () => {

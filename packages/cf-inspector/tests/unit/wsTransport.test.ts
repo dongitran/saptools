@@ -1,7 +1,9 @@
 import { createServer } from "node:net";
-import type { Server, Socket } from "node:net";
+import type { AddressInfo, Server, Socket } from "node:net";
+import { performance } from "node:perf_hooks";
 
 import { describe, expect, it } from "vitest";
+import { WebSocketServer } from "ws";
 
 import { wsTransportFactory } from "../../src/cdp/wsTransport.js";
 import { CfInspectorError } from "../../src/types.js";
@@ -72,4 +74,52 @@ describe("wsTransportFactory connect timeout", () => {
       wsTransportFactory("ws://127.0.0.1:1", { connectTimeoutMs: 200 }),
     ).rejects.toBeInstanceOf(CfInspectorError);
   });
+});
+
+/** A WebSocket server that stops reading once connected, so it never answers a close frame. */
+async function startUnresponsiveWsServer(): Promise<{ readonly url: string; close(): Promise<void> }> {
+  const server = new WebSocketServer({ port: 0, host: "127.0.0.1" });
+  server.on("connection", (_socket, request) => {
+    request.socket.pause();
+  });
+  await new Promise<void>((resolve) => {
+    server.once("listening", () => {
+      resolve();
+    });
+  });
+  const { port } = server.address() as AddressInfo;
+  return {
+    url: `ws://127.0.0.1:${port.toString()}/unresponsive`,
+    close: async () => {
+      for (const client of server.clients) {
+        client.terminate();
+      }
+      await new Promise<void>((resolve) => {
+        server.close(() => {
+          resolve();
+        });
+      });
+    },
+  };
+}
+
+describe("wsTransportFactory close", () => {
+  it("drops the connection soon after close() when the inspector never answers the close frame", async () => {
+    const server = await startUnresponsiveWsServer();
+    try {
+      const transport = await wsTransportFactory(server.url, { connectTimeoutMs: 2_000 });
+      const closed = new Promise<void>((resolve) => {
+        transport.on("close", () => {
+          resolve();
+        });
+      });
+      const started = performance.now();
+      transport.close();
+      await closed;
+      // ws on its own would wait 30 s for the answer and keep the process alive.
+      expect(performance.now() - started).toBeLessThan(3_000);
+    } finally {
+      await server.close();
+    }
+  }, 10_000);
 });

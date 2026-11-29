@@ -282,12 +282,40 @@ test("User can precheck breakable and unbreakable worker lines", async () => {
     expect(breakable.exitCode, `stderr: ${breakable.stderr}`).toBe(0);
     expect(JSON.parse(breakable.stdout)).toMatchObject({ status: "breakable" });
 
+    const functionLine = markerLine(WORKER_FIXTURE, "function runWorkerTask");
     const unbreakable = await runCli([
       "check-breakpoint", "--port", fixture.port.toString(), "--bp",
-      `fixtures/001-thread-worker.mjs:${markerLine(WORKER_FIXTURE, "function runWorkerTask").toString()}`,
+      `fixtures/001-thread-worker.mjs:${functionLine.toString()}`,
     ], 30_000);
     expect(unbreakable.exitCode, `stderr: ${unbreakable.stderr}`).toBe(0);
-    expect(JSON.parse(unbreakable.stdout)).toMatchObject({ status: "unbreakable" });
+    const unbreakableResult = JSON.parse(unbreakable.stdout) as {
+      readonly status: string;
+      readonly scripts: readonly { readonly movedTo?: number }[];
+    };
+    expect(unbreakableResult.status).toBe("unbreakable");
+    // V8 moves a breakpoint on a function's first line to its first statement,
+    // as the warning of a breakpoint command there also says.
+    expect(unbreakableResult.scripts.length).toBeGreaterThan(0);
+    expect(unbreakableResult.scripts.map((script) => script.movedTo)).toEqual(
+      unbreakableResult.scripts.map(() => functionLine + 1),
+    );
+    const logged = await runCli([
+      "log", "--port", fixture.port.toString(), "--at", `fixtures/001-thread-worker.mjs:${functionLine.toString()}`,
+      "--expr", "1", "--max-events", "1", "--duration", "10",
+    ], 30_000);
+    expect(logged.stderr).toContain(`resolved to line ${(functionLine + 1).toString()}`);
+
+    // V8 cannot list break locations in Node's own modules; the check still answers.
+    const internal = await runCli([
+      "check-breakpoint", "--port", fixture.port.toString(), "--bp", "node:internal/timers:1",
+    ], 30_000);
+    expect(internal.exitCode, `stderr: ${internal.stderr}`).toBe(0);
+    const internalResult = JSON.parse(internal.stdout) as {
+      readonly status: string;
+      readonly scripts: readonly { readonly error?: string }[];
+    };
+    expect(["breakable", "unbreakable"]).toContain(internalResult.status);
+    expect(internalResult.scripts.filter((script) => script.error !== undefined)).toEqual([]);
 
     const missing = await runCli([
       "check-breakpoint", "--port", fixture.port.toString(), "--bp", "fixtures/not-loaded.mjs:1",

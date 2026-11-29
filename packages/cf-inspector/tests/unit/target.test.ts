@@ -63,6 +63,21 @@ describe("Cloud Foundry tunnel cancellation", () => {
     await tunnel.dispose();
     expect(dispose).toHaveBeenCalledOnce();
   });
+
+  it("reports each tunnel step once, although the debugger reports the start as well", async () => {
+    mocks.openCfTunnel.mockImplementationOnce(async (options: {
+      readonly onStatus?: (status: SessionStatus, message?: string) => void;
+    }) => {
+      options.onStatus?.("starting");
+      options.onStatus?.("ready");
+      return await Promise.resolve({ localPort: 20_002, dispose: async (): Promise<void> => undefined });
+    });
+    const messages: string[] = [];
+    await openTarget(resolveTarget({ region: "eu10", org: "org-a", space: "dev", app: "demo" }), (message) => {
+      messages.push(message);
+    });
+    expect(messages).toEqual(["Preparing the Cloud Foundry debugger...", "Cloud Foundry inspector tunnel is ready."]);
+  });
 });
 
 describe("Cloud Foundry target timeout", () => {

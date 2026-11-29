@@ -2,13 +2,15 @@ import type { CdpProperty, InspectorSession } from "../inspector/types.js";
 import type { ExceptionSnapshot, PauseEvent } from "../types.js";
 
 import {
+  arrayLengthOf,
   captureFetchedProperties,
+  captureProperties,
   countPropertyOmissions,
   MAX_SCOPE_VARIABLES,
   MAX_VARIABLE_DEPTH,
   readOwnProperties,
 } from "./properties.js";
-import { limitValueLength, toStructuredValue } from "./values.js";
+import { limitValueLength, markArrayVariable, toStructuredValue } from "./values.js";
 import type { LimitedValue } from "./values.js";
 
 interface CdpExceptionData {
@@ -28,25 +30,39 @@ interface MaterializedObject {
   readonly omittedCount: number;
 }
 
+/** The thrown object's own properties, or how to read them when it is an array. */
+type ThrownProperties =
+  | { readonly kind: "read"; readonly properties: readonly CdpProperty[] }
+  | { readonly kind: "array"; readonly objectId: string; readonly arrayLength: number };
+
 async function materializeObject(
   session: InspectorSession,
-  properties: readonly CdpProperty[],
+  thrown: ThrownProperties,
+  description: string | undefined,
 ): Promise<MaterializedObject | undefined> {
   try {
-    const captured = await captureFetchedProperties(
-      session,
-      properties,
-      MAX_SCOPE_VARIABLES,
-      MAX_VARIABLE_DEPTH,
-      Number.MAX_SAFE_INTEGER,
-    );
+    const captured = thrown.kind === "array"
+      ? await captureProperties(
+        session,
+        thrown.objectId,
+        MAX_SCOPE_VARIABLES,
+        MAX_VARIABLE_DEPTH,
+        Number.MAX_SAFE_INTEGER,
+        thrown.arrayLength,
+      )
+      : await captureFetchedProperties(
+        session,
+        thrown.properties,
+        MAX_SCOPE_VARIABLES,
+        MAX_VARIABLE_DEPTH,
+        Number.MAX_SAFE_INTEGER,
+      );
     if (captured.variables.length === 0) {
       return undefined;
     }
-    const structured: Record<string, unknown> = {};
-    for (const variable of captured.variables) {
-      structured[variable.name] = toStructuredValue(variable);
-    }
+    // Structured like a capture, so a thrown array renders as an array.
+    const root = { name: "", value: description ?? "", children: captured.variables };
+    const structured = toStructuredValue(thrown.kind === "array" ? markArrayVariable(root) : root);
     return {
       value: JSON.stringify(structured),
       omittedCount: countPropertyOmissions(captured),
@@ -124,19 +140,30 @@ export async function captureException(
     }
     return { error: "exception data has no objectId or value" };
   }
-  const properties = await readExceptionProperties(session, objectId);
+  return await captureThrownObject(session, candidate, objectId, maxValueLength);
+}
+
+/** A thrown object, rendered from its properties; an Error keeps its message as the description. */
+async function captureThrownObject(
+  session: InspectorSession,
+  candidate: CdpExceptionData,
+  objectId: string,
+  maxValueLength: number,
+): Promise<ExceptionSnapshot> {
+  const type = asString(candidate.type);
+  const description = asString(candidate.description);
+  // A thrown array is read like a captured one: only the elements shown.
+  const arrayLength = arrayLengthOf(candidate);
+  const properties = arrayLength === undefined ? await readExceptionProperties(session, objectId) : undefined;
   const message = properties === undefined ? undefined : findPropertyDescription(properties, "message");
-  const rendered = properties === undefined ? undefined : await materializeObject(session, properties);
-  if (rendered !== undefined) {
-    return buildResult(
-      type,
-      message ?? description,
-      rendered.value,
-      maxValueLength,
-      rendered.omittedCount,
-    );
+  const thrown: ThrownProperties | undefined = arrayLength === undefined
+    ? (properties === undefined ? undefined : { kind: "read", properties })
+    : { kind: "array", objectId, arrayLength };
+  const rendered = thrown === undefined ? undefined : await materializeObject(session, thrown, description);
+  if (rendered === undefined) {
+    return buildResult(type, description, description ?? "[exception]", maxValueLength);
   }
-  return buildResult(type, description, description ?? "[exception]", maxValueLength);
+  return buildResult(type, message ?? description, rendered.value, maxValueLength, rendered.omittedCount);
 }
 
 function buildResult(

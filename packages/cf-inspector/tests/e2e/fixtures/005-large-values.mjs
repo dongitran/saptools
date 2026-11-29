@@ -9,10 +9,15 @@ const sparse = [];
 sparse[50_000_000] = 'last';
 const byId = { 50000000: 'order', 50000001: 'invoice' };
 const small = [1, 2, 3];
+// An array subclass: copying it with Array.prototype.slice would call its
+// constructor, which V8's side-effect guard refuses.
+class Batch extends Array {}
+const batch = Batch.from({ length: 2_000 }, (_, index) => index);
+const mid = Array.from({ length: 1_000 }, (_, index) => index);
 let tick = 0;
 
 function hold(k) {
-  const holder = { rows, sparse, byId, small };
+  const holder = { rows, sparse, byId, small, batch, mid };
   return holder.rows.length + huge.length + k; // cf-inspector-large-values
 }
 

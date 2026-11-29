@@ -40,39 +40,219 @@ export interface LogpointConditionOptions {
  * resolve through the frame, which may declare a `JSON`, `Date`, `String`, or
  * `globalThis` of its own. The payload is JSON: `{ s: sentinel, t: inspectee
  * epoch ms, k: typeof value, v: value text, n?: full length of a cut v }`, or
- * `{ s, t, e: error message }`. `v` is a string value itself, the JSON text of
- * any other value, or `String(value)` when it has no JSON form.
+ * `{ s, t, e: error message, n?: full length of a cut e }`. `v` is a string
+ * value itself, a number as JavaScript prints it (so `NaN`, `Infinity`, and
+ * `-0` survive), or the JSON text of any other value. Inside that JSON a
+ * BigInt is written as its digits and `n`, and a reference back to an
+ * enclosing object as "[Circular]"; a value with no JSON form at all is
+ * `String(value)`. Inside that JSON, `NaN`, the infinities, and `-0` are
+ * written as text too, since JSON has no form for them. With a length limit,
+ * rendering stops a little past it, so for a value longer than the limit `n`
+ * counts what was rendered rather than the whole value.
  */
 function buildReporter(sentinel: string, bindingName: string, maxValueLength: number | undefined): string {
   const sentinelLiteral = JSON.stringify(sentinel);
-  const cut = maxValueLength === undefined
-    ? []
-    : [
-      `if (rendered.length > ${maxValueLength.toString()}) {`,
-      `payload.v = rendered.slice(0, ${maxValueLength.toString()});`,
-      "payload.n = rendered.length;",
-      "}",
-    ];
   return [
     "((read) => {",
     `const globalObject = ${GLOBAL_OBJECT};`,
-    "const { JSON: json, Date: date, String: text } = globalObject;",
+    "const { JSON: json, Date: date, String: text, Number: numbers, Object: objects } = globalObject;",
+    "const { Array: list, ArrayBuffer: buffers, Boolean: booleans } = globalObject;",
+    ...buildRenderer(maxValueLength),
     "let payload;",
     "try {",
     "const value = read();",
-    "const kind = typeof value;",
-    "const rendered = kind === \"string\" ? value : (kind === \"bigint\" ? text(value) + \"n\" : (json.stringify(value) ?? text(value)));",
-    `payload = { s: ${sentinelLiteral}, t: date.now(), k: kind, v: rendered };`,
-    ...cut,
+    "const rendered = render(value);",
+    `payload = { s: ${sentinelLiteral}, t: date.now(), k: typeof value, v: rendered };`,
+    ...cutInside("v", "rendered", maxValueLength),
     "} catch (error) {",
     "let message;",
     "try { message = error && error.message ? text(error.message) : text(error); } catch { message = \"logpoint expression threw\"; }",
     `payload = { s: ${sentinelLiteral}, t: date.now(), e: message };`,
+    ...cutInside("e", "message", maxValueLength),
     "}",
     `globalObject[${JSON.stringify(bindingName)}](json.stringify(payload));`,
     "return false;",
     "})",
   ].join("\n");
+}
+
+/**
+ * Source of `render`, which turns any value into the text sent as `v`. Objects
+ * are written as JSON.stringify writes them, by a serializer of its own that
+ * stops once the text is longer than the limit: a long string or property name
+ * is cut before it is escaped, and an array, typed array, or object is read
+ * only as far as its entries still show, so the getters of the rest never run.
+ * BigInt values and the numbers JSON cannot hold are written as text, and a
+ * reference back to an enclosing object as "[Circular]".
+ */
+function buildRenderer(maxValueLength: number | undefined): readonly string[] {
+  return [
+    "const numberText = (number) => number === 0 && 1 / number < 0 ? \"-0\" : text(number);",
+    ...buildBigIntText(maxValueLength),
+    "const render = (value) => {",
+    "const kind = typeof value;",
+    "if (kind === \"string\") { return value; }",
+    "if (kind === \"bigint\") { return bigIntText(value); }",
+    "if (kind === \"number\") { return numberText(value); }",
+    "const parts = [];",
+    "const ancestors = [];",
+    // How many characters may still be written; see renderBudget.
+    `let room = ${renderBudget(maxValueLength)};`,
+    "const emit = (token) => { parts.push(token); room -= token.length; };",
+    // `room` is negative once an escaped token overran it, and slice(0, -n)
+    // would keep nearly the whole string.
+    "const emitString = (string) => { emit(json.stringify(string.length > room ? string.slice(0, room > 0 ? room : 0) : string)); };",
+    // As in JSON.stringify, any object, a function included, or a BigInt may
+    // stand in for itself through toJSON. Node's Buffer#toJSON copies every
+    // byte into an array first, so only the bytes that can show are copied.
+    "const bufferJSON = globalObject.Buffer?.prototype?.toJSON;",
+    "const resolve = (item, key) => {",
+    "if (item === null || (typeof item !== \"object\" && typeof item !== \"function\" && typeof item !== \"bigint\")) { return item; }",
+    "const toJSON = item.toJSON;",
+    "if (typeof toJSON !== \"function\") { return item; }",
+    "if (bufferJSON !== undefined && toJSON === bufferJSON) {",
+    "return { type: \"Buffer\", data: list.prototype.slice.call(item, 0, room > 0 ? room : 0) };",
+    "}",
+    "return toJSON.call(item, key);",
+    "};",
+    "const writable = (item) => item === null || (item !== undefined && typeof item !== \"function\" && typeof item !== \"symbol\");",
+    ...buildValueWriter(),
+    ...buildContainerWriters(),
+    "const top = resolve(value, \"\");",
+    "if (!writable(top)) { return text(value); }",
+    "write(top);",
+    "return parts.join(\"\");",
+    "};",
+  ];
+}
+
+/**
+ * Source of `bigIntText`, a BigInt as its digits and `n`. Writing a huge
+ * BigInt in decimal takes long, tens of milliseconds for a million bits, so
+ * one with far more digits than the limit (four times as many) is described
+ * instead; the comparison that tells costs no allocation. Up to that size the
+ * digits are written, and cut like any other text.
+ */
+function buildBigIntText(maxValueLength: number | undefined): readonly string[] {
+  if (maxValueLength === undefined) {
+    return ["const bigIntText = (big) => text(big) + \"n\";"];
+  }
+  const digits = (maxValueLength * 4).toString();
+  return [
+    "let longest;",
+    "const bigIntText = (big) => {",
+    `longest ??= 10n ** ${digits}n;`,
+    `return big < longest && big > -longest ? text(big) + "n" : "[BigInt of more than ${digits} digits]";`,
+    "};",
+  ];
+}
+
+/** Source of `write`, which writes one value that JSON can hold. */
+function buildValueWriter(): readonly string[] {
+  return [
+    "const write = (item) => {",
+    "if (item === null) { emit(\"null\"); return; }",
+    "if (item instanceof numbers || item instanceof text || item instanceof booleans) { write(item.valueOf()); return; }",
+    "const type = typeof item;",
+    "if (type === \"string\") { emitString(item); return; }",
+    "if (type === \"boolean\") { emit(item ? \"true\" : \"false\"); return; }",
+    "if (type === \"number\") {",
+    "emit(numbers.isFinite(item) && !(item === 0 && 1 / item < 0) ? text(item) : json.stringify(numberText(item)));",
+    "return;",
+    "}",
+    "if (type === \"bigint\") { emitString(bigIntText(item)); return; }",
+    "if (ancestors.includes(item)) { emitString(\"[Circular]\"); return; }",
+    "ancestors.push(item);",
+    "if (list.isArray(item)) { writeArray(item); }",
+    "else if (buffers.isView(item) && typeof item.length === \"number\") { writeTyped(item); }",
+    "else { writeObject(item); }",
+    "ancestors.pop();",
+    "};",
+  ];
+}
+
+/**
+ * Source of the writers of arrays, typed arrays, and objects. Each stops as
+ * soon as nothing more can show; a typed array is written as JSON.stringify
+ * writes it, as an object keyed by index.
+ */
+function buildContainerWriters(): readonly string[] {
+  return [
+    "const writeArray = (array) => {",
+    "emit(\"[\");",
+    "for (let i = 0; i < array.length && room > 0; i += 1) {",
+    "if (i > 0) { emit(\",\"); }",
+    // The separator may have used up the budget: then the element cannot show,
+    // and it is not read.
+    "if (room <= 0) { break; }",
+    "const element = resolve(array[i], text(i));",
+    "if (writable(element)) { write(element); } else { emit(\"null\"); }",
+    "}",
+    "emit(\"]\");",
+    "};",
+    "const writeTyped = (typed) => {",
+    "emit(\"{\");",
+    "let i = 0;",
+    "for (; i < typed.length && room > 0; i += 1) {",
+    "emit((i > 0 ? \",\" : \"\") + json.stringify(text(i)) + \":\");",
+    "if (room <= 0) { break; }",
+    "write(resolve(typed[i], text(i)));",
+    "}",
+    // Named properties follow the elements, as in JSON.stringify. Listing them
+    // lists every element again, so only once all the elements have fitted.
+    "if (i === typed.length && room > 0) {",
+    "writeMembers(typed, typed.length === 0, (name) => text(numbers(name)) === name && numbers(name) < typed.length);",
+    "}",
+    "emit(\"}\");",
+    "};",
+    "const owns = objects.prototype.hasOwnProperty;",
+    "const writeMembers = (object, first, skip) => {",
+    "for (const name in object) {",
+    "if (room <= 0) { break; }",
+    "if (!owns.call(object, name) || skip(name)) { continue; }",
+    "const quoted = json.stringify(name.length > room ? name.slice(0, room) : name);",
+    // A name that uses up the budget leaves no room for its value, so the
+    // value is not read: the descriptor tells, without running a getter or
+    // toJSON, whether JSON.stringify would write the property at all.
+    "if ((first ? 0 : 1) + quoted.length + 1 >= room) {",
+    "const described = objects.getOwnPropertyDescriptor(object, name);",
+    "if (described !== undefined && \"value\" in described && !writable(described.value)) { continue; }",
+    "emit((first ? \"\" : \",\") + quoted);",
+    "break;",
+    "}",
+    "const member = resolve(object[name], name);",
+    "if (!writable(member)) { continue; }",
+    "emit((first ? \"\" : \",\") + quoted + \":\");",
+    "first = false;",
+    "write(member);",
+    "}",
+    "};",
+    "const writeObject = (object) => {",
+    "emit(\"{\");",
+    "writeMembers(object, true, () => false);",
+    "emit(\"}\");",
+    "};",
+  ];
+}
+
+/**
+ * The rendering budget, as source text: how many characters may be written.
+ * Writing stops once the text is one character longer than the limit, so the
+ * text kept after the cut is complete, and a value longer than the limit is
+ * still seen as cut. Without a limit there is no budget (`1 / 0`, which no
+ * local name can shadow, unlike `Infinity`).
+ */
+function renderBudget(maxValueLength: number | undefined): string {
+  return maxValueLength === undefined ? "1 / 0" : (maxValueLength + 1).toString();
+}
+
+/** Cuts `text` to the limit inside the inspectee, keeping its full length as `n`. */
+function cutInside(field: "v" | "e", text: string, maxValueLength: number | undefined): readonly string[] {
+  if (maxValueLength === undefined) {
+    return [];
+  }
+  const limit = maxValueLength.toString();
+  return [`if (${text}.length > ${limit}) { payload.${field} = ${text}.slice(0, ${limit}); payload.n = ${text}.length; }`];
 }
 
 /**
