@@ -56,7 +56,7 @@ function buildReporter(sentinel: string, bindingName: string, maxValueLength: nu
     "((read) => {",
     `const globalObject = ${GLOBAL_OBJECT};`,
     "const { JSON: json, Date: date, String: text, Number: numbers, Object: objects } = globalObject;",
-    "const { Array: list, ArrayBuffer: buffers, Boolean: booleans } = globalObject;",
+    "const { Array: list, ArrayBuffer: buffers, Boolean: booleans, BigInt: bigInts, Map: maps } = globalObject;",
     ...buildRenderer(maxValueLength),
     "let payload;",
     "try {",
@@ -110,12 +110,14 @@ function buildRenderer(maxValueLength: number | undefined): readonly string[] {
     "if (item === null || (typeof item !== \"object\" && typeof item !== \"function\" && typeof item !== \"bigint\")) { return item; }",
     "const toJSON = item.toJSON;",
     "if (typeof toJSON !== \"function\") { return item; }",
-    "if (bufferJSON !== undefined && toJSON === bufferJSON) {",
+    "if (toJSON === bufferJSON) {",
     "return { type: \"Buffer\", data: list.prototype.slice.call(item, 0, room > 0 ? room : 0) };",
     "}",
     "return toJSON.call(item, key);",
     "};",
-    "const writable = (item) => item === null || (item !== undefined && typeof item !== \"function\" && typeof item !== \"symbol\");",
+    // `void 0`, not `undefined`: the frame may declare a local of that name.
+    "const writable = (item) => item === null || (item !== void 0 && typeof item !== \"function\" && typeof item !== \"symbol\");",
+    ...buildPrimitiveOf(),
     ...buildValueWriter(),
     ...buildContainerWriters(),
     "const top = resolve(value, \"\");",
@@ -130,19 +132,67 @@ function buildRenderer(maxValueLength: number | undefined): readonly string[] {
  * Source of `bigIntText`, a BigInt as its digits and `n`. Writing a huge
  * BigInt in decimal takes long, tens of milliseconds for a million bits, so
  * one with far more digits than the limit (four times as many) is described
- * instead; the comparison that tells costs no allocation. Up to that size the
- * digits are written, and cut like any other text.
+ * instead. It is told by its size in bits: `BigInt.asIntN` returns a value
+ * shorter than the bound as it is, so the check costs nothing for the usual
+ * small value however large the limit, while building the bound itself as a
+ * power of ten took seconds for a large limit. The bound is the smallest power
+ * of two that has more digits than that, so a value described always has.
+ * Up to it the digits are written, and cut like any other text.
  */
 function buildBigIntText(maxValueLength: number | undefined): readonly string[] {
   if (maxValueLength === undefined) {
     return ["const bigIntText = (big) => text(big) + \"n\";"];
   }
-  const digits = (maxValueLength * 4).toString();
+  const digits = maxValueLength * 4;
+  // asIntN(bits, big) keeps big as it is exactly when -2 ** (bits - 1) <= big < 2 ** (bits - 1).
+  // It takes no more bits than a safe integer, far more than any BigInt has.
+  const bits = Math.min(Math.ceil(digits * Math.log2(10)) + 1, Number.MAX_SAFE_INTEGER);
   return [
-    "let longest;",
-    "const bigIntText = (big) => {",
-    `longest ??= 10n ** ${digits}n;`,
-    `return big < longest && big > -longest ? text(big) + "n" : "[BigInt of more than ${digits} digits]";`,
+    "const bigIntText = (big) =>",
+    `bigInts.asIntN(${bits.toString()}, big) === big ? text(big) + "n" : "[BigInt of more than ${digits.toString()} digits]";`,
+  ];
+}
+
+/**
+ * Source of `primitiveOf`, what JSON.stringify writes for a Number, String, or
+ * Boolean object, or the object itself. As in JSON.stringify, the internal
+ * slot tells, so an object that only inherits from Number.prototype is a
+ * plain object, and one made in another realm, which instanceof cannot tell,
+ * is still unwrapped. `slotKind` asks each valueOf in turn, and each throws on
+ * an object without its slot. A plain object of the frame's realm is not
+ * asked at all; for any other object, its prototype chain is asked first, once
+ * per prototype, since a Number, String, or Boolean object inherits from a
+ * prototype that holds the slot itself, such as Number.prototype.
+ */
+function buildPrimitiveOf(): readonly string[] {
+  return [
+    "const slotKind = (item) => {",
+    "try { numbers.prototype.valueOf.call(item); return 0; } catch {}",
+    "try { text.prototype.valueOf.call(item); return 1; } catch {}",
+    "try { booleans.prototype.valueOf.call(item); return 2; } catch {}",
+    "return -1;",
+    "};",
+    "let wrapperChains;",
+    "const mayHoldSlot = (prototype) => {",
+    "wrapperChains ??= new maps();",
+    "let verdict = wrapperChains.get(prototype);",
+    "if (verdict === void 0) {",
+    "verdict = false;",
+    "for (let link = prototype; link !== null && !verdict; link = objects.getPrototypeOf(link)) { verdict = slotKind(link) >= 0; }",
+    "wrapperChains.set(prototype, verdict);",
+    "}",
+    "return verdict;",
+    "};",
+    "const primitiveOf = (item) => {",
+    "if (item instanceof objects && !(item instanceof numbers || item instanceof text || item instanceof booleans)) { return item; }",
+    "const prototype = objects.getPrototypeOf(item);",
+    "if (prototype === null || !mayHoldSlot(prototype)) { return item; }",
+    "const kind = slotKind(item);",
+    // ToNumber and ToString, as JSON.stringify, go through valueOf and
+    // toString; a Boolean object is written as its slot.
+    "if (kind === 0) { return numbers(item); }",
+    "if (kind === 1) { return text(item); }",
+    "return kind === 2 ? booleans.prototype.valueOf.call(item) : item;",
     "};",
   ];
 }
@@ -152,8 +202,11 @@ function buildValueWriter(): readonly string[] {
   return [
     "const write = (item) => {",
     "if (item === null) { emit(\"null\"); return; }",
-    "if (item instanceof numbers || item instanceof text || item instanceof booleans) { write(item.valueOf()); return; }",
     "const type = typeof item;",
+    "if (type === \"object\") {",
+    "const primitive = primitiveOf(item);",
+    "if (primitive !== item) { write(primitive); return; }",
+    "}",
     "if (type === \"string\") { emitString(item); return; }",
     "if (type === \"boolean\") { emit(item ? \"true\" : \"false\"); return; }",
     "if (type === \"number\") {",
@@ -216,7 +269,7 @@ function buildContainerWriters(): readonly string[] {
     // toJSON, whether JSON.stringify would write the property at all.
     "if ((first ? 0 : 1) + quoted.length + 1 >= room) {",
     "const described = objects.getOwnPropertyDescriptor(object, name);",
-    "if (described !== undefined && \"value\" in described && !writable(described.value)) { continue; }",
+    "if (described !== void 0 && \"value\" in described && !writable(described.value)) { continue; }",
     "emit((first ? \"\" : \",\") + quoted);",
     "break;",
     "}",

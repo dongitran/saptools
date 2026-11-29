@@ -1,3 +1,4 @@
+import { performance } from "node:perf_hooks";
 import { runInNewContext } from "node:vm";
 
 import { describe, expect, it, vi } from "vitest";
@@ -218,6 +219,25 @@ describe("buildLogpointCondition", () => {
       .toMatchObject({ v: `1${"0".repeat(99)}`, n: 102 });
   });
 
+  it("tells a short BigInt from a huge one at a cost that does not grow with the limit", () => {
+    // The bound used to be 10n ** (4 * limit), built on every hit: seconds for a large limit.
+    const started = performance.now();
+    expect(payloadsOf(buildLogpointCondition(sentinel, "({ id: 1n })", { maxValueLength: 20_000_000 }))[0])
+      .toMatchObject({ v: "{\"id\":\"1n\"}" });
+    expect(performance.now() - started).toBeLessThan(500);
+    // With a limit of 40 the bound is 2n ** 532n, so a value described has more
+    // than the 160 digits it says: 2n ** 532n has 161.
+    const render = (expression: string): unknown =>
+      payloadsOf(buildLogpointCondition(sentinel, expression, { maxValueLength: 40 }))[0]?.["v"];
+    expect(render("2n ** 532n - 1n")).toBe((2n ** 532n - 1n).toString().slice(0, 40));
+    expect(render("-(2n ** 532n)")).toBe((-(2n ** 532n)).toString().slice(0, 40));
+    expect(render("2n ** 532n")).toBe("[BigInt of more than 160 digits]");
+    expect(render("-(2n ** 532n) - 1n")).toBe("[BigInt of more than 160 digits]");
+    // A limit no BigInt can reach still writes the digits.
+    expect(payloadsOf(buildLogpointCondition(sentinel, "-12n", { maxValueLength: 1e17 }))[0])
+      .toMatchObject({ v: "-12n", k: "bigint" });
+  });
+
   it("copies only the bytes of a Buffer that can show, instead of calling its toJSON", () => {
     // A stand-in for Node's Buffer, whose toJSON copies every byte first.
     const buffer = [
@@ -298,6 +318,61 @@ describe("buildLogpointCondition", () => {
     expect(failure.results).toEqual([false]);
     expect(String((JSON.parse(failure.payloads[0] ?? "{}") as Record<string, unknown>)["e"]))
       .toContain("Cannot read properties of undefined");
+  });
+
+  it("leaves out what JSON leaves out when the frame has a local named undefined", () => {
+    const shadowed = (expression: string): Record<string, unknown> => JSON.parse(
+      evaluateInFrame(buildLogpointCondition(sentinel, expression, { maxValueLength: 100 }), [1], { shadowBuiltins: true })
+        .payloads[0] ?? "{}",
+    ) as Record<string, unknown>;
+    expect(shadowed("({ a: void 0, b: 1, c: [void 0] })")).toMatchObject({ v: "{\"b\":1,\"c\":[null]}" });
+    expect(shadowed("void 0")).toMatchObject({ v: "undefined", k: "undefined" });
+  });
+
+  it("writes a Number, String, or Boolean object as its value, as JSON does, whatever its realm", () => {
+    // Made in this realm, so foreign to the frame's: instanceof cannot tell them.
+    const globals = { foreignNumber: Object(3), foreignString: Object("ab"), foreignBoolean: Object(false) };
+    const foreign = evaluateInFrame(
+      buildLogpointCondition(sentinel, "({ n: foreignNumber, s: foreignString, b: foreignBoolean })"),
+      [1],
+      { globals },
+    );
+    expect(JSON.parse(foreign.payloads[0] ?? "{}")).toMatchObject({ v: "{\"n\":3,\"s\":\"ab\",\"b\":false}" });
+    // No internal slot, so JSON.stringify writes them as plain objects.
+    const lookalikes = "({ n: Object.create(Number.prototype), s: Object.create(String.prototype), b: Object.create(Boolean.prototype) })";
+    expect(payloadsOf(buildLogpointCondition(sentinel, lookalikes))[0]).toMatchObject({ v: "{\"n\":{},\"s\":{},\"b\":{}}" });
+    expect(payloadsOf(buildLogpointCondition(sentinel, "Object.create(Number.prototype)"))[0])
+      .toMatchObject({ v: "{}", k: "object" });
+    // As JSON.stringify: a Number or String object goes through its valueOf or
+    // toString, a Boolean object does not.
+    const overridden = [
+      "(() => {",
+      "class Money extends Number { valueOf() { return 42; } }",
+      "class Label extends String { toString() { return \"x\"; } }",
+      "class Flag extends Boolean { valueOf() { return true; } }",
+      "return { n: new Money(5), s: new Label(\"ab\"), b: new Flag(false) };",
+      "})()",
+    ].join(" ");
+    expect(payloadsOf(buildLogpointCondition(sentinel, overridden))[0]).toMatchObject({ v: "{\"n\":42,\"s\":\"x\",\"b\":false}" });
+  });
+
+  it("writes objects of another realm about as fast as those of the frame's", () => {
+    const condition = buildLogpointCondition(sentinel, "rows", { maxValueLength: 131_072 });
+    const fastest = (globals: Record<string, unknown>, setup: string): number => {
+      let best = Number.POSITIVE_INFINITY;
+      for (let run = 0; run < 3; run += 1) {
+        const started = performance.now();
+        evaluateInFrame(`${setup}; ${condition}`, [1], { globals });
+        best = Math.min(best, performance.now() - started);
+      }
+      return best;
+    };
+    const rowsOfThisRealm = Array.from({ length: 20_000 }, (_, id) => ({ id }));
+    const own = fastest({}, "var rows = Array.from({ length: 20000 }, (_, id) => ({ id }))");
+    const foreign = fastest({ rows: rowsOfThisRealm }, "void 0");
+    // Telling them from Number, String, or Boolean objects took three thrown
+    // errors per object of another realm: about 28 times as long.
+    expect(foreign / own).toBeLessThan(5);
   });
 
   it("keeps reporting when the frame has a local named globalThis", () => {
