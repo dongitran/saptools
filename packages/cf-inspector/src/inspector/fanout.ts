@@ -340,9 +340,17 @@ export class BreakpointFanout {
   }
 }
 
+/**
+ * Waits for the first matching pause among the sessions. Pauses that came in
+ * while nothing waited, as during the capture of an earlier hit, are all
+ * available at once; the one that came first wins, so an isolate set up early
+ * that hits often cannot keep the others from ever being served.
+ */
 class ActivePauseRace {
   private readonly controller = new AbortController();
   private readonly waits = new Set<Promise<void>>();
+  private readonly candidates: IsolatePause[] = [];
+  private decision: ReturnType<typeof setImmediate> | undefined;
   private settled = false;
   private readonly deadline: number;
   private readonly timeout: ReturnType<typeof setTimeout>;
@@ -416,6 +424,9 @@ class ActivePauseRace {
 
   public async stopAndSettle(): Promise<void> {
     clearTimeout(this.timeout);
+    if (this.decision !== undefined) {
+      clearImmediate(this.decision);
+    }
     this.externalSignal?.removeEventListener("abort", this.onExternalAbort);
     this.controller.abort();
     await Promise.allSettled([...this.waits]);
@@ -432,8 +443,7 @@ class ActivePauseRace {
         signal: this.controller.signal,
       });
       record.session.debuggerState.paused = true;
-      this.resolveResult({ session: record.session, pause });
-      this.controller.abort();
+      this.offer({ session: record.session, pause });
     } catch (error: unknown) {
       if (this.removedSessions.has(record.session)) {
         return;
@@ -449,6 +459,39 @@ class ActivePauseRace {
       this.controller.abort();
     }
   }
+
+  /**
+   * Takes a pause as a candidate. The decision waits for the other sessions'
+   * waits to return the pauses they already hold, which takes no more than the
+   * current turn of the event loop; a losing session stays paused, and the
+   * caller resumes it.
+   */
+  private offer(candidate: IsolatePause): void {
+    if (this.settled) {
+      return;
+    }
+    this.candidates.push(candidate);
+    this.decision ??= setImmediate(() => {
+      this.decision = undefined;
+      // An isolate that ended meanwhile, as a pool's worker does, is not served.
+      const live = this.candidates.filter((offered) =>
+        !this.removedSessions.has(offered.session) && !offered.session.client.isClosed);
+      this.candidates.length = 0;
+      if (live.length === 0) {
+        return;
+      }
+      this.resolveResult(earliestPause(live));
+      this.controller.abort();
+    });
+  }
+}
+
+/** The candidate whose pause came first; the first offered when no time tells them apart. */
+function earliestPause(candidates: readonly IsolatePause[]): IsolatePause {
+  return candidates.reduce((earliest, candidate) =>
+    (candidate.pause.receivedAtMs ?? Number.POSITIVE_INFINITY) < (earliest.pause.receivedAtMs ?? Number.POSITIVE_INFINITY)
+      ? candidate
+      : earliest);
 }
 
 function hitCountKeys(handles: readonly BreakpointHandle[]): readonly string[] {

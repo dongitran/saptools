@@ -1,4 +1,5 @@
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -127,6 +128,16 @@ describe("debug session lock", () => {
     expect(debugTargetIdentity({ ...portTarget, host: "127.0.0.2" })).not.toBe(debugTargetIdentity(portTarget));
   });
 
+  it("reads an IPv4-mapped IPv6 address as the IPv4 address it maps", () => {
+    // A connection to one reaches a listener on the IPv4 address.
+    for (const host of ["[::ffff:127.0.0.1]", "[::ffff:7f00:1]", "::ffff:7f00:1", "[0:0:0:0:0:ffff:7f00:1]"]) {
+      expect(debugTargetIdentity({ ...portTarget, host }), host).toBe(debugTargetIdentity(portTarget));
+    }
+    expect(debugTargetIdentity({ ...portTarget, host: "[::ffff:10.0.0.5]" }))
+      .toBe(debugTargetIdentity({ ...portTarget, host: "10.0.0.5" }));
+    expect(debugTargetIdentity({ ...portTarget, host: "[::ffff:127.0.0.2]" })).not.toBe(debugTargetIdentity(portTarget));
+  });
+
   it("keys CF locks by app identity even when one invocation supplies an API override", () => {
     const base: Target = {
       kind: "cf",
@@ -210,5 +221,107 @@ describe("debug session lock", () => {
 
     await expect(readFile(stale.path, "utf8")).rejects.toMatchObject({ code: "ENOENT" });
     await replacement.release();
+  });
+
+  it("tells a live owner whatever time zone the next command runs in", async () => {
+    const root = await stateRoot();
+    const previous = process.env["TZ"];
+    process.env["TZ"] = "UTC";
+    const owner = await acquireDebugSessionLock(portTarget, { stateRoot: root, token: () => "owner" });
+    try {
+      process.env["TZ"] = "Asia/Ho_Chi_Minh";
+      await expect(acquireDebugSessionLock(portTarget, { stateRoot: root, token: () => "contender" }))
+        .rejects.toMatchObject({ code: "TARGET_ALREADY_DEBUGGED" });
+    } finally {
+      if (previous === undefined) {
+        delete process.env["TZ"];
+      } else {
+        process.env["TZ"] = previous;
+      }
+      await owner.release();
+    }
+  });
+
+  it("keeps a live owner whose lock holds its start as an older version wrote it", async () => {
+    const root = await stateRoot();
+    // Before 0.10.5 the start was recorded as `ps` printed it in the writer's time zone.
+    const owner = await acquireDebugSessionLock(portTarget, {
+      stateRoot: root,
+      pid: 901,
+      token: () => "owner",
+      isProcessAlive: () => true,
+      getProcessStart: () => "Mon Nov 30 03:50:06 2026",
+    });
+    await expect(acquireDebugSessionLock(portTarget, {
+      stateRoot: root,
+      pid: 902,
+      token: () => "contender",
+      isProcessAlive: () => true,
+      getProcessStart: (pid) => pid === 901 ? "Sun Nov 29 20:50:06 2026" : undefined,
+      getLegacyProcessStart: (pid) => pid === 901 ? "Mon Nov 30 03:50:06 2026" : undefined,
+    })).rejects.toMatchObject({ code: "TARGET_ALREADY_DEBUGGED" });
+    await owner.release();
+  });
+
+  it("ignores a lock file that names no process, which no cf-inspector process writes", async () => {
+    const root = await stateRoot();
+    const key = createHash("sha256").update(debugTargetIdentity(portTarget)).digest("hex");
+    await mkdir(join(root, "cf-inspector", "locks"), { recursive: true });
+    await writeFile(join(root, "cf-inspector", "locks", `${key}.garbage.lock`), "garbage", "utf8");
+    const lock = await acquireDebugSessionLock(portTarget, { stateRoot: root, pid: 801, isProcessAlive: () => true });
+    await lock.release();
+  });
+
+  it.each([
+    ["is no cf-inspector process", { command: "/sbin/init", start: undefined }],
+    ["started after the lock was written", { command: undefined, start: "Tue Dec 01 03:00:00 2099" }],
+  ] as const)("reclaims a lock without a process start whose live PID %s", async (_label, owner) => {
+    const root = await stateRoot();
+    const stale = await acquireDebugSessionLock(portTarget, {
+      stateRoot: root,
+      pid: 1,
+      token: () => "stale",
+      isProcessAlive: () => true,
+      getProcessStart: () => undefined,
+    });
+    await writeFile(stale.path, "{ corrupt", "utf8");
+    const replacement = await acquireDebugSessionLock(portTarget, {
+      stateRoot: root,
+      pid: 802,
+      token: () => "replacement",
+      isProcessAlive: () => true,
+      getProcessStart: (pid) => pid === 1 ? owner.start : undefined,
+      getProcessCommand: (pid) => pid === 1 ? owner.command : undefined,
+    });
+    await expect(readFile(stale.path, "utf8")).rejects.toMatchObject({ code: "ENOENT" });
+    await replacement.release();
+  });
+
+  it("keeps refusing while a live owner without a process start may be a cf-inspector process", async () => {
+    const root = await stateRoot();
+    const lock = await acquireDebugSessionLock(portTarget, {
+      stateRoot: root,
+      pid: 803,
+      token: () => "owner",
+      isProcessAlive: () => true,
+      getProcessStart: () => undefined,
+    });
+    await expect(acquireDebugSessionLock(portTarget, {
+      stateRoot: root,
+      pid: 804,
+      token: () => "contender",
+      isProcessAlive: () => true,
+      getProcessStart: () => undefined,
+      getProcessCommand: (pid) => pid === 803 ? "node /usr/lib/node_modules/@saptools/cf-inspector/dist/cli.js watch" : undefined,
+    })).rejects.toMatchObject({ code: "TARGET_ALREADY_DEBUGGED" });
+    await lock.release();
+  });
+
+  it("says which variable to fix when the lock directory cannot be used", async () => {
+    const root = await stateRoot();
+    const file = join(root, "a-file");
+    await writeFile(file, "", "utf8");
+    await expect(acquireDebugSessionLock(portTarget, { stateRoot: file }))
+      .rejects.toMatchObject({ code: "INVALID_ARGUMENT", message: expect.stringContaining("CF_INSPECTOR_STATE_DIR") as unknown });
   });
 });

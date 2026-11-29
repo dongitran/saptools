@@ -22,16 +22,29 @@ interface ChurningInspector {
   readonly detach: (sessionId: string) => void;
   /** How many messages the client sent to a worker. */
   readonly messagesTo: (sessionId: string) => number;
+  /** The methods of the messages the client sent to a worker. */
+  readonly methodsTo: (sessionId: string) => readonly string[];
   readonly close: () => Promise<void>;
 }
 
-/**
- * An inspector whose workers the test starts and ends, answering everything.
- * `existing` workers are reported once a client enables NodeWorker, as Node
- * reports the workers already running.
- */
-async function startChurningInspector(existing: readonly string[] = []): Promise<ChurningInspector> {
-  const sent = new Map<string, number>();
+interface ChurningInspectorOptions {
+  /**
+   * Workers reported once a client enables NodeWorker, as Node reports the
+   * workers already running.
+   */
+  readonly existing?: readonly string[];
+  /**
+   * Which isolates say they wait for a debugger when asked, as in a process
+   * started with --inspect-brk. Node still reports every worker as not
+   * waiting when it attaches to it.
+   */
+  readonly waiting?: "main" | "workers";
+}
+
+/** An inspector whose workers the test starts and ends, answering everything. */
+async function startChurningInspector(options: ChurningInspectorOptions = {}): Promise<ChurningInspector> {
+  const existing = options.existing ?? [];
+  const sent = new Map<string, string[]>();
   let client: WebSocket | undefined;
   const server: Server = createServer((_req, res) => {
     const { port } = server.address() as AddressInfo;
@@ -55,13 +68,22 @@ async function startChurningInspector(existing: readonly string[] = []): Promise
           socket.send(JSON.stringify(attachedEvent(sessionId)));
         }
       }
+      if (request.method === "NodeRuntime.enable" && options.waiting === "main") {
+        socket.send(JSON.stringify({ method: "NodeRuntime.waitingForDebugger", params: {} }));
+      }
       socket.send(JSON.stringify({ id: request.id, result: {} }));
       const sessionId = request.params?.sessionId;
       if (request.method !== "NodeWorker.sendMessageToWorker" || sessionId === undefined) {
         return;
       }
-      sent.set(sessionId, (sent.get(sessionId) ?? 0) + 1);
       const inner = JSON.parse(request.params?.message ?? "{}") as CdpRequest;
+      sent.set(sessionId, [...sent.get(sessionId) ?? [], inner.method]);
+      if (inner.method === "NodeRuntime.enable" && options.waiting === "workers") {
+        socket.send(JSON.stringify({
+          method: "NodeWorker.receivedMessageFromWorker",
+          params: { sessionId, message: JSON.stringify({ method: "NodeRuntime.waitingForDebugger", params: {} }) },
+        }));
+      }
       socket.send(JSON.stringify({
         method: "NodeWorker.receivedMessageFromWorker",
         params: { sessionId, message: JSON.stringify({ id: inner.id, result: {} }) },
@@ -79,7 +101,8 @@ async function startChurningInspector(existing: readonly string[] = []): Promise
     detach: (sessionId): void => {
       client?.send(JSON.stringify({ method: "NodeWorker.detachedFromWorker", params: { sessionId } }));
     },
-    messagesTo: (sessionId): number => sent.get(sessionId) ?? 0,
+    messagesTo: (sessionId): number => sent.get(sessionId)?.length ?? 0,
+    methodsTo: (sessionId): readonly string[] => sent.get(sessionId) ?? [],
     close: async (): Promise<void> => {
       for (const socket of sockets.clients) {
         socket.terminate();
@@ -153,6 +176,39 @@ describe("a session group on a pool that recycles its workers", () => {
     }
   });
 
+  // Every worker of a process started with --inspect-brk or --inspect-wait
+  // waits for a debugger; one the group leaves alone would wait forever.
+  it.each([
+    ["its main isolate waited for a debugger", "main"],
+    ["a worker it set up waited for a debugger", "workers"],
+  ] as const)("still lets later workers run, without setting them up, in a process where %s", async (_label, waiting) => {
+    inspector = await startChurningInspector({ waiting });
+    const churn: number[] = [];
+    const group = await connectInspectorGroup({
+      port: inspector.port,
+      onWorkerChurn: (endedWorkers) => {
+        churn.push(endedWorkers);
+      },
+    });
+    try {
+      await recycleWorkers(inspector, 10);
+      await vi.waitFor(() => {
+        expect(churn).toEqual([10]);
+      });
+      inspector.attach("w11");
+      await vi.waitFor(() => {
+        expect(inspector?.methodsTo("w11")).toEqual(["Runtime.runIfWaitingForDebugger"]);
+      });
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 200);
+      });
+      expect(inspector.methodsTo("w11")).toEqual(["Runtime.runIfWaitingForDebugger"]);
+      expect(group.list().map((session) => session.isolate?.kind)).toEqual(["main"]);
+    } finally {
+      await group.dispose();
+    }
+  });
+
   it("keeps attaching workers that end at an ordinary pace", async () => {
     inspector = await startChurningInspector();
     const churn: number[] = [];
@@ -176,7 +232,7 @@ describe("a session group on a pool that recycles its workers", () => {
 
   it("does not count the workers that were running when it connected", async () => {
     const pool = Array.from({ length: 12 }, (_, index) => `w${(index + 1).toString()}`);
-    inspector = await startChurningInspector(pool);
+    inspector = await startChurningInspector({ existing: pool });
     const churn: number[] = [];
     const group = await connectInspectorGroup({
       port: inspector.port,

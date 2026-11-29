@@ -100,6 +100,28 @@ test("eval waits for a promise, and a rejected one fails eval instead of the tar
   }
 });
 
+test("eval names a thrown or rejected value that is no Error", async () => {
+  ensureCliBuilt();
+  const fixture = await spawnFixture();
+  try {
+    const port = fixture.port.toString();
+    const cases: readonly (readonly [string, string])[] = [
+      ["Promise.reject(\"boom\")", "Uncaught (in promise) \"boom\""],
+      ["Promise.reject(null)", "Uncaught (in promise) null"],
+      ["Promise.reject()", "Uncaught (in promise) undefined"],
+      ["Promise.reject(7n)", "Uncaught (in promise) 7n"],
+      ["(() => { throw 42; })()", "Uncaught 42"],
+    ];
+    for (const [expression, expected] of cases) {
+      const result = await runCli(["eval", "--port", port, "--expr", expression, "--no-json"], 30_000);
+      expect(result.exitCode, expression).toBe(1);
+      expect(result.stderr.trim(), expression).toBe(expected);
+    }
+  } finally {
+    await fixture.close();
+  }
+});
+
 test("eval warns before running a mutation-capable expression", async () => {
   ensureCliBuilt();
   const fixture = await spawnFixture();

@@ -150,6 +150,14 @@ function fakeSession(isolate: InspectorIsolate, breakpointId: string): FakeSessi
   };
 }
 
+/** A pause the session received before anything waited for it. */
+function bufferPause(session: InspectorSession, breakpointId: string, receivedAtMs: number): void {
+  const event: PauseEvent = { reason: "other", hitBreakpoints: [breakpointId], callFrames: [], receivedAtMs };
+  session.debuggerState.paused = true;
+  session.debuggerState.currentPause = event;
+  session.pauseBuffer.push(event);
+}
+
 describe("BreakpointFanout", () => {
   it("returns the first isolate and resumes another isolate that also paused", async () => {
     const group = new FakeGroup();
@@ -176,6 +184,51 @@ describe("BreakpointFanout", () => {
     expect(worker.calls).not.toContain("Debugger.resume");
     const cleanup = await fanout.cleanup();
     expect(cleanup).toMatchObject({ attempted: 2, cleared: 2 });
+  });
+
+  it("serves the isolate whose pause came first, not the one that was set up first", async () => {
+    const group = new FakeGroup();
+    const main = fakeSession({ kind: "main" }, "bp-main");
+    const worker = fakeSession({ kind: "worker", workerId: "7" }, "bp-worker");
+    group.add(main.session);
+    group.add(worker.session);
+    const fanout = new BreakpointFanout(group, async (session) => ({
+      handles: [breakpoint(session.target.id)],
+    }));
+    await fanout.ready();
+    // Both paused while the previous hit was being captured, the worker first.
+    bufferPause(worker.session, "bp-worker", 100);
+    bufferPause(main.session, "bp-main", 200);
+
+    const hit = await fanout.waitForFirst(1_000);
+
+    expect(hit.session).toBe(worker.session);
+    expect(main.calls).toContain("Debugger.resume");
+    expect(worker.calls).not.toContain("Debugger.resume");
+    await fanout.cleanup();
+  });
+
+  it("does not serve an isolate that ended while the race decided", async () => {
+    const group = new FakeGroup();
+    const main = fakeSession({ kind: "main" }, "bp-main");
+    const worker = fakeSession({ kind: "worker", workerId: "7" }, "bp-worker");
+    group.add(main.session);
+    group.add(worker.session);
+    const fanout = new BreakpointFanout(group, async (session) => ({
+      handles: [breakpoint(session.target.id)],
+    }));
+    await fanout.ready();
+    bufferPause(worker.session, "bp-worker", 100);
+    bufferPause(main.session, "bp-main", 200);
+
+    const pending = fanout.waitForFirst(1_000);
+    // The worker's pause came first, but the worker ends before the decision.
+    await Promise.resolve();
+    group.remove(worker.session);
+    const hit = await pending;
+
+    expect(hit.session).toBe(main.session);
+    await fanout.cleanup();
   });
 
   it("arms and races a worker added after waiting starts", async () => {

@@ -21,9 +21,22 @@ Built so an AI agent (or a CI job) can drive a debugger from a single shell comm
 > the same pause and race `Debugger.resume`, disrupting the target and real
 > application traffic. A second local invocation now fails before connecting
 > with `TARGET_ALREADY_DEBUGGED`; wait for the named owner process to finish.
-> Locks left by dead processes are reclaimed automatically. Debuggers running
-> on another machine or outside `cf-inspector` cannot be detected by this local
-> guard and must still be coordinated operationally.
+> The lock covers the inspector target itself as well, by the id it lists, so
+> another port, tunnel, or address that reaches the same inspector is refused
+> too. Locks left by dead processes are reclaimed automatically; they live in
+> `~/.saptools/cf-inspector/locks`, or under `CF_INSPECTOR_STATE_DIR` when set.
+> Debuggers running on another machine or outside `cf-inspector` cannot be
+> detected by this local guard and must still be coordinated operationally.
+>
+> **Workers and dropped connections:** Node keeps the breakpoints a debugger
+> set in worker threads after its connection is gone. A `snapshot`, `watch`, or
+> `exception` that ends without cleaning up, because it was killed with SIGKILL,
+> ran out of memory, or lost its tunnel, leaves every worker that then hits one
+> of its breakpoints, or throws under its pause on exceptions, paused until the
+> app restarts. A later command reports such a pause as one of another debugger.
+> `log` never pauses, so it is the safer choice for apps with workers over a
+> connection that may drop; `--main-only` keeps the other commands out of the
+> workers.
 
 ## ✨ Features
 
@@ -121,13 +134,20 @@ selected raw target. Breakpoints are mirrored to workers that attach later, the
 first matching pause wins, and JSON/human output identifies the winning
 `isolate` as either `{"kind":"main"}` or
 `{"kind":"worker","workerId":"…"}`. Losing isolates that also paused are
-resumed before the command continues or exits. The "did not bind to any loaded
+resumed before the command continues or exits. When several isolates paused
+while `watch` captured an earlier hit, the one that paused first is served
+next, so a worker that hits a line rarely still gets its turn beside one that
+hits it all the time. The "did not bind to any loaded
 script" warning considers every isolate attached at start: a location that
 binds in one isolate is not reported for the isolates that never load its file.
 
-Use `--worker-id <id>` to pin a stable live worker ID from `list-targets`,
+Use `--worker-id <id>` to pin a live worker by the ID `list-targets` printed,
 `--worker <index>` for the legacy positional selector, or `--main-only` to
-deliberately ignore workers; these keep a command to one isolate.
+deliberately ignore workers; these keep a command to one isolate. Node numbers
+the workers anew for every connection, in the order it reports them, so an ID
+names the same worker from one command to the next only while no worker has
+started or ended in between: run `list-targets` right before, and check the
+`isolate` field of the output.
 `--target <index>` picks the raw inspector target, and the command still
 attaches to its main isolate and every worker.
 
@@ -218,14 +238,14 @@ cf-inspector snapshot --port 9229 \
 | `--api-endpoint <url>` | Override the API endpoint resolved from `--region` |
 | `--target <index>` | Raw `/json/list` target index (default: `0`) |
 | `--worker <index>` | Nested NodeWorker index reported under the selected raw target by `list-targets` |
-| `--worker-id <id>` | Stable live NodeWorker ID reported by `list-targets` |
+| `--worker-id <id>` | Live NodeWorker ID reported by `list-targets`; Node numbers workers per connection |
 | `--main-only` | Attach only to the main isolate and ignore NodeWorkers |
 | `--bp <file:line>` | **Required.** Source location to break at. Pass multiple times to race several locations — the first one to hit wins |
 | `--condition <expr>` | Native breakpoint condition. It is compile-checked before arming; mutation-shaped conditions require `--allow-mutation` because CDP provides no side-effect guard for native conditions |
 | `--hit-count <n>` | Skip the first N − 1 hits and only pause on the Nth (combines with `--condition` via logical AND) |
 | `--capture <expr,…>` | Top-level comma-separated expressions evaluated in the paused frame under V8's side-effect guard. Nested commas inside objects, arrays, calls, or strings are preserved. Objects are materialized to JSON strings when serializable |
 | `--setup-eval <expr>` | Repeatable, order-preserving global expression evaluated before breakpoint setup. It is mutation-capable and only receives an advisory warning |
-| `--stack-depth <n>` | Walk this many call frames per hit (default: `1`, top frame only). When `> 1`, the result includes a `stack` array |
+| `--stack-depth <n>` | Walk this many call frames per hit, at most 64 (default: `1`, top frame only). When `> 1`, the result includes a `stack` array, also when the stack has one frame, as on the first line after an `await` |
 | `--stack-captures <expr,…>` | Expressions evaluated on each captured call frame under the same side-effect guard as `--capture` |
 | `--allow-mutation` | Disable V8's capture side-effect guard and explicitly allow mutation-shaped native conditions. Heuristic matches are annotated with `mutationRisk: true` |
 | `--timeout <seconds>` | How long to wait for the breakpoint to hit (default: `30`) |
@@ -465,6 +485,12 @@ When the user expression throws, the event is emitted with `error` instead of `v
 {"ts":"…","at":"src/handler.ts:42","error":"Cannot read properties of undefined (reading 'user')"}
 ```
 
+A `--condition` that throws counts as false and is written the same way, with
+its error after `--condition threw: `. In an isolate whose global object is
+frozen, sealed, or not extensible, `log` cannot add the binding that carries its
+events, and says so on stderr; use `watch` there. `--at` takes one location:
+run one `log` per location.
+
 | Flag | Description |
 | --- | --- |
 | `--port <number>` | Local port the inspector or tunnel listens on. **Required** unless `--app/--region/--org/--space` are all set |
@@ -534,7 +560,7 @@ side-effect-checked captures. Keep such a watch to a few minutes, or use `log`.
 | `--max-events <n>` | Stop streaming after emitting N events |
 | `--timeout <seconds>` | How long each wait for a hit lasts before the stop conditions are checked again (default: `30`). It does not end the watch: `--duration`, `--max-events`, or a signal does |
 | `--max-value-length <chars>` | Maximum characters per captured value (streaming default: `4096`) |
-| `--stack-depth <n>` | Walk this many call frames per hit (default: `1`) |
+| `--stack-depth <n>` | Walk this many call frames per hit, at most 64 (default: `1`) |
 | `--stack-captures <expr,…>` | Expressions evaluated on each call frame under the capture side-effect guard |
 | `--allow-mutation` | Disable the capture side-effect guard and explicitly allow mutation-shaped native conditions |
 | `--include-scopes` | Include expanded paused-frame scopes per hit |
@@ -545,6 +571,12 @@ side-effect-checked captures. Keep such a watch to a few minutes, or use `log`.
 
 Pause on a thrown exception, capture the exception value plus the paused
 frame, then resume.
+
+On Node 22, an app that handles `uncaughtException` aborts when a debugger reads
+anything while it is paused at an uncaught error thrown by code run with
+`vm.runInNewContext` ("async hook stack has become corrupted"); a bare pause and
+resume is harmless, and Node 24 is not affected. `exception` always reads the
+thrown value, so do not use `--type uncaught` there on such an app on Node 22.
 
 ```bash
 cf-inspector exception --port 9229 \
@@ -578,7 +610,7 @@ Result is a `SnapshotResult` with an extra `exception` field:
 | `--main-only` | Ignore workers and attach only to the main isolate |
 | `--type <state>` | Pause on which exceptions: `uncaught` (default), `caught`, or `all` |
 | `--capture <expr,…>` | Top-level expressions evaluated in the paused frame under V8's side-effect guard |
-| `--stack-depth <n>` | Walk this many call frames (default: `1`) |
+| `--stack-depth <n>` | Walk this many call frames, at most 64 (default: `1`) |
 | `--stack-captures <expr,…>` | Expressions evaluated on each frame under V8's side-effect guard |
 | `--allow-mutation` | Disable the capture side-effect guard; heuristic matches gain `mutationRisk: true` |
 | `--include-scopes` | Include paused-frame scopes |
@@ -616,7 +648,12 @@ its value, and a rejection is reported as an exception, with exit code 1,
 instead of reaching the app as an unhandled rejection that ends it. Node
 answers such a request only when the target runs, so a target that another
 debugger holds paused answers once it resumes, and after 5 seconds `eval` says
-why it waits; Ctrl+C stops waiting. A target that waits for a debugger
+why it waits; Ctrl+C stops waiting. A promise that nothing in the app refers
+to can never settle. Node 22 may collect it while `eval` waits, and `eval` then
+fails with `EVALUATION_FAILED`; otherwise, and on Node 24, it waits until
+Ctrl+C. A thrown or rejected
+value that is no Error is shown after V8's text, as in
+`Uncaught (in promise) "boom"`. A target that waits for a debugger
 (`node --inspect-brk` or `--inspect-wait`) answers at once and is not started:
 a promise comes back unsettled, with a rejection handler attached so that it
 cannot end the target once it runs. `--setup-eval` behaves the same way.
@@ -686,8 +723,8 @@ JSON output nests workers beneath their raw target:
 ```
 
 `--target` selects a complete raw inspector endpoint. `--worker-id` selects a
-live nested worker by its stable ID, while `--worker` retains positional-index
-selection for compatibility. Modern Node.js 20–25 verification found workers on
+live nested worker by the ID Node gives it on that connection, while `--worker`
+retains positional-index selection for compatibility. Modern Node.js 20–25 verification found workers on
 the `NodeWorker` path, including workers already alive before post-hoc
 `SIGUSR1` inspector activation; the raw-target selector remains supported for
 runtimes that publish that shape.
@@ -834,7 +871,9 @@ Path mapping uses CDP's first-class `urlRegex`:
 
 Extensions fold within their language: `dist/handler.js` also matches `.mjs` and `.cjs`, and `src/handler.ts` matches `.ts`, `.mts`, and `.cts`. A `.ts` location never binds to the `.js` compiled from it: V8 lists the compiled file alone, with other line numbers, and cf-inspector reads no source map, so the line would be wrong. Set breakpoints on the compiled `.js` path and line that `list-scripts` shows. A `.ts` URL appears only for TypeScript that Node runs itself: with type stripping its lines are the source's, but `--experimental-transform-types` and loaders such as tsx or ts-node can shift them, so V8 may report a move to another line; `check-breakpoint` shows where a line binds.
 
-Node percent-encodes spaces, non-ASCII letters, `#`, `%`, and a few other characters in the file URL of a script, so a path such as `my app/x.js` or `café/x.js`, and a literal `--remote-root` holding such characters, match both the encoded and the plain form. A regex root is used as written; each of its top-level alternatives loses its `^` and `$`, and a trailing slash, written `/` or `\/`.
+Node percent-encodes spaces, non-ASCII letters, `#`, `%`, and a few other characters in the file URL of a script, so a path such as `my app/x.js` or `café/x.js`, and a literal `--remote-root` holding such characters, match both the encoded and the plain form. A literal root written as a file URL, such as `file:///srv/my%20app`, is decoded first, since the URL of a CommonJS module keeps some characters that the URL of an ES module encodes; a plain path is taken as written. A regex root is used as written, except that its `^` and `$` at the start or end of the pattern, of an alternative, or of a group are dropped, so `regex:^/(srv$|opt$)` matches both directories, and each top-level alternative loses a trailing slash, written `/` or `\/`.
+
+A `--bp` path is read the way the URL holds it: `dist//x.js`, `dist/./x.js`, and `lib/../dist/x.js` all name `dist/x.js`. A column, as in `x.js:8:3`, is refused with `INVALID_BREAKPOINT`.
 
 ---
 
@@ -864,7 +903,9 @@ dropped so that the process can end.
 On a large app, `Debugger.enable` streams every loaded script before it
 answers, which over a slow tunnel can take well over a minute. The command
 waits as long as scripts keep arriving, and fails only after 60 seconds without
-one. If the target process exits while a command is attached, for example
+one. `--timeout` and `--duration` start once the command is armed, so they do
+not bound the connection: an inspector that accepts the connection and never
+answers costs 60 seconds before the command fails with `CDP_REQUEST_FAILED`. If the target process exits while a command is attached, for example
 during a restart, the command disconnects so that the process can end; Node
 otherwise keeps it alive until every debugger client is gone. It first resumes
 every worker it may have paused, because a paused worker keeps the process
@@ -875,7 +916,11 @@ other isolates, and `--ready-event` leaves it out of its counts. A hit of a
 worker that ends while `watch` or `snapshot` captures it, also one that the app
 terminates with `worker.terminate()` while it is paused, is skipped, with a
 notice on stderr, since its captures are incomplete; `snapshot` then waits for
-the next hit, or, pinned to that worker, fails.
+the next hit, or, pinned to that worker, fails. Node aborts the whole process
+when a debugger reads the objects of an isolate after an evaluation there ran
+into such a termination, so once one has, the capture reads nothing more from
+that isolate, and before reading objects it waits for the answers to the
+evaluations it sent there.
 
 Node can abort a process whose workers end within moments of a debugger
 setting them up, all the more once a logpoint has added its binding to them:
@@ -883,7 +928,9 @@ on a pool that recycles its workers within milliseconds, that takes from
 seconds to minutes. So once 10 workers that started while the command was
 attached have ended within 10 seconds, each while being set up or within 250 ms
 of it, the commands that attach to every isolate set up no worker that starts
-later, and say so on stderr; the isolates already set up stay attached. Workers
+later, and say so on stderr; the isolates already set up stay attached. In a
+process started with `--inspect-brk` or `--inspect-wait`, whose workers all wait
+for a debugger, such a worker is still let run, with that one message. Workers
 that a pool keeps for longer, even ones ending many at once, never count, and
 neither do the workers already running when the command connects. On such an app,
 use `--main-only`, or `--worker-id` for one long-lived worker, and do not run

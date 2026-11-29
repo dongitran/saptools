@@ -32,6 +32,7 @@ import {
   pauseEndedAt,
   roundDurationMs,
   warnOnCaptureMutationRisk,
+  warnOnUnmatchedPause,
   withPausedDuration,
 } from "../warnings.js";
 
@@ -124,6 +125,7 @@ async function runExceptionCommand(
       const hit = await fanout.waitForFirst(command.timeoutMs, {
         pauseReasons: ["exception", "promiseRejection"],
         unmatchedPausePolicy: "wait-for-resume",
+        onUnmatchedPause: warnOnUnmatchedPause,
       }, signal);
       winner = hit.session;
       const pause = hit.pause;

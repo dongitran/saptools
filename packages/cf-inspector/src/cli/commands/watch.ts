@@ -39,7 +39,9 @@ import {
   warnOnCaptureMutationRisk,
   warnOnEndedWorkerHit,
   warnOnMutationRisk,
+  warnOnSealedHitCounters,
   warnOnUnboundBreakpoints,
+  warnOnUnmatchedPause,
 } from "../warnings.js";
 
 interface PreparedWatchCommand {
@@ -175,6 +177,7 @@ async function runWatchGroup(
         trackHandle(handle);
         return handle;
       })));
+    await warnOnSealedHitCounters(session, command.hitCount);
     await startTargetIfWaiting(session, group);
     return { handles };
   });
@@ -223,7 +226,10 @@ async function runWatchGroup(
       }
       let hit;
       try {
-        hit = await fanout.waitForFirst(remainingMs, { unmatchedPausePolicy: "wait-for-resume" }, signal);
+        hit = await fanout.waitForFirst(remainingMs, {
+          unmatchedPausePolicy: "wait-for-resume",
+          onUnmatchedPause: warnOnUnmatchedPause,
+        }, signal);
       } catch (error: unknown) {
         if (error instanceof CfInspectorError && error.code === "ABORTED") {
           stoppedReason = "signal";
@@ -361,6 +367,7 @@ async function runWatchLoop(
       }),
     ),
   );
+  await warnOnSealedHitCounters(session, command.hitCount);
   warnOnUnboundBreakpoints(handles);
   if (opts.readyEvent === true && !signal.aborted) {
     writeArmedEvent({
@@ -519,6 +526,7 @@ async function waitForNextWatchPause(
       timeoutMs,
       breakpointIds: handles.map((h) => h.breakpointId),
       unmatchedPausePolicy: "wait-for-resume",
+      onUnmatchedPause: warnOnUnmatchedPause,
       signal,
     });
   } catch (err: unknown) {

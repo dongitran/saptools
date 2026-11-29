@@ -462,6 +462,24 @@ describe("buildLogpointCondition", () => {
     expect(payloadsOf(condition, [1, 2, 3, 4, 5]).map((event) => event["v"])).toEqual(["3", "5"]);
   });
 
+  it("reports a predicate that throws as an error event, instead of a silent gap", () => {
+    const condition = buildLogpointCondition(sentinel, "k", { predicate: "k > 1 && missing.deeper" });
+    const events = payloadsOf(condition, [1, 2]);
+    expect(events.map((event) => event["v"])).toEqual([undefined]);
+    expect(events).toHaveLength(1);
+    expect(String(events[0]?.["e"])).toMatch(/^--condition threw: .*missing/u);
+  });
+
+  it("cuts the error of a predicate that throws to the value length limit", () => {
+    const condition = buildLogpointCondition(sentinel, "k", {
+      predicate: "(() => { throw new Error(\"x\".repeat(500)); })()",
+      maxValueLength: 50,
+    });
+    const events = payloadsOf(condition, [1]);
+    expect(String(events[0]?.["e"])).toHaveLength(50);
+    expect(events[0]?.["n"]).toBe("--condition threw: ".length + 500);
+  });
+
   it("keeps working when the expression and predicate end with a line comment", () => {
     const condition = buildLogpointCondition(sentinel, "m // the local m", { predicate: "k > 0 // any tick" });
     expect(payloadsOf(condition).map((event) => event["v"])).toEqual(["7"]);

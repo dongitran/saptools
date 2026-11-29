@@ -263,6 +263,16 @@ describe("Cloud Foundry target timeout", () => {
     });
   });
 
+  it.each<readonly string[]>([
+    ["log", "--at", "src/a.js:1", "--at", "src/b.js:2", "--expr", "value"],
+    ["log", "--at", "src/a.js:1", "--expr", "value", "--expr", "other"],
+    ["watch", "--bp", "src/a.js:1", "--condition", "a", "--condition", "b"],
+    ["eval", "--expr", "1", "--expr", "2"],
+  ])("refuses a second value of a single-valued option instead of dropping the first: %j", async (...args) => {
+    await expect(main(["node", "cf-inspector", ...args, "--app", "demo-app"]))
+      .rejects.toMatchObject({ code: "INVALID_ARGUMENT", message: expect.stringContaining("only once") as unknown });
+  });
+
   it("documents --api-endpoint in command help", async () => {
     const previousWrite = process.stdout.write.bind(process.stdout);
     let stdout = "";

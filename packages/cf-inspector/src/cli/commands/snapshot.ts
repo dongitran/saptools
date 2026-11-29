@@ -39,6 +39,7 @@ import {
   warnOnBoundBreakpointWithoutHit,
   warnOnEndedWorkerHit,
   warnOnMutationRisk,
+  warnOnSealedHitCounters,
   warnOnUnboundBreakpoints,
   warnOnUnmatchedPause,
   withPausedDuration,
@@ -142,6 +143,7 @@ async function runSnapshotCommand(
     const fanout = new BreakpointFanout(group, async (session, trackHandle) => {
       await prepareSnapshotSession(session, command, signal);
       const handles = await setCommandBreakpoints(session, command, trackHandle);
+      await warnOnSealedHitCounters(session, command.hitCount);
       await startTargetIfWaiting(session, group);
       return { handles };
     });
@@ -227,7 +229,7 @@ async function runSnapshotCommand(
         error.code === "BREAKPOINT_NOT_HIT" || error.code === "UNRELATED_PAUSE_TIMEOUT"
       )) {
         if (skippedHits > 0) {
-          throw new CfInspectorError(error.code, `${error.message}; ${skippedHitsNote(skippedHits)}`, error.detail);
+          throw timeoutAfterSkippedHits(error, command.timeoutMs, skippedHits);
         }
         const outcomes = fanout.availableOutcomes();
         warnOnBoundBreakpointWithoutHit(outcomes.flatMap((outcome) => outcome.setup.handles));
@@ -240,6 +242,16 @@ async function runSnapshotCommand(
       );
     }
   }, reportProgress, signal);
+}
+
+/**
+ * The timeout error of a snapshot that skipped hits. Each wait after a skipped
+ * hit only had what was left of `--timeout`, and its error names that; the
+ * command reports the whole of it.
+ */
+function timeoutAfterSkippedHits(error: CfInspectorError, timeoutMs: number, skippedHits: number): CfInspectorError {
+  const message = error.message.replace(/\b\d+(?:\.\d+)?ms\b/u, `${timeoutMs.toString()}ms`);
+  return new CfInspectorError(error.code, `${message}; ${skippedHitsNote(skippedHits)}`, error.detail);
 }
 
 function skippedHitsNote(skippedHits: number): string {
@@ -354,6 +366,7 @@ async function runSnapshotOnSession(
     `Setting ${breakpointCount.toString()} ${breakpointCount === 1 ? "breakpoint" : "breakpoints"}...`,
   );
   const handles = await setCommandBreakpoints(session, command);
+  await warnOnSealedHitCounters(session, command.hitCount);
   const resolvedCount = handles.reduce(
     (total, handle) => total + handle.resolvedLocations.length,
     0,
@@ -488,4 +501,5 @@ export const internalsForTesting = {
   prepareSnapshotCommand,
   runSnapshotCommand,
   runSnapshotOnSession,
+  timeoutAfterSkippedHits,
 };

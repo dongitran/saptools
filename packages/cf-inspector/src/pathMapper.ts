@@ -1,3 +1,5 @@
+import { posix } from "node:path";
+
 import { CfInspectorError } from "./types.js";
 import type { BreakpointLocation, RemoteRootSetting } from "./types.js";
 
@@ -58,6 +60,12 @@ export function parseBreakpointSpec(input: string): BreakpointLocation {
       `Breakpoint file path is empty in "${input}"`,
     );
   }
+  if (/:\d+$/u.test(file)) {
+    throw new CfInspectorError(
+      "INVALID_BREAKPOINT",
+      `Breakpoint must be in 'file:line' form; a column, as in "${input}", is not supported`,
+    );
+  }
   return { file, line };
 }
 
@@ -80,11 +88,23 @@ const FILE_URL_PREFIX = /^file:\/\//i;
 
 /**
  * A literal root as the path in a script's file URL: `file:///home/vcap/app`
- * names the same root as `/home/vcap/app`, and that path starts at `/`.
+ * names the same root as `/home/vcap/app`, and that path starts at `/`. A file
+ * URL is decoded, `%20` to a space: Node encodes such characters in the URL of
+ * an ES module and keeps some of them in that of a CommonJS module, and the
+ * path matches both. A plain path is taken as written.
  */
 function literalRootPath(value: string): string {
-  const path = value.replace(FILE_URL_PREFIX, "");
+  const path = FILE_URL_PREFIX.test(value) ? decodedUrlPath(value.replace(FILE_URL_PREFIX, "")) : value;
   return path.startsWith("/") ? path : `/${path}`;
+}
+
+function decodedUrlPath(path: string): string {
+  try {
+    return decodeURIComponent(path);
+  } catch {
+    // A malformed escape decodes to nothing; keep the path as written.
+    return path;
+  }
 }
 
 /**
@@ -200,20 +220,41 @@ function stripTrailingSlash(value: string): string {
 }
 
 /**
- * Readies a regex root to sit between `file://` and the file: each top-level
- * alternative loses its anchors, which would stand mid-pattern there, and a
- * trailing slash, written `/` or `\/`, since the separator follows anyway; a
- * lone `/`, the root directory, is left empty.
+ * Readies a regex root to sit between `file://` and the file: its anchors,
+ * which would stand mid-pattern there, are dropped, and each top-level
+ * alternative loses a trailing slash, written `/` or `\/`, since the separator
+ * follows anyway; a lone `/`, the root directory, is left empty.
  */
 function normalizeRegexRootPattern(pattern: string): string {
-  return splitAlternatives(pattern).map((alternative) => {
-    const withoutStartAnchor = alternative.startsWith("^") ? alternative.slice(1) : alternative;
-    const withoutEndAnchor =
-      withoutStartAnchor.endsWith("$") && !isEscaped(withoutStartAnchor, withoutStartAnchor.length - 1)
-        ? withoutStartAnchor.slice(0, -1)
-        : withoutStartAnchor;
-    return stripTrailingRegexSlash(withoutEndAnchor);
-  }).join("|");
+  return splitAlternatives(dropEdgeAnchors(pattern)).map(stripTrailingRegexSlash).join("|");
+}
+
+/**
+ * Drops `^` at the start of the pattern, an alternative, or a group, and `$`
+ * at the end of one: `^/(srv$|opt$)` becomes `/(srv|opt)`. An escaped anchor
+ * and one in a character class are characters of the path, and stay.
+ */
+function dropEdgeAnchors(pattern: string): string {
+  let result = "";
+  let inClass = false;
+  for (let i = 0; i < pattern.length; i++) {
+    const char = pattern.charAt(i);
+    if (char === "\\") {
+      result += pattern.slice(i, i + 2);
+      i++;
+    } else if (inClass) {
+      inClass = char !== "]";
+      result += char;
+    } else if (char === "^" && (result === "" || /(?:\((?:\?:)?|\|)$/u.test(result))) {
+      continue;
+    } else if (char === "$" && (i === pattern.length - 1 || pattern[i + 1] === ")" || pattern[i + 1] === "|")) {
+      continue;
+    } else {
+      inClass = char === "[";
+      result += char;
+    }
+  }
+  return result;
 }
 
 /** The top-level alternatives of a regex: split at each `|` outside groups and classes. */
@@ -304,11 +345,13 @@ function percentEncoded(char: string): string | undefined {
 }
 
 /**
- * Drops a leading "./", "../", or slash, so the path matches as a suffix of
- * the script URL. A dot that starts a name, as in ".next/server", is kept.
+ * The path as the script URL would hold it: doubled slashes and `.` and `..`
+ * segments resolved, then a leading "./", "../", or slash dropped, so the
+ * path matches as a suffix of the URL. A dot that starts a name, as in
+ * ".next/server", is kept.
  */
 function normalizeRelative(file: string): string {
-  return file.replaceAll("\\", "/").replace(/^(?:\.{1,2}\/|\/)+/, "");
+  return posix.normalize(file.replaceAll("\\", "/")).replace(/^(?:\.{1,2}\/|\/)+/, "");
 }
 
 /**

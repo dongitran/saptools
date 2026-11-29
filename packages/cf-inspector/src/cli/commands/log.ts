@@ -1,9 +1,10 @@
 import process from "node:process";
 
-import { embedUserCode } from "../../inspector/conditionCode.js";
+import { embedUserCode, LOGPOINT_HIT_COUNTERS } from "../../inspector/conditionCode.js";
 import { validateExpression } from "../../inspector/runtime.js";
 import type { InspectorSession, InspectorSessionGroup } from "../../inspector/types.js";
 import { endedOnItsOwn } from "../../inspector/workerEnd.js";
+import { LOGPOINT_BINDING_NAME } from "../../logpoint/condition.js";
 import type { LogpointStreamResult } from "../../logpoint/stream.js";
 import { streamLogpoint } from "../../logpoint/stream.js";
 import { parseBreakpointSpec } from "../../pathMapper.js";
@@ -25,6 +26,7 @@ import {
   parseRemoteRootOption,
   warnOnBoundBreakpointWithoutHit,
   warnOnMutationRisk,
+  warnOnSealedGlobal,
 } from "../warnings.js";
 
 export async function handleLog(opts: LogCommandOptions): Promise<void> {
@@ -266,6 +268,12 @@ async function runLogGroup(
         onBreakpointSet: (handle) => {
           // Started first, so the unbound warning knows the target had not run yet.
           startTargetIfWaiting(session, group).catch(() => {
+            // The connection closed; the stream ends on that.
+          });
+          warnOnSealedGlobal(session, {
+            binding: LOGPOINT_BINDING_NAME,
+            ...(options.hitCount === undefined ? {} : { counters: LOGPOINT_HIT_COUNTERS }),
+          }).catch(() => {
             // The connection closed; the stream ends on that.
           });
           unboundWarnings.settle(session, handle);

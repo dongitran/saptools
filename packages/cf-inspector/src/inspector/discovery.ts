@@ -42,7 +42,7 @@ class InvalidDiscoveryPayloadError extends CfInspectorError {}
 
 const MAX_TCP_PORT = 65_535;
 
-/** The discovery endpoint at `path`; a port that no URL can hold is a coded error. */
+/** The discovery endpoint at `path`; a host or port that no URL can hold is a coded error. */
 function discoveryUrl(host: string, port: number, path: string): string {
   if (!Number.isInteger(port) || port < 1 || port > MAX_TCP_PORT) {
     throw new CfInspectorError(
@@ -50,7 +50,31 @@ function discoveryUrl(host: string, port: number, path: string): string {
       `Invalid inspector port ${String(port)}: expected an integer from 1 to ${MAX_TCP_PORT.toString()}`,
     );
   }
-  return `http://${host}:${port.toString()}${path}`;
+  return `http://${urlHost(host)}:${port.toString()}${path}`;
+}
+
+/**
+ * The host as a URL holds it, an IPv6 address in brackets. A host that would
+ * not stay a host in the URL, as one with a space, slash, or port in it, is a
+ * coded error rather than a failure retried until the timeout.
+ */
+function urlHost(host: string): string {
+  const bracketed = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
+  let parsed: URL | undefined;
+  try {
+    parsed = new URL(`http://${bracketed}:1`);
+  } catch {
+    parsed = undefined;
+  }
+  const keepsHost = parsed?.port === "1" && parsed.pathname === "/" &&
+    parsed.username === "" && parsed.search === "" && parsed.hash === "";
+  if (!keepsHost) {
+    throw new CfInspectorError(
+      "INVALID_ARGUMENT",
+      `Invalid inspector host "${host}": expected a host name or an IP address, without a port`,
+    );
+  }
+  return bracketed;
 }
 
 /** The error of a connection attempt that was stopped through its signal. */

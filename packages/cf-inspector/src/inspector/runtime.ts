@@ -1,6 +1,7 @@
 import { CfInspectorError } from "../types.js";
 import type { ScriptInfo } from "../types.js";
 
+import { sendEvaluation, sendPropertyRead } from "./terminationGate.js";
 import type { CdpEvalResult, CdpProperty, InspectorSession } from "./types.js";
 
 export type PauseOnExceptionsState = "none" | "uncaught" | "caught" | "all";
@@ -55,7 +56,7 @@ export async function evaluateOnFrame(
   expression: string,
   options: EvaluateOnFrameOptions = {},
 ): Promise<CdpEvalResult> {
-  return await session.client.send<CdpEvalResult>("Debugger.evaluateOnCallFrame", {
+  return await sendEvaluation<CdpEvalResult>(session, "Debugger.evaluateOnCallFrame", {
     callFrameId,
     expression,
     returnByValue: false,
@@ -103,20 +104,40 @@ export async function evaluateGlobal(
 ): Promise<CdpEvalResult> {
   const params = { expression, returnByValue: false, generatePreview: true, silent: true };
   if (canRunMicrotasks(session)) {
-    return await session.client.send<CdpEvalResult>("Runtime.evaluate", { ...params, awaitPromise: true });
+    try {
+      return await sendEvaluation<CdpEvalResult>(session, "Runtime.evaluate", { ...params, awaitPromise: true });
+    } catch (error: unknown) {
+      throw collectedPromiseError(error) ?? error;
+    }
   }
-  const result = await session.client.send<CdpEvalResult>("Runtime.evaluate", params);
+  const result = await sendEvaluation<CdpEvalResult>(session, "Runtime.evaluate", params);
   const promiseId = result.exceptionDetails === undefined && result.result?.subtype === "promise"
     ? result.result.objectId
     : undefined;
   if (promiseId !== undefined) {
-    await session.client.send("Runtime.callFunctionOn", {
+    await sendEvaluation(session, "Runtime.callFunctionOn", {
       objectId: promiseId,
       functionDeclaration: HANDLE_REJECTION,
       silent: true,
     });
   }
   return result;
+}
+
+/**
+ * V8 gives up on an awaited promise that nothing can settle any more, as Node
+ * 22 does for one that nothing in the app references, and answers that the
+ * promise was collected.
+ */
+function collectedPromiseError(error: unknown): CfInspectorError | undefined {
+  if (!(error instanceof CfInspectorError) || !error.message.includes("Promise was collected")) {
+    return undefined;
+  }
+  return new CfInspectorError(
+    "EVALUATION_FAILED",
+    "The promise the expression returned can never settle: nothing in the app referenced it, and V8 collected it",
+    error.detail,
+  );
 }
 
 /** Gives a promise a rejection handler, through the intrinsic `then`. */
@@ -130,6 +151,7 @@ function canRunMicrotasks(session: InspectorSession): boolean {
 /**
  * Runs each setup expression in turn. Aborting `signal` stops the wait for an
  * expression whose promise does not settle; it cannot stop the expression.
+ * Once `signal` has aborted, no further expression is run.
  */
 export async function runSetupEvals(
   session: InspectorSession,
@@ -137,7 +159,14 @@ export async function runSetupEvals(
   signal?: AbortSignal,
 ): Promise<void> {
   for (const expression of expressions) {
-    const result = await untilAborted(evaluateGlobal(session, expression), signal);
+    if (signal?.aborted === true) {
+      throw setupEvalAbortedError();
+    }
+    const result = await untilAborted(evaluateGlobal(session, expression), signal).catch((error: unknown) => {
+      throw error instanceof CfInspectorError && error.code === "EVALUATION_FAILED"
+        ? new CfInspectorError("SETUP_EVAL_FAILED", error.message, error.detail)
+        : error;
+    });
     if (result.exceptionDetails !== undefined) {
       throw new CfInspectorError(
         "SETUP_EVAL_FAILED",
@@ -154,7 +183,7 @@ async function untilAborted<T>(work: Promise<T>, signal: AbortSignal | undefined
   let onAbort: (() => void) | undefined;
   const aborted = new Promise<never>((_resolve, reject) => {
     onAbort = (): void => {
-      reject(new CfInspectorError("ABORTED", "Interrupted while a setup evaluation was running"));
+      reject(setupEvalAbortedError());
     };
     if (signal.aborted) {
       onAbort();
@@ -169,6 +198,10 @@ async function untilAborted<T>(work: Promise<T>, signal: AbortSignal | undefined
       signal.removeEventListener("abort", onAbort);
     }
   }
+}
+
+function setupEvalAbortedError(): CfInspectorError {
+  return new CfInspectorError("ABORTED", "Interrupted while a setup evaluation was running");
 }
 
 function exceptionDetailsMessage(result: CdpEvalResult, fallback: string): string {
@@ -192,21 +225,50 @@ export async function validateExpression(
   session: InspectorSession,
   expression: string,
 ): Promise<void> {
-  const result = await session.client.send<CdpCompileResult>("Runtime.compileScript", {
-    expression,
-    sourceURL: "<cf-inspector-validate>",
-    persistScript: false,
-  });
+  let result = await compileForCheck(session, expression);
+  // A private name such as `this.#count` is valid only in a class that
+  // declares it, as in the method where a breakpoint stops; V8 says which.
+  if (compileErrorText(result).includes(PRIVATE_NAME_OUTSIDE_CLASS)) {
+    result = await compileForCheck(session, inClassDeclaringPrivateNames(expression));
+  }
   if (result.exceptionDetails === undefined) {
     return;
   }
-  const description =
-    typeof result.exceptionDetails.exception?.description === "string"
-      ? result.exceptionDetails.exception.description
-      : (typeof result.exceptionDetails.text === "string"
-          ? result.exceptionDetails.text
-          : "expression failed to compile");
-  throw new CfInspectorError("INVALID_EXPRESSION", description);
+  throw new CfInspectorError("INVALID_EXPRESSION", compileErrorText(result));
+}
+
+async function compileForCheck(session: InspectorSession, source: string): Promise<CdpCompileResult> {
+  return await session.client.send<CdpCompileResult>("Runtime.compileScript", {
+    expression: source,
+    sourceURL: "<cf-inspector-validate>",
+    persistScript: false,
+  });
+}
+
+function compileErrorText(result: CdpCompileResult): string {
+  if (result.exceptionDetails === undefined) {
+    return "";
+  }
+  return typeof result.exceptionDetails.exception?.description === "string"
+    ? result.exceptionDetails.exception.description
+    : (typeof result.exceptionDetails.text === "string"
+        ? result.exceptionDetails.text
+        : "expression failed to compile");
+}
+
+/** The end of V8's error for a private name used outside a class that declares it. */
+const PRIVATE_NAME_OUTSIDE_CLASS = "must be declared in an enclosing class";
+
+/** A private name, such as `#count` in `this.#count`. */
+const PRIVATE_NAME = /#[\p{ID_Start}$_][\p{ID_Continue}$]*/gu;
+
+/**
+ * The expression as the body of a method of a class that declares each
+ * private name it uses. `#constructor` is no private name a class can hold.
+ */
+function inClassDeclaringPrivateNames(expression: string): string {
+  const names = [...new Set(expression.match(PRIVATE_NAME) ?? [])].filter((name) => name !== "#constructor");
+  return `(class { ${names.map((name) => `${name};`).join(" ")} static check() {\n${expression}\n} })`;
 }
 
 export async function getProperties(
@@ -214,7 +276,7 @@ export async function getProperties(
   objectId: string,
   options: GetPropertiesOptions = {},
 ): Promise<readonly CdpProperty[]> {
-  const result = await session.client.send<{ result?: unknown }>("Runtime.getProperties", {
+  const result = await sendPropertyRead<{ result?: unknown }>(session, "Runtime.getProperties", {
     objectId,
     ownProperties: true,
     accessorPropertiesOnly: false,
@@ -236,7 +298,7 @@ export async function getPrimitiveValue(
   session: InspectorSession,
   objectId: string,
 ): Promise<NonNullable<CdpProperty["value"]> | undefined> {
-  const result = await session.client.send<{ internalProperties?: unknown }>("Runtime.getProperties", {
+  const result = await sendPropertyRead<{ internalProperties?: unknown }>(session, "Runtime.getProperties", {
     objectId,
     ownProperties: true,
     generatePreview: false,

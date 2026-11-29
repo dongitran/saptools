@@ -70,9 +70,18 @@ describe("walkStack", () => {
       [frame("f0", "only", 0)],
       { stackDepth: 7, stackCaptures: [], maxValueLength: 4096 },
     );
-    // Only one frame available, depth=1 effectively, returns nothing per the
-    // top-frame-already-captured rule.
-    expect(stack).toEqual([]);
+    expect(stack.map((f) => f.functionName)).toEqual(["only"]);
+  });
+
+  it("keeps the stack captures of a stack of one frame, as on the first line after an await", async () => {
+    const session = makeSession(() => ({ result: { type: "number", value: 3 } }));
+    const stack = await walkStack(
+      session,
+      [frame("f0", "only", 0)],
+      { stackDepth: 4, stackCaptures: ["i"], maxValueLength: 4096 },
+    );
+    expect(stack).toHaveLength(1);
+    expect(stack[0]?.captures?.map((c) => c.value)).toEqual(["3"]);
   });
 
   it("evaluates --stack-captures expressions per frame and routes them to evaluateOnCallFrame", async () => {

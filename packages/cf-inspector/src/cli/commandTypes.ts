@@ -2,6 +2,9 @@ export const DEFAULT_BREAKPOINT_TIMEOUT_SEC = 30;
 export const DEFAULT_CF_TIMEOUT_SEC = 180;
 export const DEFAULT_EXCEPTION_TIMEOUT_SEC = 30;
 
+/** Comma-separated expressions; the CLI collects one string per `--capture` or `--stack-captures`. */
+export type CaptureOption = string | readonly string[];
+
 export interface PortTarget {
   readonly kind: "port";
   readonly port: number;
@@ -45,14 +48,14 @@ export interface SharedTargetOptions {
 
 export interface SnapshotCommandOptions extends SharedTargetOptions {
   readonly bp: readonly string[];
-  readonly capture?: string;
+  readonly capture?: CaptureOption;
   readonly setupEval?: readonly string[];
   readonly timeout?: string;
   readonly remoteRoot?: string;
   readonly condition?: string;
   readonly hitCount?: string;
   readonly stackDepth?: string;
-  readonly stackCaptures?: string;
+  readonly stackCaptures?: CaptureOption;
   readonly maxValueLength?: string;
   readonly json: boolean;
   readonly keepPaused?: boolean;
@@ -96,7 +99,7 @@ export interface AttachCommandOptions extends SharedTargetOptions {
 
 export interface WatchCommandOptions extends SharedTargetOptions {
   readonly bp: readonly string[];
-  readonly capture?: string;
+  readonly capture?: CaptureOption;
   readonly setupEval?: readonly string[];
   readonly condition?: string;
   readonly hitCount?: string;
@@ -106,7 +109,7 @@ export interface WatchCommandOptions extends SharedTargetOptions {
   readonly timeout?: string;
   readonly maxValueLength?: string;
   readonly stackDepth?: string;
-  readonly stackCaptures?: string;
+  readonly stackCaptures?: CaptureOption;
   readonly includeScopes?: boolean;
   readonly json: boolean;
   readonly allowMutation?: boolean;
@@ -115,9 +118,9 @@ export interface WatchCommandOptions extends SharedTargetOptions {
 
 export interface ExceptionCommandOptions extends SharedTargetOptions {
   readonly type?: string;
-  readonly capture?: string;
+  readonly capture?: CaptureOption;
   readonly stackDepth?: string;
-  readonly stackCaptures?: string;
+  readonly stackCaptures?: CaptureOption;
   readonly remoteRoot?: string;
   readonly timeout?: string;
   readonly maxValueLength?: string;

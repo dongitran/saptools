@@ -32,11 +32,33 @@ export interface DebugSessionLockOptions {
   readonly now?: () => Date;
   readonly token?: () => string;
   readonly isProcessAlive?: (pid: number) => boolean;
+  /** When a process started, as `ps` prints it in UTC. */
   readonly getProcessStart?: (pid: number) => string | undefined;
+  /** When a process started, as `ps` prints it in this process's time zone, as versions before 0.10.5 recorded it. */
+  readonly getLegacyProcessStart?: (pid: number) => string | undefined;
+  /** The command line of a process, to tell whether it can be a cf-inspector process. */
+  readonly getProcessCommand?: (pid: number) => string | undefined;
+}
+
+interface ProcessProbe {
+  readonly isProcessAlive: (pid: number) => boolean;
+  readonly getProcessStart: (pid: number) => string | undefined;
+  readonly getLegacyProcessStart: (pid: number) => string | undefined;
+  readonly getProcessCommand: (pid: number) => string | undefined;
+}
+
+/**
+ * An inspector target by the id it reports in `/json/list`, the same however
+ * the inspector is reached: through a tunnel, another port that forwards to
+ * it, or another address of an inspector listening on every address.
+ */
+export interface InspectorIdentity {
+  readonly kind: "inspector";
+  readonly id: string;
 }
 
 export async function acquireDebugSessionLock(
-  target: Target,
+  target: Target | InspectorIdentity,
   options: DebugSessionLockOptions = {},
 ): Promise<DebugSessionLock> {
   const now = options.now ?? (() => new Date());
@@ -57,8 +79,7 @@ export async function acquireDebugSessionLock(
     token,
     target: targetIdentity,
   };
-  await mkdir(lockDirectory, { recursive: true, mode: 0o700 });
-  const handle = await open(ownPath, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY, 0o600);
+  const handle = await openLockFile(lockDirectory, ownPath);
   try {
     await handle.writeFile(`${JSON.stringify(metadata)}\n`, "utf8");
   } finally {
@@ -69,13 +90,12 @@ export async function acquireDebugSessionLock(
     await new Promise<void>((resolve) => {
       setTimeout(resolve, ELECTION_WINDOW_MS);
     });
-    const contenders = await findLiveContenders(
-      lockDirectory,
-      key,
-      ownPath,
-      options.isProcessAlive ?? processIsAlive,
+    const contenders = await findLiveContenders(lockDirectory, key, ownPath, {
+      isProcessAlive: options.isProcessAlive ?? processIsAlive,
       getProcessStart,
-    );
+      getLegacyProcessStart: options.getLegacyProcessStart ?? legacyProcessStart,
+      getProcessCommand: options.getProcessCommand ?? processCommand,
+    });
     const owner = contenders.find((candidate) => candidate.state === "owned") ??
       contenders
         .filter((candidate) => candidate.state === "pending" && candidate.token < token)
@@ -112,7 +132,10 @@ export async function acquireDebugSessionLock(
   };
 }
 
-export function debugTargetIdentity(target: Target): string {
+export function debugTargetIdentity(target: Target | InspectorIdentity): string {
+  if (target.kind === "inspector") {
+    return JSON.stringify({ kind: "inspector", id: target.id });
+  }
   const targetIndex = target.targetIndex ?? 0;
   if (target.kind === "port") {
     return JSON.stringify({
@@ -139,15 +162,39 @@ function defaultStateRoot(): string {
     : configured;
 }
 
+/** Creates this process's lock file; a directory that cannot hold it is a coded error. */
+async function openLockFile(lockDirectory: string, ownPath: string): ReturnType<typeof open> {
+  try {
+    await mkdir(lockDirectory, { recursive: true, mode: 0o700 });
+    return await open(ownPath, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY, 0o600);
+  } catch (error: unknown) {
+    throw lockDirectoryError(lockDirectory, error);
+  }
+}
+
+/** Errors that say the lock directory itself cannot be used, which the user can fix. */
+const UNUSABLE_DIRECTORY_CODES: ReadonlySet<string> = new Set(["EACCES", "EPERM", "ENOTDIR", "EROFS"]);
+
+function lockDirectoryError(lockDirectory: string, error: unknown): unknown {
+  if (!(error instanceof Error) || !("code" in error) || !UNUSABLE_DIRECTORY_CODES.has(String(error.code))) {
+    return error;
+  }
+  return new CfInspectorError(
+    "INVALID_ARGUMENT",
+    `Cannot keep the target lock in ${lockDirectory}: ${error.message}. Set CF_INSPECTOR_STATE_DIR to a directory this user can write, or leave it unset for ~/.saptools.`,
+  );
+}
+
 async function findLiveContenders(
   lockDirectory: string,
   key: string,
   ownPath: string,
-  isProcessAlive: (pid: number) => boolean,
-  getProcessStart: (pid: number) => string | undefined,
+  probe: ProcessProbe,
 ): Promise<readonly SessionLockMetadata[]> {
   const prefix = `${key}.`;
-  const names = await readdir(lockDirectory);
+  const names = await readdir(lockDirectory).catch((error: unknown) => {
+    throw lockDirectoryError(lockDirectory, error);
+  });
   const contenders: SessionLockMetadata[] = [];
   for (const name of names) {
     if (!name.startsWith(prefix) || !name.endsWith(LOCK_FILE_SUFFIX)) {
@@ -162,23 +209,16 @@ async function findLiveContenders(
     });
     const metadata = await readLockMetadata(path) ??
       (info === undefined ? undefined : metadataFromFilename(name, key, info.mtimeMs));
-    if (metadata !== undefined) {
-      if (ownerIsAlive(metadata, isProcessAlive, getProcessStart)) {
-        contenders.push(metadata);
-      } else {
-        await unlink(path).catch(() => {
-          // Another contender may already have reclaimed this stale file.
-        });
-      }
+    // Every lock file cf-inspector writes names its process; one that names
+    // none, and holds nothing readable, is no lock of a live command.
+    if (metadata === undefined) {
       continue;
     }
-    if (info !== undefined) {
-      contenders.push({
-        pid: 0,
-        state: "owned",
-        startedAt: new Date(info.mtimeMs).toISOString(),
-        token: "unknown",
-        target: "unknown",
+    if (ownerIsAlive(metadata, probe)) {
+      contenders.push(metadata);
+    } else {
+      await unlink(path).catch(() => {
+        // Another contender may already have reclaimed this stale file.
       });
     }
   }
@@ -248,17 +288,31 @@ function metadataFromFilename(
   };
 }
 
-function ownerIsAlive(
-  metadata: SessionLockMetadata,
-  isProcessAlive: (pid: number) => boolean,
-  getProcessStart: (pid: number) => string | undefined,
-): boolean {
-  if (!isProcessAlive(metadata.pid)) {
+/**
+ * Whether the process named by a lock can still own it. With a recorded
+ * process start, the start must match, which tells a reused PID. Without one,
+ * as for a lock file whose contents were cut off, the process must be able to
+ * be a cf-inspector process, and must have started before the lock was
+ * written; when that cannot be told, the lock is kept.
+ */
+function ownerIsAlive(metadata: SessionLockMetadata, probe: ProcessProbe): boolean {
+  if (!probe.isProcessAlive(metadata.pid)) {
     return false;
   }
-  const currentStart = getProcessStart(metadata.pid);
-  return metadata.processStart === undefined || currentStart === undefined ||
-    metadata.processStart === currentStart;
+  const currentStart = probe.getProcessStart(metadata.pid);
+  if (metadata.processStart !== undefined && currentStart !== undefined) {
+    // A lock written before 0.10.5 holds the start in its writer's time zone.
+    return metadata.processStart === currentStart ||
+      metadata.processStart === probe.getLegacyProcessStart(metadata.pid);
+  }
+  const command = probe.getProcessCommand(metadata.pid);
+  if (command !== undefined && !command.includes("cf-inspector")) {
+    return false;
+  }
+  const startedAtMs = currentStart === undefined ? Number.NaN : Date.parse(`${currentStart} UTC`);
+  const writtenAtMs = Date.parse(metadata.startedAt);
+  // `ps` gives the start to the second.
+  return Number.isNaN(startedAtMs) || Number.isNaN(writtenAtMs) || startedAtMs <= writtenAtMs + 1_000;
 }
 
 function processIsAlive(pid: number): boolean {
@@ -275,15 +329,29 @@ function processStatus(pid: number): string | undefined {
   return runPs(pid, "stat=");
 }
 
+/**
+ * When a process started, in UTC and the C locale: `ps` prints it in the
+ * caller's time zone and language, and two commands with different `TZ` or
+ * `LC_TIME` must read the same text for the same process.
+ */
 function processStart(pid: number): string | undefined {
+  return runPs(pid, "lstart=", { TZ: "UTC", LC_ALL: "C" });
+}
+
+function legacyProcessStart(pid: number): string | undefined {
   return runPs(pid, "lstart=");
 }
 
-function runPs(pid: number, field: string): string | undefined {
+function processCommand(pid: number): string | undefined {
+  return runPs(pid, "args=");
+}
+
+function runPs(pid: number, field: string, env: Readonly<Record<string, string>> = {}): string | undefined {
   try {
     const value = execFileSync("ps", ["-o", field, "-p", pid.toString()], {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "ignore"],
+      env: { ...process.env, ...env },
     }).trim();
     return value.length === 0 ? undefined : value;
   } catch {
@@ -302,7 +370,8 @@ function alreadyDebuggedError(owner: SessionLockMetadata): CfInspectorError {
 /**
  * One spelling per address, as a URL parser reads it: `127.1` and
  * `0x7f.0.0.1` are `127.0.0.1`, and every form of the IPv6 loopback is `[::1]`.
- * Loopback names all map to `127.0.0.1`.
+ * Loopback names all map to `127.0.0.1`, and an IPv4-mapped IPv6 address,
+ * which reaches a listener on its IPv4 address, to that address.
  */
 function normalizeHost(host: string): string {
   const trimmed = host.trim().toLowerCase();
@@ -313,7 +382,18 @@ function normalizeHost(host: string): string {
   } catch {
     // Not a host a URL can hold: keep it as written.
   }
+  const mapped = IPV4_MAPPED.exec(hostname);
+  if (mapped?.[1] !== undefined && mapped[2] !== undefined) {
+    hostname = dottedQuad(Number.parseInt(mapped[1], 16), Number.parseInt(mapped[2], 16));
+  }
   return hostname === "localhost" || hostname === "[::1]" ? "127.0.0.1" : hostname;
+}
+
+/** An IPv4-mapped IPv6 address as a URL parser writes it, such as `[::ffff:7f00:1]`. */
+const IPV4_MAPPED = /^\[::ffff:([\da-f]{1,4}):([\da-f]{1,4})\]$/u;
+
+function dottedQuad(high: number, low: number): string {
+  return [high >> 8, high & 0xff, low >> 8, low & 0xff].map((part) => part.toString()).join(".");
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

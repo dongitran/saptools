@@ -45,6 +45,14 @@ describe("list-scripts filtering", () => {
     expect(filter?.("file:///repo/packages/cf-inspector/tests/e2e/fixtures/sample-appxmjs")).toBe(false);
   });
 
+  it("reads a pattern of empty alternatives as no filter, like an empty one, and skips an empty alternative", () => {
+    expect(compileScriptUrlFilter("|")).toBeUndefined();
+    expect(compileScriptUrlFilter("||")).toBeUndefined();
+    const trailing = compileScriptUrlFilter("worker|");
+    expect(trailing?.("file:///srv/worker.js")).toBe(true);
+    expect(trailing?.("file:///srv/main.js")).toBe(false);
+  });
+
   it("supports documented wildcard and alternative script URL patterns without RegExp input", () => {
     const wildcard = compileScriptUrlFilter("dist/.+\\.js");
     const alternative = compileScriptUrlFilter("/home/vcap/app|ValidatePayloadWorker");
