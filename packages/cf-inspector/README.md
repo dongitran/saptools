@@ -208,7 +208,7 @@ cf-inspector snapshot --port 9229 \
 | `--allow-mutation` | Disable V8's capture side-effect guard and explicitly allow mutation-shaped native conditions. Heuristic matches are annotated with `mutationRisk: true` |
 | `--timeout <seconds>` | How long to wait for the breakpoint to hit (default: `30`) |
 | `--max-value-length <chars>` | Maximum characters per captured value before truncation (one-shot default: `131072`). Explicit values are honored exactly |
-| `--remote-root <value>` | Optional path-mapping anchor: literal path or `regex:<pattern>` / `/pattern/flags`. Flags are ignored, because V8 matches script URLs case-sensitively; a path whose last segment looks like flags, such as `/app/node_modules/ms` or `/opt/ms`, stays a path. `/pattern/flags` is a regex only when the pattern uses regex syntax, such as `^`, `$`, `*`, `+`, `?`, `\|`, a group, a class, or an escape |
+| `--remote-root <value>` | Optional path-mapping anchor: literal path or `regex:<pattern>` / `/pattern/flags` / `/pattern/`. Flags are ignored, because V8 matches script URLs case-sensitively; a path whose last segment looks like flags, such as `/app/node_modules/ms` or `/opt/ms`, stays a path. `/pattern/flags` is a regex only when the pattern uses regex syntax, such as `^`, `$`, `*`, `+`, `?`, `\|`, a group, a class, or an escape. Without flags, `/pattern/` is a regex only when it starts with `^`, ends with `$`, or holds an escape, such as `/^\/home\/vcap\/app$/`; a path that ends in a slash, such as `/home/vcap/app/` or `/c++/`, stays a path |
 | `--include-scopes` | Include expanded paused-frame scopes under `topFrame.scopes`. Omitted by default to keep targeted captures concise |
 | `--no-json` | Print a human-readable summary instead of JSON |
 | `--quiet` | Suppress snapshot progress messages on stderr |
@@ -306,7 +306,10 @@ because counting only the present elements would mean walking all of them
 while the target is paused. An array's own `length` property is not counted
 as omitted. Arrays, typed arrays, and array subclasses render as JSON
 arrays, and only while they are dense enough: an object keyed by numbers, and a
-sparse array, keep their keys. A capture that starts with `{` is evaluated as an
+sparse array, keep their keys. A RegExp, Map, Set, WeakMap, WeakSet, or Date
+renders as its description, such as `/ab/g` or `Map(2)`, at any depth: its own
+properties say little about it, and one added to it, such as `map[5] = "x"`,
+would otherwise stand in for the whole value. A capture that starts with `{` is evaluated as an
 object literal. CDP messages up to 512 MiB are accepted, so even a very large
 string capture is received and truncated rather than closing the connection.
 
@@ -374,7 +377,8 @@ Each event's `value` is what the expression returned:
   `"Symbol(tag)"`, and a BigInt as `"<digits>n"`. A BigInt with more than four
   times `--max-value-length` digits is written as
   `[BigInt of more than N digits]`, since its digits alone take long to
-  compute.
+  compute. Telling one apart takes no time for a short BigInt, whatever the
+  limit.
 
 `type` is the value's `typeof`. A value or error message longer than
 `--max-value-length` is cut inside the inspectee, before it crosses the tunnel,
@@ -383,6 +387,11 @@ or array is written by the logpoint's own serializer, which writes what
 JSON.stringify writes but stops once the text passes the limit: a long string
 or property name is cut before it is escaped, and an array or object is read
 only as far as its entries still show, so the getters of the rest do not run.
+A property whose name alone uses up the limit is not read either: its cut name
+is shown even when its getter would return `undefined`, which JSON.stringify
+leaves out. A Number, String, or Boolean object is written as its value, as
+JSON.stringify writes it, also when it was made in another realm such as a
+`vm` context.
 For a value longer than the limit, `originalLength` therefore counts what was
 rendered rather than the whole value; a large value, a long nested string, or
 a graph of shared references would otherwise be serialized in full on every
@@ -558,8 +567,11 @@ there). Programmatic callers get the same connection with
 
 ### 📜 `cf-inspector list-scripts`
 
-Print every script known by the main isolate and each currently attached
-NodeWorker (useful for debugging path-mapping issues). Each JSON entry carries
+Print every script with a URL known by the main isolate and each currently
+attached NodeWorker (useful for debugging path-mapping issues). Scripts without
+one, mostly one per run of a breakpoint condition or an `eval`, are left out,
+here and in the library's `listScripts()`: no breakpoint can refer to them,
+and a logpoint on a busy line would add one per hit. Each JSON entry carries
 `isolate: {"kind":"main"}` or
 `isolate: {"kind":"worker","workerId":"…"}`, so duplicate per-isolate
 `scriptId` values remain unambiguous. Add `--filter <pattern>` to narrow noisy
@@ -796,10 +808,14 @@ otherwise keeps it alive until every debugger client is gone. It first resumes
 every worker it may have paused, because a paused worker keeps the process
 alive for good, and `log` and `watch` end with `{"stopped":"transport-closed"}`.
 A worker that ends on its own, as a pool recycles its workers, ends only that
-worker's session; the command goes on with the other isolates. With
-`--worker-id` or `--worker`, Node itself reports that the process is waiting
-for the debugger to disconnect, and the command releases its worker and
-disconnects then.
+worker's session, also while it is being armed; the command goes on with the
+other isolates, and `--ready-event` leaves it out of its counts. A hit of a
+worker that ends while `watch` captures it is skipped, with a notice on
+stderr, since its captures are incomplete. With `--worker-id` or `--worker`,
+and for `eval`, Node itself reports that the process is waiting for the
+debugger to disconnect, and the command releases its worker and disconnects
+then, also while it is still attaching. `eval --expr 'process.exit(0)'` thus
+lets the target exit at once and fails with "The target process is exiting".
 
 The tunnel forwards one inspector port. Nested NodeWorker sessions carried by
 that inspector connection are auto-attached by breakpoint-oriented commands and

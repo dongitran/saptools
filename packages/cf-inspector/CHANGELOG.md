@@ -1,5 +1,40 @@
 # Changelog
 
+## 0.10.3
+
+### Fixed
+
+- A worker that ends while it is being armed, as a pool with short-lived workers recycles them, no longer fails `log`, `watch`, `snapshot`, or `exception` with `INSPECTOR_CONNECTION_FAILED` or `CDP_REQUEST_FAILED`. 0.10.2 kept going only for a worker that ended once armed; against a pool of workers living 20 to 120 ms, every run failed. The worker's own session ends, also when Node answers its pending requests with errors before it reports the worker detached, and `--ready-event` leaves it out of its counts instead of failing `log`. A command pinned to one worker still fails when that worker ends during setup.
+- `watch` on such a pool no longer stops early with `transport-closed` and a last event from a worker that had already ended.
+  - A worker that lost a race to another isolate was resumed, but its pause stayed buffered, and the next race returned that stale pause. A pause is now forgotten once its isolate resumes.
+  - A hit whose worker ends while it is being captured is skipped, with a notice on stderr, since its captures are incomplete. A worker that ends after its hit was captured keeps the event, and `watch` goes on.
+- Memory no longer grows on every logpoint or condition hit, in the target or in the CLI. Each run of a breakpoint condition compiles a new script, which V8 kept for good: a `log` on a line hit 900 times a second took the target from 51 to 229 MB in 20 s, and the CLI kept a record of each. V8 now keeps at most 10 MB of such scripts, as DevTools does, and the CLI keeps no script without a URL.
+- With `--worker-id` or `--worker`, a target that exits while the command is still attaching to the worker is let go at once. The command asked Node to report the exit only once the attach had finished, and Node reports it only to clients that asked before; over a slow tunnel the target then waited until the command ended. The command now asks first, releases the worker as soon as its client exists, and fails with "The target process is exiting".
+- `eval` of an expression that makes the target exit, such as `process.exit(0)`, lets it exit at once and fails with "The target process is exiting". The target used to wait 60 s, until the request timed out.
+- A target that exits while the CLI connects no longer crashes the CLI with an uncaught error and a stack trace, without an `Error [CODE]` line or trailer and with its lock file left behind. The command fails with `INSPECTOR_CONNECTION_FAILED`.
+- `list-targets` stops at once on a signal while an inspector accepts the WebSocket and never answers. It used to wait for the 60 s request timeout, then print a listing and exit 0.
+- Logpoint values:
+  - telling a BigInt that is too long to write apart costs nothing for a short one, whatever `--max-value-length`. The bound was `10n ** (4 × limit)`, built on every hit: 1.85 s per hit for a limit of 10 million, and an error above about 100 million;
+  - a Number, String, or Boolean object made in another realm, such as a `vm` context, is written as its value instead of `{}` or an object keyed by index, and an object that only inherits from `Number.prototype` is written as a plain object instead of failing. As in JSON.stringify, a Number or String object goes through its own `valueOf` or `toString`;
+  - a frame with a local named `undefined` no longer turns the values JSON leaves out into `{}`.
+- Captures: a RegExp inside a captured object shows its source instead of `{"lastIndex":0}`, and a Map, Set, WeakMap, WeakSet, or Date shows its description at any depth even when a property was added to it. One such property used to stand in for the whole value, its entries and type gone.
+- `--remote-root '/^\/srv\/app$/'`, a regex literal without flags, is a regex. Without flags, a value is a regex when it starts with `^`, ends with `$`, or holds an escape; a path such as `/home/vcap/app/`, `/app/`, or `/c++/` stays a path.
+
+### Changed
+
+- `list-scripts` and the library's `listScripts()` leave out scripts without a URL, mostly one per run of a breakpoint condition: no breakpoint can refer to them.
+
+### Added
+
+- `discoverNodeWorkerTargets` accepts an optional `signal`.
+- `DebuggerState.isolateEnded` is set on a worker's session once the worker's own default context is destroyed.
+
+### Known limitations
+
+- A logpoint does not read a property whose name alone uses up `--max-value-length`, so its getter does not run. Its cut name is then shown, with `truncated: true`, even when the getter returns `undefined` and JSON.stringify would leave the property out.
+- An array with a property besides its elements, such as a match result, renders as an object keyed by name, `length` included, so that no property is dropped.
+- Strings inside an array of 1000 elements or fewer, or inside an object, are still read in full, as is every property of an object (see 0.10.2).
+
 ## 0.10.2
 
 ### Fixed

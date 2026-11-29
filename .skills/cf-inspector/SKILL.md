@@ -57,7 +57,9 @@ Require `event === "breakpoint-armed"`, `schemaVersion === 1`, and the expected
 `command`. Do not guess a startup delay or poll human prose such as
 `Waiting up to`. The event is emitted once, after every initially/currently
 registered isolate completes arming and before the command waits. Later workers
-still auto-arm but are not included in that event's counts. `resolvedLocations` is `null` for
+still auto-arm but are not included in that event's counts, and a worker that
+ends while it is being armed, as a pool recycles its workers, is left out of
+them. `resolvedLocations` is `null` for
 `exception`, and `timeoutMs` is `null` for `log`. No event is emitted unless
 `--ready-event` is passed; an explicitly requested event remains visible with
 `snapshot --quiet`. With `log --ready-event`, events received while the other
@@ -210,6 +212,7 @@ Use `--remote-root` when local source paths need anchoring to remote V8 script U
 --remote-root /home/vcap/app
 --remote-root 'regex:^/(home/vcap/app|example-root-.*)$'
 --remote-root 'regex:^/home/vcap/app$'
+--remote-root '/^\/home\/vcap\/app$/'
 ```
 
 The path mapper folds TypeScript and JavaScript runtime extensions, so a local `dist/foo.js` can match inspector URLs ending in `.js`, `.mjs`, or other loaded runtime extensions.
