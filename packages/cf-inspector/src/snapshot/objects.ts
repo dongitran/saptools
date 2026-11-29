@@ -5,6 +5,7 @@ import {
   arrayLengthOf,
   captureProperties,
   countPropertyOmissions,
+  DESCRIPTION_ONLY_SUBTYPES,
   MAX_SCOPE_VARIABLES,
   MAX_VARIABLE_DEPTH,
 } from "./properties.js";
@@ -14,12 +15,6 @@ import {
   textTruncationFields,
   toStructuredValue,
 } from "./values.js";
-
-/**
- * Subtypes whose own properties say little about them: a RegExp has only
- * `lastIndex`. Their description is the better rendering.
- */
-const DESCRIPTION_ONLY_SUBTYPES: ReadonlySet<unknown> = new Set(["regexp"]);
 
 function objectIdFromEvalResult(result: CdpEvalResult): string | undefined {
   const inner = result.result;

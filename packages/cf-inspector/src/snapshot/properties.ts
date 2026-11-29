@@ -23,6 +23,22 @@ export const MAX_VARIABLE_DEPTH = 2;
  */
 export const LARGE_ARRAY_LENGTH = 1_000;
 
+/**
+ * Subtypes whose own properties say little about them, so their description
+ * is the better rendering, at any depth: a RegExp has only `lastIndex`, and
+ * the entries of a Map or Set, or the time of a Date, are no properties at
+ * all. A property added to one, such as `map[5] = "five"`, would otherwise
+ * stand in for the whole value.
+ */
+export const DESCRIPTION_ONLY_SUBTYPES: ReadonlySet<unknown> = new Set([
+  "regexp",
+  "map",
+  "set",
+  "weakmap",
+  "weakset",
+  "date",
+]);
+
 interface DescribedProperty {
   value: string;
   type?: string;
@@ -110,7 +126,9 @@ export function describeProperty(prop: CdpProperty): DescribedProperty {
     return buildDescribed(formatPrimitive(value.value), type);
   }
   if (typeof value.description === "string") {
-    return buildDescribed(value.description, type, objectId, arrayLengthOf(value));
+    // Without an objectId the value is not expanded.
+    const expandable = DESCRIPTION_ONLY_SUBTYPES.has(value.subtype) ? undefined : objectId;
+    return buildDescribed(value.description, type, expandable, arrayLengthOf(value));
   }
   if (isPrimitive(value.value)) {
     return buildDescribed(formatPrimitive(value.value), type);
