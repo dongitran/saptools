@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { WebSocketServer } from "ws";
 import type { WebSocket } from "ws";
 
-import { connectInspector, connectInspectorGroup } from "../../src/inspector/session.js";
+import { connectInspector, connectInspectorGroup, discoverNodeWorkerTargets } from "../../src/inspector/session.js";
 
 interface FakeInspector {
   readonly port: number;
@@ -22,13 +22,14 @@ interface CdpRequest {
   readonly method: string;
 }
 
-type EnableBehaviour = "stream-forever" | "fail-and-stop-answering";
+type EnableBehaviour = "stream-forever" | "fail-and-stop-answering" | "answer-nothing";
 
 /**
  * An inspector that answers everything at once except `Debugger.enable`. With
  * "stream-forever" it keeps streaming `Debugger.scriptParsed`, like a large
  * app over a slow tunnel, and never answers. With "fail-and-stop-answering" it
- * rejects the request and then answers nothing more.
+ * rejects the request and then answers nothing more. With "answer-nothing" it
+ * accepts the WebSocket and never answers anything.
  */
 async function startSlowEnableInspector(behaviour: EnableBehaviour = "stream-forever"): Promise<FakeInspector> {
   const server: Server = createServer((req, res) => {
@@ -59,7 +60,7 @@ async function startSlowEnableInspector(behaviour: EnableBehaviour = "stream-for
     socket.on("close", () => {
       resolveClosed();
     });
-    let answering = true;
+    let answering = behaviour !== "answer-nothing";
     socket.on("message", (data: Buffer) => {
       const request = JSON.parse(data.toString("utf8")) as CdpRequest;
       if (!answering) {
@@ -202,5 +203,26 @@ describe("connecting with an abort signal", () => {
     await expect(connectInspectorGroup({ port: inspector.port, signal: controller.signal }))
       .rejects.toMatchObject({ code: "ABORTED" });
     expect(inspector.connections()).toBe(0);
+  });
+
+  it("stops the worker discovery of a raw target while the inspector never answers", async () => {
+    inspector = await startSlowEnableInspector("answer-nothing");
+    const controller = new AbortController();
+    const discovering = discoverNodeWorkerTargets({
+      description: "node.js instance",
+      id: "fake",
+      title: "fake",
+      type: "node",
+      url: "file:///fake.js",
+      webSocketDebuggerUrl: `ws://127.0.0.1:${inspector.port.toString()}/fake`,
+    }, undefined, controller.signal);
+    setTimeout(() => {
+      controller.abort();
+    }, 150);
+    const started = performance.now();
+    // Without the signal, NodeWorker.enable waits for the 60 s request timeout.
+    await expect(discovering).rejects.toMatchObject({ code: "ABORTED" });
+    expect(performance.now() - started).toBeLessThan(1_000);
+    await inspector.socketClosed;
   });
 });

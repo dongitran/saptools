@@ -18,6 +18,8 @@ interface SlowInspector {
   readonly port: number;
   /** Resolves when the CLI has sent Debugger.enable. */
   readonly enableRequested: Promise<void>;
+  /** Resolves when the CLI has sent its first request. */
+  readonly firstRequest: Promise<void>;
   /** Resolves when the CLI has closed its WebSocket. */
   readonly socketClosed: Promise<void>;
   readonly close: () => Promise<void>;
@@ -30,6 +32,8 @@ interface SlowInspectorOptions {
    * it has loaded queued for a slow tunnel.
    */
   readonly stopReadingAfterEnable?: boolean;
+  /** Accept the WebSocket and never answer anything. */
+  readonly answerNothing?: boolean;
 }
 
 /**
@@ -58,8 +62,12 @@ async function startSlowInspector(options: SlowInspectorOptions = {}): Promise<S
   const timers = new Set<ReturnType<typeof setInterval>>();
   let markEnableRequested: () => void = () => undefined;
   let markSocketClosed: () => void = () => undefined;
+  let markFirstRequest: () => void = () => undefined;
   const enableRequested = new Promise<void>((resolve) => {
     markEnableRequested = resolve;
+  });
+  const firstRequest = new Promise<void>((resolve) => {
+    markFirstRequest = resolve;
   });
   const socketClosed = new Promise<void>((resolve) => {
     markSocketClosed = resolve;
@@ -70,6 +78,10 @@ async function startSlowInspector(options: SlowInspectorOptions = {}): Promise<S
     });
     socket.on("message", (data: Buffer) => {
       const request = JSON.parse(data.toString("utf8")) as { readonly id: number; readonly method: string };
+      markFirstRequest();
+      if (options.answerNothing === true) {
+        return;
+      }
       if (request.method !== "Debugger.enable") {
         socket.send(JSON.stringify({ id: request.id, result: {} }));
         return;
@@ -98,6 +110,7 @@ async function startSlowInspector(options: SlowInspectorOptions = {}): Promise<S
   return {
     port: (server.address() as AddressInfo).port,
     enableRequested,
+    firstRequest,
     socketClosed,
     close: async (): Promise<void> => {
       for (const timer of timers) {
@@ -177,6 +190,30 @@ test("snapshot stops at once when interrupted while Debugger.enable is still str
   expect(outcome.exitMs).toBeLessThan(5_000);
   expect(outcome.exitCode).toBe(1);
   expect(outcome.stderr).toContain("Error [ABORTED]: Interrupted while connecting to the inspector");
+});
+
+test("list-targets stops at once when interrupted while the inspector never answers", async () => {
+  ensureCliBuilt();
+  const inspector = await startSlowInspector({ answerNothing: true });
+  const stateRoot = await mkdtemp(join(tmpdir(), "cf-inspector-silent-socket-e2e-"));
+  const run = spawnCli(["list-targets", "--port", inspector.port.toString()], { CF_INSPECTOR_STATE_DIR: stateRoot });
+  try {
+    // The listing of workers is waiting on NodeWorker.enable, which is never answered.
+    await inspector.firstRequest;
+    const signalledAt = Date.now();
+    run.child.kill("SIGINT");
+    const result = await run.result;
+    expect(Date.now() - signalledAt).toBeLessThan(2_000);
+    expect(result.exitCode, result.stderr).toBe(1);
+    expect(result.stderr).toContain("Error [ABORTED]: Interrupted while connecting to the inspector");
+    expect(result.stdout).toBe("");
+  } finally {
+    if (run.child.exitCode === null && run.child.signalCode === null) {
+      run.child.kill("SIGKILL");
+    }
+    await inspector.close();
+    await rm(stateRoot, { recursive: true, force: true });
+  }
 });
 
 test("snapshot handles SIGHUP like SIGINT instead of being killed by it", async () => {

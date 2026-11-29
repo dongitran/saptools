@@ -1,4 +1,5 @@
 import { EventEmitter } from "node:events";
+import { performance } from "node:perf_hooks";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -45,6 +46,13 @@ class CommandTransport extends EventEmitter implements CdpTransport {
     this.closed = true;
     this.readyState = 3;
     this.emit("close");
+  }
+
+  /** Answers every held request for `method` with an error, as an isolate that has ended does. */
+  public failHeld(method: string, message: string): void {
+    for (const held of this.sent.filter((candidate) => candidate.method === method)) {
+      this.emit("message", JSON.stringify({ id: held.id, error: { code: -32000, message } }));
+    }
   }
 
   public override on<E extends keyof CdpTransportEventMap>(
@@ -167,7 +175,7 @@ async function makeSession(
 }
 
 describe("log command readiness", () => {
-  it("does not emit readiness when an initially pending worker detaches", async () => {
+  it("leaves out of readiness a pending worker that ends before it is armed", async () => {
     let stderr = "";
     writeErrorSpy.mockImplementation((chunk: string | Uint8Array): boolean => {
       stderr += typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
@@ -182,7 +190,7 @@ describe("log command readiness", () => {
       location: { file: "worker.mjs", line: 1 },
       expression: "value",
       remoteRoot: { kind: "none" },
-      durationMs: 500,
+      durationMs: 300,
       maxValueLength: 100,
       json: true,
       emitReadyEvent: true,
@@ -194,15 +202,130 @@ describe("log command readiness", () => {
       expect(worker.transport.sent.some((message) =>
         message.method === "Runtime.compileScript")).toBe(true);
     });
+    expect(stderr).not.toContain('"event":"breakpoint-armed"');
 
     group.remove(worker.session);
 
-    await expect(pending).rejects.toMatchObject({
-      code: "INSPECTOR_CONNECTION_FAILED",
-      message: expect.stringContaining("detached before logpoint arming"),
-    });
-    expect(stderr).not.toContain('"event":"breakpoint-armed"');
+    await expect(pending).resolves.toMatchObject({ emitted: 0, stoppedReason: "duration" });
+    expect(stderr).toContain('"event":"breakpoint-armed"');
+    expect(stderr).toContain('"sessions":1');
     main.session.client.dispose();
+  });
+
+  it("keeps streaming when a worker ends while its logpoint is being armed", async () => {
+    const group = new LogSessionGroup();
+    const main = await makeSession("main", false, { kind: "main" });
+    const worker = await makeSession("worker", true, { kind: "worker", workerId: "1" });
+    group.add(main.session);
+    group.add(worker.session);
+    const pending = internalsForTesting.runLogGroup(group, {
+      location: { file: "worker.mjs", line: 1 },
+      expression: "value",
+      remoteRoot: { kind: "none" },
+      durationMs: 300,
+      maxValueLength: 100,
+      json: true,
+      emitReadyEvent: false,
+      signal: new AbortController().signal,
+    });
+    await vi.waitFor(() => {
+      expect(worker.transport.sent.some((message) =>
+        message.method === "Runtime.compileScript")).toBe(true);
+    });
+
+    group.remove(worker.session);
+
+    await expect(pending).resolves.toMatchObject({ emitted: 0, stoppedReason: "duration" });
+    main.session.client.dispose();
+  });
+
+  it("leaves out of readiness a worker whose context ends before Node reports it detached", async () => {
+    let stderr = "";
+    writeErrorSpy.mockImplementation((chunk: string | Uint8Array): boolean => {
+      stderr += typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
+      return true;
+    });
+    const group = new LogSessionGroup();
+    const main = await makeSession("main", false, { kind: "main" });
+    const worker = await makeSession("worker", true, { kind: "worker", workerId: "1" });
+    group.add(main.session);
+    group.add(worker.session);
+    const pending = internalsForTesting.runLogGroup(group, {
+      location: { file: "worker.mjs", line: 1 },
+      expression: "value",
+      remoteRoot: { kind: "none" },
+      durationMs: 300,
+      maxValueLength: 100,
+      json: true,
+      emitReadyEvent: true,
+      signal: new AbortController().signal,
+    });
+    await vi.waitFor(() => {
+      expect(worker.transport.sent.some((message) => message.method === "Runtime.compileScript")).toBe(true);
+    });
+
+    // Node reports the worker's default context destroyed, answers its pending
+    // request with an error, and only then reports it detached.
+    worker.session.debuggerState.isolateEnded = true;
+    worker.transport.failHeld("Runtime.compileScript", "Cannot find context with specified id");
+
+    await expect(pending).resolves.toMatchObject({ emitted: 0, stoppedReason: "duration" });
+    expect(stderr).toContain("\"event\":\"breakpoint-armed\"");
+    expect(stderr).toContain("\"sessions\":1");
+    main.session.client.dispose();
+    worker.session.client.dispose();
+  });
+
+  it("fails when a pinned worker ends while its logpoint is being armed", async () => {
+    const group = new LogSessionGroup();
+    const worker = await makeSession("worker", true, { kind: "worker", workerId: "1" });
+    group.add(worker.session);
+    const pending = internalsForTesting.runLogGroup(group, {
+      location: { file: "worker.mjs", line: 1 },
+      expression: "value",
+      remoteRoot: { kind: "none" },
+      durationMs: 5_000,
+      maxValueLength: 100,
+      json: true,
+      emitReadyEvent: false,
+      signal: new AbortController().signal,
+    });
+    await vi.waitFor(() => {
+      expect(worker.transport.sent.some((message) => message.method === "Runtime.compileScript")).toBe(true);
+    });
+
+    worker.session.debuggerState.isolateEnded = true;
+    worker.transport.failHeld("Runtime.compileScript", "Cannot find context with specified id");
+
+    await expect(pending).rejects.toThrow("Cannot find context with specified id");
+    worker.session.client.dispose();
+  });
+
+  it("stops when the connection of a pinned worker closes", async () => {
+    // With one worker pinned it is the only session, and its connection closes
+    // only with the whole connection, such as when the target exits.
+    const group = new LogSessionGroup();
+    const worker = await makeSession("worker", false, { kind: "worker", workerId: "1" });
+    group.add(worker.session);
+    const started = performance.now();
+    const pending = internalsForTesting.runLogGroup(group, {
+      location: { file: "worker.mjs", line: 1 },
+      expression: "value",
+      remoteRoot: { kind: "none" },
+      durationMs: 5_000,
+      maxValueLength: 100,
+      json: true,
+      emitReadyEvent: false,
+      signal: new AbortController().signal,
+    });
+    await vi.waitFor(() => {
+      expect(worker.transport.sent.some((message) => message.method === "Debugger.setBreakpointByUrl")).toBe(true);
+    });
+
+    worker.transport.close();
+
+    await expect(pending).resolves.toMatchObject({ emitted: 0, stoppedReason: "transport-closed" });
+    expect(performance.now() - started).toBeLessThan(2_000);
   });
 
   it("does not emit readiness when the session group fails during arming", async () => {

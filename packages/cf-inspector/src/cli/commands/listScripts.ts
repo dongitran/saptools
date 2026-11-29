@@ -12,7 +12,7 @@ import type {
   Target,
 } from "../commandTypes.js";
 import { writeJson } from "../output.js";
-import { withTerminationSignal } from "../signals.js";
+import { isAbortedBy, withTerminationSignal } from "../signals.js";
 import { openTarget, resolveTargetWithCurrentCfTarget, withSessions } from "../target.js";
 import { warnOnImplicitInspectorSelection } from "../warnings.js";
 
@@ -90,7 +90,7 @@ export async function handleListTargets(opts: ListTargetsCommandOptions): Promis
     const tunnel = await openTarget(target, undefined, signal);
     try {
       const targets = await discoverInspectorTargets(tunnel.host, tunnel.port, 5_000, signal);
-      const indexedTargets = await buildListedTargets(targets);
+      const indexedTargets = await buildListedTargets(targets, signal);
       const workerCount = indexedTargets.reduce((count, targetEntry) => {
         return count + targetEntry.workers.length;
       }, 0);
@@ -124,12 +124,16 @@ interface ListedInspectorTarget extends InspectorTarget {
 
 async function buildListedTargets(
   targets: readonly InspectorTarget[],
+  signal: AbortSignal,
 ): Promise<readonly ListedInspectorTarget[]> {
   return await Promise.all(targets.map(async (target, index) => {
     try {
-      const workerResult = await discoverNodeWorkerTargets(target);
+      const workerResult = await discoverNodeWorkerTargets(target, undefined, signal);
       return buildListedTarget(target, index, workerResult.supported, workerResult.workers);
     } catch (error: unknown) {
+      if (isAbortedBy(signal, error)) {
+        throw error;
+      }
       const message = error instanceof Error ? error.message : String(error);
       process.stderr.write(
         `[cf-inspector] warning: worker discovery failed for raw target ${index.toString()}: ${message}\n`,

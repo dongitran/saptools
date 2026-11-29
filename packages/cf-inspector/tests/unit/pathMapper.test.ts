@@ -76,11 +76,22 @@ describe("parseRemoteRoot", () => {
     });
   });
 
-  it("treats a slash-delimited form without flags as a literal path", () => {
+  it("treats a path with a trailing slash as a literal path", () => {
     expect(parseRemoteRoot("/home/vcap/app/")).toEqual({
       kind: "literal",
       value: "/home/vcap/app",
     });
+    // Directory names may hold characters that regexes use.
+    for (const value of ["/app/", "/my-app.v2/", "/c++/", "/app(1)/", "/[a]/", "/app+/", "/home|srv/"]) {
+      expect(parseRemoteRoot(value)).toEqual({ kind: "literal", value: value.slice(0, -1) });
+    }
+  });
+
+  it("reads a slash-delimited regex without flags as a regex when it is anchored or escaped", () => {
+    expect(parseRemoteRoot("/^\\/srv\\/app$/")).toEqual({ kind: "regex", pattern: "^\\/srv\\/app$", flags: "" });
+    expect(parseRemoteRoot("/^(home|srv)/")).toEqual({ kind: "regex", pattern: "^(home|srv)", flags: "" });
+    expect(parseRemoteRoot("/(home|srv)$/")).toEqual({ kind: "regex", pattern: "(home|srv)$", flags: "" });
+    expect(parseRemoteRoot("/srv\\/app/")).toEqual({ kind: "regex", pattern: "srv\\/app", flags: "" });
   });
 
   it("respects escaped slashes when finding the closing slash", () => {

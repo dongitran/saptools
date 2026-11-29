@@ -422,6 +422,123 @@ describe("BreakpointFanout", () => {
     await fanout.cleanup();
   });
 
+  it("goes on without a worker that ends while it is being armed", async () => {
+    const group = new FakeGroup();
+    const main = fakeSession({ kind: "main" }, "bp-main");
+    const worker = fakeSession({ kind: "worker", workerId: "4" }, "bp-worker");
+    let failWorkerSetup: (error: Error) => void = () => undefined;
+    const fanout = new BreakpointFanout(group, async (session) => {
+      if (session === worker.session) {
+        await new Promise<void>((_resolve, reject) => {
+          failWorkerSetup = reject;
+        });
+      }
+      return { handles: [breakpoint(session.target.id)] };
+    });
+    group.add(main.session);
+    group.add(worker.session);
+    const readiness = fanout.ready({ includeNewSessions: true });
+    // The worker ends while readiness is awaited: Node reports it detached,
+    // then its pending requests fail.
+    group.remove(worker.session);
+    failWorkerSetup(new CfInspectorError("INSPECTOR_CONNECTION_FAILED", "Inspector connection closed"));
+    await expect(readiness).resolves.toBeUndefined();
+    const pending = fanout.waitForFirst(1_000);
+    await vi.waitFor(() => {
+      expect(main.session.pauseWaitGate.active).toBe(true);
+    });
+    main.pause();
+    await expect(pending).resolves.toMatchObject({ session: main.session });
+    await fanout.cleanup();
+  });
+
+  it("goes on racing when a worker ends while it is being armed during the race", async () => {
+    const group = new FakeGroup();
+    const main = fakeSession({ kind: "main" }, "bp-main");
+    let failWorkerSetup: (error: Error) => void = () => undefined;
+    const fanout = new BreakpointFanout(group, async (session) => {
+      if (session.isolate?.kind === "worker") {
+        await new Promise<void>((_resolve, reject) => {
+          failWorkerSetup = reject;
+        });
+      }
+      return { handles: [breakpoint(session.target.id)] };
+    });
+    group.add(main.session);
+    await fanout.ready();
+    const pending = fanout.waitForFirst(1_000);
+    // A pool worker attaches and ends at once: Node reports it detached, then
+    // its pending requests fail.
+    const worker = fakeSession({ kind: "worker", workerId: "5" }, "bp-worker");
+    group.add(worker.session);
+    group.remove(worker.session);
+    failWorkerSetup(new CfInspectorError("INSPECTOR_CONNECTION_FAILED", "Inspector connection closed"));
+    await vi.waitFor(() => {
+      expect(main.session.pauseWaitGate.active).toBe(true);
+    });
+    main.pause();
+    await expect(pending).resolves.toMatchObject({ session: main.session });
+    await fanout.cleanup();
+  });
+
+  it("goes on without a worker whose context ends before Node reports it detached", async () => {
+    const group = new FakeGroup();
+    const main = fakeSession({ kind: "main" }, "bp-main");
+    const worker = fakeSession({ kind: "worker", workerId: "7" }, "bp-worker");
+    let failWorkerSetup: (error: Error) => void = () => undefined;
+    const fanout = new BreakpointFanout(group, async (session) => {
+      if (session === worker.session) {
+        await new Promise<void>((_resolve, reject) => {
+          failWorkerSetup = reject;
+        });
+      }
+      return { handles: [breakpoint(session.target.id)] };
+    });
+    group.add(main.session);
+    group.add(worker.session);
+    const readiness = fanout.ready({ includeNewSessions: true });
+    // Node reports the worker's default context destroyed, answers its pending
+    // request with an error, and only then reports it detached.
+    worker.session.debuggerState.isolateEnded = true;
+    failWorkerSetup(new CfInspectorError("CDP_REQUEST_FAILED", "Cannot find context with specified id"));
+    await expect(readiness).resolves.toBeUndefined();
+    const pending = fanout.waitForFirst(1_000);
+    await vi.waitFor(() => {
+      expect(main.session.pauseWaitGate.active).toBe(true);
+    });
+    group.remove(worker.session);
+    main.pause();
+    await expect(pending).resolves.toMatchObject({ session: main.session });
+    await fanout.cleanup();
+  });
+
+  it("fails when the connection of a pinned worker closes while it is being armed", async () => {
+    // With one worker pinned it is the only session, and its connection closes
+    // only with the whole connection, such as when the target exits.
+    const group = new FakeGroup();
+    const worker = fakeSession({ kind: "worker", workerId: "6" }, "bp-worker");
+    group.add(worker.session);
+    const fanout = new BreakpointFanout(group, async () => {
+      (worker.session.client as unknown as { isClosed: boolean }).isClosed = true;
+      throw new CfInspectorError("INSPECTOR_CONNECTION_FAILED", "The target process is exiting");
+    });
+    await expect(fanout.ready({ includeNewSessions: true })).rejects.toThrow("The target process is exiting");
+    await fanout.cleanup();
+  });
+
+  it("fails when a pinned worker ends while it is being armed", async () => {
+    // The pinned worker is the command's target: its end ends the command.
+    const group = new FakeGroup();
+    const worker = fakeSession({ kind: "worker", workerId: "8" }, "bp-worker");
+    group.add(worker.session);
+    const fanout = new BreakpointFanout(group, async () => {
+      worker.session.debuggerState.isolateEnded = true;
+      throw new CfInspectorError("CDP_REQUEST_FAILED", "Cannot find context with specified id");
+    });
+    await expect(fanout.ready({ includeNewSessions: true })).rejects.toThrow("Cannot find context");
+    await fanout.cleanup();
+  });
+
   it("clears handles tracked before a later setup failure", async () => {
     const group = new FakeGroup();
     const main = fakeSession({ kind: "main" }, "bp-main");

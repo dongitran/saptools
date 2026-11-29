@@ -3,6 +3,7 @@ import process from "node:process";
 import { embedUserCode } from "../../inspector/conditionCode.js";
 import { validateExpression } from "../../inspector/runtime.js";
 import type { InspectorSession, InspectorSessionGroup } from "../../inspector/types.js";
+import { endedOnItsOwn } from "../../inspector/workerEnd.js";
 import type { LogpointStreamResult } from "../../logpoint/stream.js";
 import { streamLogpoint } from "../../logpoint/stream.js";
 import { parseBreakpointSpec } from "../../pathMapper.js";
@@ -195,6 +196,17 @@ async function runLogGroup(
     });
     readyEventEmitted = true;
   };
+  // A worker that ends, as a pool recycles its workers, takes only its own
+  // logpoint with it, and readiness no longer waits for it. Any other end is
+  // real, such as that of a pinned worker or of the whole connection.
+  const isGone = (session: InspectorSession): boolean =>
+    removedSessions.has(session) || endedOnItsOwn(session, group);
+  const forgetSession = (session: InspectorSession): void => {
+    unboundWarnings.settle(session);
+    pendingArming.delete(session);
+    resolvedLocations.delete(session);
+    emitReadyEventIfArmed();
+  };
   const startSession = (session: InspectorSession): void => {
     if (controller.signal.aborted) {
       return;
@@ -247,16 +259,17 @@ async function runLogGroup(
     void task.then(
       (result) => {
         results.push(result);
-        if (result.stoppedReason === "transport-closed" && !removedSessions.has(session)) {
+        if (result.stoppedReason === "transport-closed" && !isGone(session)) {
           finish("transport-closed");
         }
       },
       (error: unknown) => {
+        if (isGone(session)) {
+          forgetSession(session);
+          return;
+        }
         unboundWarnings.settle(session);
-        if (
-          options.emitReadyEvent &&
-          (removedSessions.has(session) || fatalError !== undefined)
-        ) {
+        if (options.emitReadyEvent && fatalError !== undefined) {
           return;
         }
         fatalError = error;
@@ -272,24 +285,7 @@ async function runLogGroup(
   emitReadyEventIfArmed();
   const detachRemoved = group.onSessionRemoved((session) => {
     removedSessions.add(session);
-    unboundWarnings.settle(session);
-    if (!readyEventEmitted) {
-      if (controller.signal.aborted) {
-        pendingArming.delete(session);
-        resolvedLocations.delete(session);
-        return;
-      }
-      if (pendingArming.has(session)) {
-        fatalError = new CfInspectorError(
-          "INSPECTOR_CONNECTION_FAILED",
-          "A worker detached before logpoint arming completed; no readiness event was emitted.",
-        );
-        finish("transport-closed");
-        return;
-      }
-      resolvedLocations.delete(session);
-      emitReadyEventIfArmed();
-    }
+    forgetSession(session);
   });
   try {
     await stopped;

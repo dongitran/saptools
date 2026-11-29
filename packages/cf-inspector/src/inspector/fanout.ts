@@ -8,6 +8,7 @@ import { clearHitCounters } from "./conditionCode.js";
 import { waitForPause } from "./pause.js";
 import { resume } from "./runtime.js";
 import type { InspectorSession, InspectorSessionGroup, WaitForPauseOptions } from "./types.js";
+import { endedOnItsOwn } from "./workerEnd.js";
 
 const DEFAULT_CLEANUP_TIMEOUT_MS = 2_000;
 
@@ -85,6 +86,21 @@ export class BreakpointFanout {
         for (const handle of result.handles) {
           this.trackHandle(session, handle);
         }
+      }, (error: unknown) => {
+        // A worker that ended while it was being armed, as a pool recycles
+        // its workers, takes only its own session with it. Any other failure
+        // is real, such as that of a pinned worker whose connection closed
+        // because the target exited.
+        if (this.records.get(session) !== record) {
+          // Removed by the group already.
+          return;
+        }
+        if (!endedOnItsOwn(session, group)) {
+          throw error;
+        }
+        // Node reports it detached right after; nothing waits for it meanwhile.
+        this.records.delete(session);
+        this.activeRace?.remove(session);
       });
       const setup = record.setup;
       setup.catch((error: unknown) => {

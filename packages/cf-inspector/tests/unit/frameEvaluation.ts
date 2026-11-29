@@ -17,12 +17,15 @@ export interface FrameEvaluationOptions {
    * even in a strict frame, so this only exercises fallbacks.
    */
   readonly strict?: boolean;
+  /** Globals of the frame's realm, such as values made in another realm. */
+  readonly globals?: Readonly<Record<string, unknown>>;
 }
 
 const SHADOWED_BUILTINS = `
   const JSON = { stringify() { throw new Error("frame-local JSON"); } };
   const Date = { now() { throw new Error("frame-local Date"); } };
   const String = () => { throw new Error("frame-local String"); };
+  const undefined = 5;
 `;
 
 const SHADOWED_GLOBAL_THIS = `
@@ -67,6 +70,7 @@ export function evaluateInFrame(
   const resolved: FrameEvaluationOptions = typeof options === "string" ? { bindingName: options } : options;
   const payloads: string[] = [];
   const context: Record<string, unknown> = {
+    ...resolved.globals,
     __generatedCondition: condition,
     __ticks: ticks,
     [resolved.bindingName ?? "__cfiLogpoint"]: (payload: unknown): void => {

@@ -110,6 +110,36 @@ describe("values that used to render wrongly", () => {
     expect(await withSerializedObjectCapture(session, "pattern", pattern, evalResultToCaptured("pattern", pattern), 1_000))
       .toMatchObject({ value: "/a+b/g" });
   });
+
+  it("renders a RegExp, Map, Set, or Date by its description at any depth, even with own properties", async () => {
+    const epoch = "Thu Jan 01 1970 00:00:00 GMT+0000 (Coordinated Universal Time)";
+    const { session, calls } = sessionAnswering((method, params) => {
+      if (method !== "Runtime.getProperties") {
+        return { result: [] };
+      }
+      if (params["objectId"] === "holder") {
+        return {
+          result: [
+            { name: "r", value: { type: "object", subtype: "regexp", description: "/ab/g", objectId: "r" } },
+            { name: "m", value: { type: "object", subtype: "map", description: "Map(1)", objectId: "m" } },
+            { name: "s", value: { type: "object", subtype: "set", description: "Set(1)", objectId: "s" } },
+            { name: "d", value: { type: "object", subtype: "date", description: epoch, objectId: "d" } },
+          ],
+        };
+      }
+      // The pattern's lastIndex, or a property added to the value, such as `map[5] = "five"`.
+      return { result: [{ name: params["objectId"] === "r" ? "lastIndex" : "5", value: { type: "number", value: 0 } }] };
+    });
+    const holder = { result: { type: "object", description: "Object", objectId: "holder" } };
+    const nested = await withSerializedObjectCapture(session, "holder", holder, evalResultToCaptured("holder", holder), 1_000);
+    expect(JSON.parse(nested.value ?? "null")).toEqual({ r: "/ab/g", m: "Map(1)", s: "Set(1)", d: epoch });
+    expect(calls.map((call) => call.params["objectId"])).toEqual(["holder"]);
+    for (const [subtype, description] of [["map", "Map(1)"], ["set", "Set(1)"], ["date", epoch]] as const) {
+      const top = { result: { type: "object", subtype, description, objectId: subtype } };
+      expect(await withSerializedObjectCapture(session, subtype, top, evalResultToCaptured(subtype, top), 1_000))
+        .toEqual({ expression: subtype, value: description, type: "object" });
+    }
+  });
 });
 
 describe("capture expressions", () => {
@@ -183,7 +213,7 @@ describe("capturing large arrays", () => {
 });
 
 describe("array rendering", () => {
-  it("renders an array subclass as an array, and a Map with numeric keys as an object", async () => {
+  it("renders an array subclass as an array, and a Map with numeric keys by its description", async () => {
     const { session } = sessionAnswering((method, params) => {
       if (method === "Runtime.getProperties" && params["objectId"] === "holder") {
         return {
@@ -204,7 +234,8 @@ describe("array rendering", () => {
     });
     const holder = { result: { type: "object", description: "Object", objectId: "holder" } };
     const captured = await withSerializedObjectCapture(session, "holder", holder, evalResultToCaptured("holder", holder), 1_000);
-    expect(JSON.parse(captured.value ?? "null")).toEqual({ batch: [0, 10], cache: { 0: 0 } });
+    // An own property would stand in for the whole Map, entries and type gone.
+    expect(JSON.parse(captured.value ?? "null")).toEqual({ batch: [0, 10], cache: "Map(2)" });
   });
 
   it("still renders a hand-built variable described as a built-in array as an array", () => {
