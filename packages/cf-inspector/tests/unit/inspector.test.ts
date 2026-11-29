@@ -1,5 +1,5 @@
 import { performance } from "node:perf_hooks";
-import { runInNewContext } from "node:vm";
+import { runInNewContext, Script } from "node:vm";
 
 import { describe, expect, it, vi } from "vitest";
 
@@ -737,6 +737,41 @@ describe("evaluateOnFrame / evaluateGlobal / getProperties", () => {
   });
 
 
+  // V8 gives up on a promise nothing can settle any more, as Node 22 does for
+  // one that nothing in the app references.
+  const collected = (): never => {
+    throw new CfInspectorError(
+      "CDP_REQUEST_FAILED",
+      "CDP request 4 failed: Promise was collected",
+      JSON.stringify({ code: -32_000, message: "Promise was collected" }),
+    );
+  };
+
+  it("evaluateGlobal says why a promise that V8 collected never settled", async () => {
+    const { session } = makeSendSession(collected);
+    await expect(evaluateGlobal(session, "new Promise(() => {})")).rejects.toMatchObject({
+      code: "EVALUATION_FAILED",
+      message: expect.stringContaining("can never settle") as unknown,
+    });
+  });
+
+  it("runSetupEvals reports a promise that V8 collected as a failed setup evaluation", async () => {
+    const { session } = makeSendSession(collected);
+    await expect(runSetupEvals(session, ["new Promise(() => {})"])).rejects.toMatchObject({
+      code: "SETUP_EVAL_FAILED",
+      message: expect.stringContaining("can never settle") as unknown,
+    });
+  });
+
+  it("runSetupEvals runs nothing once its signal has aborted", async () => {
+    const { session, calls } = makeSendSession(() => ({ result: { type: "undefined" } }));
+    const controller = new AbortController();
+    controller.abort();
+    await expect(runSetupEvals(session, ["globalThis.setUp = 1"], controller.signal))
+      .rejects.toMatchObject({ code: "ABORTED" });
+    expect(calls).toHaveLength(0);
+  });
+
   it("runSetupEvals evaluates setup expressions sequentially", async () => {
     const { session, calls } = makeSendSession(() => ({ result: { type: "undefined" } }));
     await runSetupEvals(session, ["globalThis.first = 1", "globalThis.second = 2"]);
@@ -832,4 +867,39 @@ describe("validateExpression", () => {
     await validateExpression(session, "x");
     expect(calls[0]?.params["sourceURL"]).toBe("<cf-inspector-validate>");
   });
+
+  /** Answers `Runtime.compileScript` as V8 does, with the same syntax rules. */
+  const compileLikeV8 = (call: SendCall): unknown => {
+    try {
+      new Script(String(call.params["expression"]));
+      return { scriptId: "s-1" };
+    } catch (error: unknown) {
+      return { exceptionDetails: { exception: { description: `SyntaxError: ${(error as Error).message}` } } };
+    }
+  };
+
+  // A private name is valid in the class method where the breakpoint stops,
+  // and V8 evaluates a condition there, so the check must accept it.
+  it.each(["this.#count > 1", "#count in this && this.#count", "a.b; this.#count"])(
+    "accepts %j, checked inside a class that declares its private names",
+    async (expression) => {
+      const { session, calls } = makeSendSession(compileLikeV8);
+      await expect(validateExpression(session, expression)).resolves.toBeUndefined();
+      expect(calls).toHaveLength(2);
+    },
+  );
+
+  it("still catches a syntax error next to a private name", async () => {
+    const { session } = makeSendSession(compileLikeV8);
+    await expect(validateExpression(session, "this.#count ===")).rejects.toMatchObject({ code: "INVALID_EXPRESSION" });
+  });
+
+  it.each(["\"#constructor\"", "local.tag === \"#x\" ? 010 : 1", "a // #b"])(
+    "checks %j as written: a # in a string or comment is no private name",
+    async (expression) => {
+      const { session, calls } = makeSendSession(compileLikeV8);
+      await expect(validateExpression(session, expression)).resolves.toBeUndefined();
+      expect(calls).toHaveLength(1);
+    },
+  );
 });

@@ -27,6 +27,7 @@ function sessionAnswering(respond: Responder): { readonly session: InspectorSess
         return await Promise.resolve(respond(method, params));
       },
     },
+    debuggerState: {},
   } as unknown as InspectorSession;
   return { session, calls };
 }

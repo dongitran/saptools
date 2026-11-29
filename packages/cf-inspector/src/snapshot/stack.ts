@@ -60,10 +60,12 @@ export async function walkStack(
   callFrames: readonly CallFrameInfo[],
   options: WalkStackOptions,
 ): Promise<readonly FrameSnapshot[]> {
-  const depth = clampDepth(options.stackDepth, callFrames.length);
-  if (depth <= 1) {
+  // A depth above 1 asks for a stack, also when only one frame is there, as
+  // on the first line after an `await`: its stack captures go with it.
+  if (options.stackDepth <= 1) {
     return [];
   }
+  const depth = clampDepth(options.stackDepth, callFrames.length);
   const slice = callFrames.slice(0, depth);
   return await Promise.all(
     slice.map(async (frame): Promise<FrameSnapshot> => {

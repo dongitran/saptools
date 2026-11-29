@@ -18,6 +18,12 @@ vi.mock("../../src/cli/sessionLock.js", () => ({
     await Promise.resolve({ release: async (): Promise<void> => undefined }),
 }));
 
+// The command also locks the inspector target by the id it lists.
+vi.mock("../../src/inspector/discovery.js", () => ({
+  discoverInspectorTargets: async (): Promise<readonly { readonly id: string }[]> =>
+    await Promise.resolve([{ id: "target-0" }, { id: "target-1" }]),
+}));
+
 function fakeGroup(): InspectorSessionGroup {
   return {
     targetIndex: 1,

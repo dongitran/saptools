@@ -62,13 +62,49 @@ async function evaluateUntilAborted(
   }
 }
 
-function writeHumanEvalResult(result: Awaited<ReturnType<typeof evaluateGlobal>>): void {
+type EvaluationResult = Awaited<ReturnType<typeof evaluateGlobal>>;
+type ThrownValue = NonNullable<NonNullable<EvaluationResult["exceptionDetails"]>["exception"]>;
+
+/**
+ * What an evaluation threw: an object by its description, such as an Error's
+ * stack; a primitive, which V8 describes only by "Uncaught", after that text,
+ * as in `Uncaught (in promise) "boom"`.
+ */
+function thrownText(details: NonNullable<EvaluationResult["exceptionDetails"]>): string {
+  const text = typeof details.text === "string" ? details.text : "evaluation failed";
+  const exception = details.exception;
+  if (exception === undefined) {
+    return text;
+  }
+  const primitive = primitiveText(exception);
+  if (primitive !== undefined) {
+    return `${text} ${primitive}`;
+  }
+  return typeof exception.description === "string" ? exception.description : text;
+}
+
+function primitiveText(value: ThrownValue): string | undefined {
+  if (value.type === "undefined") {
+    return "undefined";
+  }
+  if (value.subtype === "null") {
+    return "null";
+  }
+  if (value.type === "string" && typeof value.value === "string") {
+    return JSON.stringify(value.value);
+  }
+  if (value.type === "number" || value.type === "bigint" || value.type === "boolean" || value.type === "symbol") {
+    if (typeof value.unserializableValue === "string") {
+      return value.unserializableValue;
+    }
+    return typeof value.description === "string" ? value.description : String(value.value);
+  }
+  return undefined;
+}
+
+function writeHumanEvalResult(result: EvaluationResult): void {
   if (result.exceptionDetails !== undefined) {
-    const detail =
-      typeof result.exceptionDetails.exception?.description === "string"
-        ? result.exceptionDetails.exception.description
-        : (typeof result.exceptionDetails.text === "string" ? result.exceptionDetails.text : "evaluation failed");
-    process.stderr.write(`${detail}\n`);
+    process.stderr.write(`${thrownText(result.exceptionDetails)}\n`);
     process.exitCode = 1;
     return;
   }

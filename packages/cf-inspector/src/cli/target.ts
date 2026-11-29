@@ -3,6 +3,7 @@ import {
 } from "@saptools/cf-debugger";
 
 import { openCfTunnel } from "../cf/tunnel.js";
+import { discoverInspectorTargets } from "../inspector/discovery.js";
 import { connectInspector, connectInspectorGroup } from "../inspector/session.js";
 import type { InspectorSession, InspectorSessionGroup } from "../inspector/types.js";
 import { runIfWaitingForDebugger } from "../inspector/waitingTarget.js";
@@ -11,6 +12,7 @@ import { CfInspectorError } from "../types.js";
 import { DEFAULT_CF_TIMEOUT_SEC } from "./commandTypes.js";
 import type { SharedTargetOptions, Target } from "./commandTypes.js";
 import { acquireDebugSessionLock } from "./sessionLock.js";
+import type { DebugSessionLock } from "./sessionLock.js";
 import {
   noticeStartedWaitingTarget,
   noticeStartedWaitingWorker,
@@ -245,6 +247,25 @@ interface ResolvedTunnel {
   readonly dispose: () => Promise<void>;
 }
 
+/** How long the discovery for the lock of the inspector target may take. */
+const INSPECTOR_LOCK_DISCOVERY_MS = 5_000;
+
+/**
+ * Locks the inspector target itself, by the id it reports. The first lock is
+ * keyed by how the command reaches the inspector; another port that forwards
+ * to it, another address of an inspector listening on every address, or a
+ * tunnel next to a port reaches the same inspector, with the same id.
+ */
+async function acquireInspectorLock(
+  target: Target,
+  tunnel: ResolvedTunnel,
+  signal: AbortSignal | undefined,
+): Promise<DebugSessionLock | undefined> {
+  const targets = await discoverInspectorTargets(tunnel.host, tunnel.port, INSPECTOR_LOCK_DISCOVERY_MS, signal);
+  const id = targets[target.targetIndex ?? 0]?.id;
+  return id === undefined || id.length === 0 ? undefined : await acquireDebugSessionLock({ kind: "inspector", id });
+}
+
 export interface WithSessionOptions {
   readonly reportProgress?: ProgressReporter;
   readonly signal?: AbortSignal;
@@ -262,10 +283,12 @@ export async function withSession<T>(
   try {
     const tunnel = await openTarget(target, reportProgress, signal);
     let session: InspectorSession | undefined;
+    let inspectorLock: DebugSessionLock | undefined;
     try {
       reportProgress?.(
         `Connecting to the Node.js inspector at ${tunnel.host}:${tunnel.port.toString()}...`,
       );
+      inspectorLock = await acquireInspectorLock(target, tunnel, signal);
       session = await connectInspector({
         port: tunnel.port,
         host: tunnel.host,
@@ -282,12 +305,16 @@ export async function withSession<T>(
       reportProgress?.("Inspector session is ready.");
       return await fn(session, tunnel.port);
     } finally {
-      if (session) {
-        reportProgress?.("Closing the inspector session...");
-        await session.dispose();
-        reportProgress?.("Inspector session closed.");
+      try {
+        if (session) {
+          reportProgress?.("Closing the inspector session...");
+          await session.dispose();
+          reportProgress?.("Inspector session closed.");
+        }
+      } finally {
+        await inspectorLock?.release();
+        await tunnel.dispose();
       }
-      await tunnel.dispose();
     }
   } finally {
     await lock.release();
@@ -310,10 +337,12 @@ export async function withSessions<T>(
   try {
     const tunnel = await openTarget(target, reportProgress, signal);
     let group: InspectorSessionGroup | undefined;
+    let inspectorLock: DebugSessionLock | undefined;
     try {
       reportProgress?.(
         `Connecting to the Node.js inspector at ${tunnel.host}:${tunnel.port.toString()}...`,
       );
+      inspectorLock = await acquireInspectorLock(target, tunnel, signal);
       // --target only picks the raw target; its workers are still attached.
       const autoAttach = target.workerIndex === undefined &&
         target.workerId === undefined && target.mainOnly !== true;
@@ -353,6 +382,7 @@ export async function withSessions<T>(
             : "Inspector sessions closed.");
         }
       } finally {
+        await inspectorLock?.release();
         await tunnel.dispose();
       }
     }
@@ -360,6 +390,9 @@ export async function withSessions<T>(
     await lock.release();
   }
 }
+
+/** Session groups whose command has said that the workers of its process wait. */
+const groupsToldOfWaitingWorkers = new WeakSet<object>();
 
 /**
  * Lets a target that waits for a debugger run once `session` is armed, and
@@ -376,10 +409,12 @@ export async function startTargetIfWaiting(
     noticeStartedWaitingTarget();
     return;
   }
-  // The notice about the main isolate covers the workers started with it.
+  // The notice about the main isolate covers the workers started with it, and
+  // one notice covers the workers of a pool.
   const mainStartedHere = group.list()
     .some((candidate) => candidate.isolate?.kind !== "worker" && candidate.debuggerState.startedFromWait === true);
-  if (!mainStartedHere) {
+  if (!mainStartedHere && !groupsToldOfWaitingWorkers.has(group)) {
+    groupsToldOfWaitingWorkers.add(group);
     noticeStartedWaitingWorker(session.isolate.workerId);
   }
 }

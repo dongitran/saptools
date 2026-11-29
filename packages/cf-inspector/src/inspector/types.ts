@@ -153,7 +153,14 @@ export interface CdpEvalResult {
   };
   exceptionDetails?: {
     text?: unknown;
-    exception?: { className?: unknown; description?: unknown };
+    exception?: {
+      type?: unknown;
+      subtype?: unknown;
+      className?: unknown;
+      value?: unknown;
+      unserializableValue?: unknown;
+      description?: unknown;
+    };
   };
 }
 

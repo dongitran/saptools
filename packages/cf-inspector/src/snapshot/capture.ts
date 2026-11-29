@@ -1,4 +1,5 @@
 import { releaseObjectGroupInBackground } from "../inspector/runtime.js";
+import { TERMINATED_EXECUTION } from "../inspector/terminationGate.js";
 import type { InspectorSession } from "../inspector/types.js";
 import type {
   CallFrameInfo,
@@ -31,9 +32,6 @@ export interface CaptureSnapshotOptions {
   readonly stackCaptures?: readonly string[];
   readonly throwOnSideEffect?: boolean;
 }
-
-/** V8's answer to an evaluation in an isolate whose execution was terminated. */
-const TERMINATED_EXECUTION = "Execution was terminated";
 
 /**
  * True when V8 refused captures because the isolate's execution was

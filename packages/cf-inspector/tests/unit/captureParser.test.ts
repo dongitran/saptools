@@ -8,6 +8,14 @@ describe("parseCaptureList", () => {
     expect(parseCaptureList("   ")).toEqual([]);
   });
 
+  it("adds up the expressions of a repeated --capture", () => {
+    expect(parseCaptureList(["user.id, payload.name", "counter", " "])).toEqual([
+      "user.id",
+      "payload.name",
+      "counter",
+    ]);
+  });
+
   it("splits top-level comma-separated expressions and trims whitespace", () => {
     expect(parseCaptureList(" user.id, payload.name ,counter ")).toEqual([
       "user.id",

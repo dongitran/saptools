@@ -32,6 +32,11 @@ describe("parseBreakpointSpec", () => {
     expect(() => parseBreakpointSpec("file.ts:-3")).toThrow(CfInspectorError);
   });
 
+  it("rejects a column instead of reading it as the line of a file named after the line", () => {
+    expect(() => parseBreakpointSpec("dist/x.js:8:3")).toThrow(/column/u);
+    expect(parseBreakpointSpec(String.raw`C:\app\x.js:8`)).toEqual({ file: String.raw`C:\app\x.js`, line: 8 });
+  });
+
   it("rejects non-integer lines", () => {
     expect(() => parseBreakpointSpec("file.ts:1.5")).toThrow(CfInspectorError);
     expect(() => parseBreakpointSpec("file.ts:abc")).toThrow(CfInspectorError);
@@ -68,6 +73,28 @@ describe("parseRemoteRoot", () => {
       remoteRoot: parseRemoteRoot("file:///home/vcap/app"),
     }));
     expect(regex.test("file:///home/vcap/app/dist/x.js")).toBe(true);
+  });
+
+  it("reads a path with doubled slashes, `.`, or `..` segments as the path they lead to", () => {
+    const plain = buildBreakpointUrlRegex({ file: "fx/a.js", remoteRoot: { kind: "none" } });
+    for (const file of ["fx//a.js", "fx/./a.js", "fx/../fx/a.js", "./fx/a.js", "../fx/a.js", String.raw`fx\.\a.js`]) {
+      expect(buildBreakpointUrlRegex({ file, remoteRoot: { kind: "none" } }), file).toBe(plain);
+    }
+    expect(buildBreakpointUrlRegex({ file: ".next/server/a.js", remoteRoot: { kind: "none" } }))
+      .toContain(String.raw`\.next/server/a`);
+  });
+
+  it("reads a percent-encoded file URL root as the path it encodes", () => {
+    const root = parseRemoteRoot("file:///srv/br%5Back%5Det%20dir");
+    expect(root).toEqual({ kind: "literal", value: "/srv/br[ack]et dir" });
+    const regex = new RegExp(buildBreakpointUrlRegex({ file: "x.cjs", remoteRoot: root }));
+    // Node keeps the brackets in the URL of a CommonJS module and encodes them in that of an ES module.
+    expect(regex.test("file:///srv/br[ack]et%20dir/x.cjs")).toBe(true);
+    expect(regex.test("file:///srv/br%5Back%5Det%20dir/x.cjs")).toBe(true);
+    // A plain path is no URL: its percent signs are characters of the path.
+    expect(parseRemoteRoot("/srv/100%25")).toEqual({ kind: "literal", value: "/srv/100%25" });
+    // An escape that decodes to nothing is kept as written.
+    expect(parseRemoteRoot("file:///srv/a%E0%A4%A")).toEqual({ kind: "literal", value: "/srv/a%E0%A4%A" });
   });
 
   it("parses regex: prefix", () => {
@@ -364,6 +391,18 @@ describe("buildBreakpointUrlRegex with paths Node encodes and with edge-case roo
     expect(r.test("file:///srv/app/x.js")).toBe(true);
     expect(r.test("file:///opt/app/x.js")).toBe(true);
     expect(r.test("file:///var/app/x.js")).toBe(false);
+  });
+
+  it("strips the anchors at the edges of a group of a regex root as well", () => {
+    for (const root of ["regex:^/(srv$|opt$)", "regex:^(?:/srv$|/opt$)", "regex:(^/srv|^/opt)$"]) {
+      const r = matcher("x.js", root);
+      expect(r.test("file:///srv/x.js"), root).toBe(true);
+      expect(r.test("file:///opt/x.js"), root).toBe(true);
+      expect(r.test("file:///var/x.js"), root).toBe(false);
+    }
+    // An escaped `$` and one in a character class are characters of the path.
+    expect(matcher("x.js", String.raw`regex:^/a\$b$`).test("file:///a$b/x.js")).toBe(true);
+    expect(matcher("x.js", "regex:^/a[$]b$").test("file:///a$b/x.js")).toBe(true);
   });
 });
 

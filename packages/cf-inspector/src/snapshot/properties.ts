@@ -1,4 +1,5 @@
 import { getPrimitiveValue, getProperties } from "../inspector/runtime.js";
+import { sendEvaluation } from "../inspector/terminationGate.js";
 import type { CdpProperty, InspectorSession } from "../inspector/types.js";
 import type { VariableSnapshot } from "../types.js";
 
@@ -211,7 +212,8 @@ async function readArrayHead(
   count: number,
 ): Promise<readonly CdpProperty[]> {
   try {
-    const sliced = await session.client.send<{ readonly result?: { readonly objectId?: unknown } }>(
+    const sliced = await sendEvaluation<{ readonly result?: { readonly objectId?: unknown } }>(
+      session,
       "Runtime.callFunctionOn",
       {
         objectId,

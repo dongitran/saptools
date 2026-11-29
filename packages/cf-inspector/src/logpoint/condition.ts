@@ -80,6 +80,36 @@ function buildReporter(sentinel: string, bindingName: string, maxValueLength: nu
 }
 
 /**
+ * Wraps the user predicate so that one that throws counts as false and reports
+ * its error through the binding, as a throwing expression does; V8 drops a hit
+ * whose condition throws without a word. A predicate that runs costs no more
+ * than before: the reporter, which builds the renderer, still runs only for
+ * the hits that pass.
+ */
+function buildPredicateGuard(
+  sentinel: string,
+  bindingName: string,
+  predicate: string,
+  maxValueLength: number | undefined,
+): string {
+  return [
+    "((test) => {",
+    "try { return test(); } catch (error) {",
+    `const globalObject = ${GLOBAL_OBJECT};`,
+    "const { JSON: json, Date: date, String: text } = globalObject;",
+    "let message;",
+    "try { message = \"--condition threw: \" + (error && error.message ? text(error.message) : text(error)); }",
+    "catch { message = \"--condition threw\"; }",
+    `const payload = { s: ${JSON.stringify(sentinel)}, t: date.now(), e: message };`,
+    ...cutInside("e", "message", maxValueLength),
+    `globalObject[${JSON.stringify(bindingName)}](json.stringify(payload));`,
+    "return false;",
+    "}",
+    `})(() => ${embedUserCode(predicate)})`,
+  ].join("\n");
+}
+
+/**
  * Source of `render`, which turns any value into the text sent as `v`. Objects
  * are written as JSON.stringify writes them, by a serializer of its own that
  * stops once the text is longer than the limit: a long string or property name
@@ -166,7 +196,8 @@ function buildBigIntText(maxValueLength: number | undefined): readonly string[] 
  * An object is asked only when its prototype chain holds such a prototype,
  * which owns a `valueOf` and holds the slot itself, as Number.prototype does,
  * or is BigInt.prototype. Each prototype is looked at once per hit, without
- * running a getter; for a Proxy, the prototype is asked for once.
+ * running a getter; a Proxy is asked for its prototype once here, and once
+ * more when `for...in` lists its properties.
  */
 function buildPrimitiveOf(): readonly string[] {
   return [
@@ -333,14 +364,6 @@ export function buildLogpointCondition(
   expression: string,
   options: LogpointConditionOptions = {},
 ): string {
-  const guards: string[] = [];
-  if (options.hitCount !== undefined) {
-    guards.push(buildHitCountGate(LOGPOINT_HIT_COUNTERS, options.counterKey ?? sentinel, options.hitCount));
-  }
-  const userPredicate = options.predicate?.trim();
-  if (userPredicate !== undefined && userPredicate.length > 0) {
-    guards.push(embedUserCode(userPredicate));
-  }
   const limit = options.maxValueLength;
   if (limit !== undefined && (!Number.isInteger(limit) || limit <= 0)) {
     throw new CfInspectorError(
@@ -348,7 +371,16 @@ export function buildLogpointCondition(
       `Invalid maxValueLength: ${String(limit)} — expected a positive integer`,
     );
   }
-  const reporter = buildReporter(sentinel, options.bindingName ?? LOGPOINT_BINDING_NAME, limit);
+  const bindingName = options.bindingName ?? LOGPOINT_BINDING_NAME;
+  const guards: string[] = [];
+  if (options.hitCount !== undefined) {
+    guards.push(buildHitCountGate(LOGPOINT_HIT_COUNTERS, options.counterKey ?? sentinel, options.hitCount));
+  }
+  const userPredicate = options.predicate?.trim();
+  if (userPredicate !== undefined && userPredicate.length > 0) {
+    guards.push(buildPredicateGuard(sentinel, bindingName, userPredicate, limit));
+  }
+  const reporter = buildReporter(sentinel, bindingName, limit);
   const report = `${reporter}(() => ${embedUserCode(expression)})`;
   return guards.length === 0 ? report : `${guards.join(" && ")} ? ${report} : false`;
 }

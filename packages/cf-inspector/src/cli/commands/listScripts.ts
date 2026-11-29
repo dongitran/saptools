@@ -206,6 +206,10 @@ export function compileScriptUrlFilter(pattern: string | undefined): ScriptUrlFi
   const alternatives = splitPatternAlternatives(pattern)
     .map((alternative) => parseFilterTokens(alternative))
     .filter((tokens) => tokens.length > 0);
+  // A pattern of empty alternatives filters nothing out, as an empty one does.
+  if (alternatives.length === 0) {
+    return undefined;
+  }
   return (url: string): boolean => alternatives.some((tokens) => matchesFilterTokens(url, tokens));
 }
 

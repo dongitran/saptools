@@ -1,5 +1,7 @@
 import { createServer } from "node:http";
 import type { Server } from "node:http";
+import type { AddressInfo } from "node:net";
+import { performance } from "node:perf_hooks";
 
 import { describe, expect, it, vi } from "vitest";
 
@@ -256,6 +258,35 @@ describe("inspector port validation", () => {
     await expect(fetchInspectorVersion("127.0.0.1", port, 1_000)).rejects.toMatchObject({
       code: "INVALID_ARGUMENT",
     });
+  });
+
+  it.each(["", "a b", "[::1", "host/x"])("rejects host %j with a coded error instead of retrying", async (host) => {
+    const started = performance.now();
+    await expect(discoverInspectorTargets(host, 9229, 5_000)).rejects.toMatchObject({
+      code: "INVALID_ARGUMENT",
+      message: expect.stringContaining("host") as unknown,
+    });
+    expect(performance.now() - started).toBeLessThan(1_000);
+  });
+
+  it("reaches an IPv6 address written without brackets", async () => {
+    const server = createServer((_req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ Browser: "node.js/v24.0.0", "Protocol-Version": "1.3" }));
+    });
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(0, "::1", resolve);
+    });
+    try {
+      const { port } = server.address() as AddressInfo;
+      await expect(fetchInspectorVersion("::1", port, 2_000)).resolves.toEqual({
+        browser: "node.js/v24.0.0",
+        protocolVersion: "1.3",
+      });
+    } finally {
+      await closeServer(server);
+    }
   });
 });
 

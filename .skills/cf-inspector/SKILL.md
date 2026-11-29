@@ -17,11 +17,22 @@ Only one local `cf-inspector` process may actively debug the same target. Every
 command that opens a debugger session (`snapshot`, `watch`, `exception`, `log`,
 `check-breakpoint`, `eval`, and `list-scripts`) acquires a target-scoped lock
 before connecting. If `TARGET_ALREADY_DEBUGGED` is returned, do not retry in
-parallel or bypass the guard: wait for the reported owner PID to finish. A dead
-owner's stale lock is reclaimed automatically. `attach` and `list-targets` are
+parallel or bypass the guard: wait for the reported owner PID to finish. The
+lock also covers the inspector target itself, so another port, tunnel, or
+address to the same inspector is refused as well. A dead owner's stale lock is
+reclaimed automatically. `attach` and `list-targets` are
 safe discovery operations and do not acquire this lock. Debuggers on another
 machine or outside `cf-inspector` remain the operator's responsibility because
 a local lock cannot detect them.
+
+Node keeps the breakpoints a debugger set in worker threads after its
+connection is gone. If a `snapshot`, `watch`, or `exception` command is killed
+(SIGKILL, out of memory) or loses its tunnel while armed, every worker that then
+hits one of its breakpoints stays paused until the app restarts. Never kill
+these commands with SIGKILL; stop them with Ctrl+C or SIGTERM, which clean up.
+On apps with workers behind a connection that may drop, prefer `log`, which
+never pauses, or `--main-only`. A warning that the target "is paused by another
+debugger event" in a worker can mean such a leftover pause.
 
 ## First Steps
 
@@ -106,7 +117,7 @@ cf-inspector watch --port 9229 \
   --max-events 50
 ```
 
-Use `log` when the app must not pause. It is not free: V8 compiles the logpoint condition on every hit, which costs the app about 0.3 ms per hit, or 0.2 ms when `--condition` is false, so on a line hit thousands of times a second keep `--duration` short. It creates a non-pausing logpoint from a conditional breakpoint expression that reports each hit through a CDP binding (`Runtime.addBinding`), so nothing is written to the app's own stdout or log stream. It streams JSON Lines and never pauses the inspectee: while it is attached, V8 also skips `debugger` statements and exceptions. `--expr` and `--condition` see the frame's `this`, `arguments`, and locals, and each must be a single expression (no trailing `;`). Each event carries `value` (a string exactly as returned, or the JSON text of another value) and `type` (`typeof`); values longer than `--max-value-length` are cut inside the inspectee and marked `truncated` with their `originalLength`.
+Use `log` when the app must not pause. It is not free: V8 compiles the logpoint condition on every hit, which costs the app about 0.3 ms per hit, or 0.2 ms when `--condition` is false, so on a line hit thousands of times a second keep `--duration` short. It creates a non-pausing logpoint from a conditional breakpoint expression that reports each hit through a CDP binding (`Runtime.addBinding`), so nothing is written to the app's own stdout or log stream. It streams JSON Lines and never pauses the inspectee: while it is attached, V8 also skips `debugger` statements and exceptions. `--expr` and `--condition` see the frame's `this`, `arguments`, locals, and private class fields (`this.#count`), and each must be a single expression (no trailing `;`). A `--condition` that throws yields an `error` event ("--condition threw: …"). `--at` takes one location; run one `log` per location. Each event carries `value` (a string exactly as returned, or the JSON text of another value) and `type` (`typeof`); values longer than `--max-value-length` are cut inside the inspectee and marked `truncated` with their `originalLength`.
 
 ```bash
 cf-inspector log --port 9229 \
@@ -142,7 +153,7 @@ text, `|` alternatives, and `.*` / `.+` wildcards.
 cf-inspector list-scripts --port 9229 --filter '/home/vcap/app|ValidatePayloadWorker'
 ```
 
-Use `list-targets` to inspect raw targets and stable worker IDs. Ordinary breakpoint workflows do not need a worker selector.
+Use `list-targets` to inspect raw targets and worker IDs. Ordinary breakpoint workflows do not need a worker selector. Node numbers workers anew for every connection, so a `--worker-id` from `list-targets` names the same worker only while no worker started or ended in between: list right before pinning, and check the `isolate` field of the result.
 
 ```bash
 cf-inspector list-targets --port 9229

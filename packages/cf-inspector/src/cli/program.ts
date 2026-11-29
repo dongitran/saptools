@@ -3,6 +3,8 @@ import process from "node:process";
 import { attachSelfUpdate, readPackageMetadata, registerSelfUpdateCommand } from "@saptools/core";
 import { Command } from "commander";
 
+import { CfInspectorError } from "../types.js";
+
 import type {
   AttachCommandOptions,
   CheckBreakpointCommandOptions,
@@ -33,7 +35,7 @@ function applyTargetOptions(
 ): Command {
   const withEndpointOptions = cmd
     .option("--port <number>", "Local port the inspector or tunnel listens on")
-    .option("--host <host>", "Hostname", "127.0.0.1")
+    .option("--host <host>", "Inspector host name or IP address; an IPv6 address may go without brackets", "127.0.0.1")
     .option("--region <key>", "CF region key (required with --app)")
     .option("--api-endpoint <url>", "CF API endpoint override for --region")
     .option("--org <name>", "CF org name (required with --app)")
@@ -52,7 +54,7 @@ function applyTargetOptions(
     ? withTargetOption
     : withTargetOption
         .option("--worker <index>", "NodeWorker sub-session index listed by list-targets")
-        .option("--worker-id <id>", "Stable NodeWorker workerId listed by list-targets")
+        .option("--worker-id <id>", "NodeWorker workerId listed by list-targets; Node numbers workers per connection")
         .option("--main-only", "Attach only to the main isolate and ignore workers");
   return options.includeTimeout === false
     ? withWorkerOption
@@ -63,6 +65,14 @@ const collectStrings = (value: string, prev: readonly string[] = []): readonly s
   ...prev,
   value,
 ];
+
+/** For an option that takes one value: a second one is refused instead of replacing the first. */
+const onlyOnce = (flag: string) => (value: string, previous: string | undefined): string => {
+  if (previous !== undefined) {
+    throw new CfInspectorError("INVALID_ARGUMENT", `${flag} can be given only once; it was given "${previous}" and "${value}"`);
+  }
+  return value;
+};
 
 const READY_EVENT_DESCRIPTION =
   "Emit a versioned breakpoint-armed JSON event on stderr after every current isolate is armed";
@@ -132,15 +142,15 @@ function registerSnapshot(program: Command): void {
     { includeTimeout: false },
   )
     .option("--bp <file:line>", "Breakpoint location (repeatable; first hit wins), e.g. src/handler.ts:42", collectStrings, [] as readonly string[])
-    .option("--capture <expr,…>", "Top-level comma-separated expressions to evaluate in the paused frame")
+    .option("--capture <expr,…>", "Top-level comma-separated expressions to evaluate in the paused frame (repeatable)", collectStrings)
     .option("--setup-eval <expr>", "Evaluate a global setup expression before breakpoint setup (repeatable)", collectStrings, [] as readonly string[])
     .option("--timeout <seconds>", "How long to wait for the breakpoint to hit (default: 30)")
     .option("--max-value-length <chars>", "Maximum characters per captured value before truncation (default: 131072)")
     .option("--remote-root <value>", "Path-mapping anchor: literal path or regex:<pattern> / /pattern/flags")
-    .option("--condition <expr>", "Only pause when this JS expression evaluates truthy in the paused frame")
+    .option("--condition <expr>", "Only pause when this JS expression evaluates truthy in the paused frame", onlyOnce("--condition"))
     .option("--hit-count <n>", "Only pause after the breakpoint has been hit N or more times")
-    .option("--stack-depth <n>", "Walk this many call frames when capturing (default: 1, only top frame)")
-    .option("--stack-captures <expr,…>", "Expressions to evaluate on each call frame in the stack")
+    .option("--stack-depth <n>", "Walk this many call frames when capturing, at most 64 (default: 1, only top frame)")
+    .option("--stack-captures <expr,…>", "Expressions to evaluate on each call frame in the stack (repeatable)", collectStrings)
     .option("--allow-mutation", "Allow mutation-capable captures and native breakpoint conditions to run")
     .option("--include-scopes", "Include expanded paused-frame scopes in the snapshot")
     .option("--no-json", "Print a human-readable summary instead of JSON")
@@ -157,13 +167,13 @@ function registerLog(program: Command): void {
   applyTargetOptions(
     program.command("log").description("Stream a non-pausing logpoint: log an expression each time a line executes"),
   )
-    .requiredOption("--at <file:line>", "Logpoint location, e.g. src/handler.ts:42")
-    .requiredOption("--expr <expression>", "JavaScript expression to log on each hit")
+    .requiredOption("--at <file:line>", "Logpoint location, e.g. src/handler.ts:42; one per command", onlyOnce("--at"))
+    .requiredOption("--expr <expression>", "JavaScript expression to log on each hit", onlyOnce("--expr"))
     .option("--remote-root <value>", "Path-mapping anchor: literal path or regex:<pattern> / /pattern/flags")
     .option("--duration <seconds>", "Stop streaming after N seconds (default: run until SIGINT)")
     .option("--max-events <n>", "Stop streaming after emitting N log events")
     .option("--hit-count <n>", "Start logging once the line has been hit N or more times")
-    .option("--condition <expr>", "Only log when this JS expression evaluates truthy on the inspectee")
+    .option("--condition <expr>", "Only log when this JS expression evaluates truthy on the inspectee", onlyOnce("--condition"))
     .option("--max-value-length <chars>", "Maximum characters per log value before truncation (default: 4096)")
     .option("--no-json", "Print human-readable lines instead of JSON Lines")
     .option("--ready-event", READY_EVENT_DESCRIPTION)
@@ -178,9 +188,9 @@ function registerWatch(program: Command): void {
     { includeTimeout: false },
   )
     .option("--bp <file:line>", "Breakpoint location (repeatable), e.g. src/handler.ts:42", collectStrings, [] as readonly string[])
-    .option("--capture <expr,…>", "Top-level comma-separated expressions to evaluate per hit")
+    .option("--capture <expr,…>", "Top-level comma-separated expressions to evaluate per hit (repeatable)", collectStrings)
     .option("--setup-eval <expr>", "Evaluate a global setup expression before breakpoint setup (repeatable)", collectStrings, [] as readonly string[])
-    .option("--condition <expr>", "Only emit hits where this JS expression evaluates truthy")
+    .option("--condition <expr>", "Only emit hits where this JS expression evaluates truthy", onlyOnce("--condition"))
     .option("--hit-count <n>", "Start emitting after the line has been hit N or more times")
     .option("--remote-root <value>", "Path-mapping anchor: literal path or regex:<pattern> / /pattern/flags")
     .option("--duration <seconds>", "Stop streaming after N seconds (default: run until SIGINT)")
@@ -190,8 +200,8 @@ function registerWatch(program: Command): void {
       "How long each wait for a hit lasts; the watch runs until --duration, --max-events, or a signal (default: 30)",
     )
     .option("--max-value-length <chars>", "Maximum characters per captured value before truncation (default: 4096)")
-    .option("--stack-depth <n>", "Walk this many call frames per hit (default: 1)")
-    .option("--stack-captures <expr,…>", "Expressions to evaluate on each call frame")
+    .option("--stack-depth <n>", "Walk this many call frames per hit, at most 64 (default: 1)")
+    .option("--stack-captures <expr,…>", "Expressions to evaluate on each call frame (repeatable)", collectStrings)
     .option("--allow-mutation", "Allow mutation-capable captures and native breakpoint conditions to run")
     .option("--include-scopes", "Include expanded paused-frame scopes per hit")
     .option("--no-json", "Print human-readable lines instead of JSON Lines")
@@ -207,12 +217,12 @@ function registerException(program: Command): void {
     { includeTimeout: false },
   )
     .option("--type <state>", "Pause type: uncaught (default), caught, or all")
-    .option("--capture <expr,…>", "Top-level comma-separated expressions to evaluate in the paused frame")
+    .option("--capture <expr,…>", "Top-level comma-separated expressions to evaluate in the paused frame (repeatable)", collectStrings)
     .option("--remote-root <value>", "Path-mapping anchor: literal path or regex:<pattern> / /pattern/flags")
     .option("--timeout <seconds>", "How long to wait for an exception (default: 30)")
     .option("--max-value-length <chars>", "Maximum characters per captured value before truncation (default: 131072)")
-    .option("--stack-depth <n>", "Walk this many call frames when capturing (default: 1)")
-    .option("--stack-captures <expr,…>", "Expressions to evaluate on each call frame in the stack")
+    .option("--stack-depth <n>", "Walk this many call frames when capturing, at most 64 (default: 1)")
+    .option("--stack-captures <expr,…>", "Expressions to evaluate on each call frame in the stack (repeatable)", collectStrings)
     .option("--allow-mutation", "Allow mutation-capable capture expressions to run")
     .option("--include-scopes", "Include expanded paused-frame scopes in the snapshot")
     .option("--keep-paused", "Skip Debugger.resume after capture; Node may resume when this CLI disconnects")
@@ -227,7 +237,7 @@ function registerEval(program: Command): void {
   applyTargetOptions(
     program.command("eval").description("Evaluate an expression against the global Runtime"),
   )
-    .requiredOption("--expr <expression>", "JavaScript expression to evaluate")
+    .requiredOption("--expr <expression>", "JavaScript expression to evaluate", onlyOnce("--expr"))
     .option("--no-json", "Print only the resulting value, not the full CDP envelope")
     .action(async (opts: EvalCommandOptions): Promise<void> => {
       await handleEval(opts);
@@ -240,7 +250,7 @@ function registerListScripts(program: Command): void {
       "Print scripts from the main isolate and every worker, tagged by isolate",
     ),
   )
-    .option("--filter <pattern>", "Only include script URLs matching this pattern")
+    .option("--filter <pattern>", "Only include script URLs that contain this text; | separates alternatives, .* and .+ match any characters (no regex)")
     .option("--no-json", "Print scriptId<TAB>url<TAB>isolate instead of JSON")
     .action(async (opts: ListScriptsCommandOptions): Promise<void> => {
       await handleListScripts(opts);

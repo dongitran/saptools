@@ -1,6 +1,7 @@
 import { performance } from "node:perf_hooks";
 import process from "node:process";
 
+import { BREAKPOINT_HIT_COUNTERS } from "../inspector/conditionCode.js";
 import type { InspectorSession, InspectorSessionGroup } from "../inspector/types.js";
 import { parseRemoteRoot } from "../pathMapper.js";
 import { CfInspectorError } from "../types.js";
@@ -238,12 +239,59 @@ export function noticeStartedWaitingTarget(): void {
   );
 }
 
-/** Says that a worker of a process started to wait for a debugger runs now. */
+/** Says that a worker of a process started to wait for a debugger runs now, as will the others. */
 export function noticeStartedWaitingWorker(workerId: string): void {
   process.stderr.write(
     `[cf-inspector] notice: worker ${workerId} waited for a debugger, as the workers of this process do; ` +
-      "it runs now that this command is armed.\n",
+      "it runs now that this command is armed, and so do the other workers that wait, without a further notice.\n",
   );
+}
+
+/** What a command stores on the global object of an isolate. */
+export interface GlobalObjectNeeds {
+  /** The logpoint binding, which `Runtime.addBinding` adds. */
+  readonly binding?: string;
+  /** The global that holds the hit counters. */
+  readonly counters?: string;
+}
+
+/**
+ * Warns when the global object of `session`'s isolate is frozen, sealed, or
+ * not extensible, which an app can make it: V8 then reports success for a
+ * binding it cannot add, so `log` writes nothing from that isolate, and no hit
+ * counter can be stored, so `--hit-count` never fires there.
+ */
+export async function warnOnSealedGlobal(session: InspectorSession, needs: GlobalObjectNeeds): Promise<void> {
+  const checks = [
+    needs.binding === undefined ? "false" : `typeof globalThis[${JSON.stringify(needs.binding)}] !== "function"`,
+    needs.counters === undefined ? "false" : `!(${JSON.stringify(needs.counters)} in globalThis)`,
+  ];
+  const answer = await session.client.send<{ readonly result?: { readonly value?: unknown } }>("Runtime.evaluate", {
+    expression: `Object.isExtensible(globalThis) ? [false, false] : [${checks.join(", ")}]`,
+    returnByValue: true,
+    silent: true,
+  });
+  const value = answer.result?.value;
+  const flags: readonly unknown[] = Array.isArray(value) ? value : [];
+  const [noBinding, noCounters] = flags;
+  const label = session.isolate?.kind === "worker" ? `worker ${session.isolate.workerId}` : "the main isolate";
+  const prefix = `[cf-inspector] warning: the global object of ${label} is frozen, sealed, or not extensible, so`;
+  if (noBinding === true) {
+    process.stderr.write(`${prefix} log cannot add its binding there and writes no event from it; use watch for it.\n`);
+  }
+  if (noCounters === true) {
+    process.stderr.write(`${prefix} --hit-count cannot count its hits, and the breakpoint never fires there.\n`);
+  }
+}
+
+/** With `--hit-count`, warns when the isolate's global object cannot hold the hit counters. */
+export async function warnOnSealedHitCounters(session: InspectorSession, hitCount: number | undefined): Promise<void> {
+  if (hitCount === undefined) {
+    return;
+  }
+  await warnOnSealedGlobal(session, { counters: BREAKPOINT_HIT_COUNTERS }).catch(() => {
+    // Only a warning: the command goes on, and fails as usual if the connection is gone.
+  });
 }
 
 /** Says that the target still waits for a debugger, so it has loaded few of its scripts. */
@@ -320,7 +368,7 @@ export function warnOnBoundBreakpointWithoutHit(handles: readonly BreakpointHand
   process.stderr.write(
     `[cf-inspector] warning: ${boundCount.toString()} breakpoint ` +
       `${boundCount === 1 ? "location bound" : "locations bound"}, but no hit was observed. ` +
-      "Either no selected isolate executed the location before the command stopped, or a condition or hit count held every hit back. Check request traffic, conditions, and hit counts, and use check-breakpoint to verify the exact line.\n",
+      "Either no selected isolate executed the location before the command stopped, or a condition or hit count held every hit back: a condition that throws counts as false, and a hit count cannot count in an isolate whose global object is frozen, sealed, or not extensible. Check request traffic, conditions, and hit counts, and use check-breakpoint to verify the exact line.\n",
   );
 }
 
@@ -343,7 +391,10 @@ export function warnOnUnmatchedPause(pause: PauseEvent): void {
   const reason = pause.reason.length > 0 ? pause.reason : "unknown";
   process.stderr.write(
     `[cf-inspector] warning: target is paused by another debugger event ` +
-      `(${reason} at ${formatPauseLocation(pause)}); waiting for it to resume...\n`,
+      `(${reason} at ${formatPauseLocation(pause)}); waiting for it to resume... ` +
+      "If no other debugger is attached, a debugger that ended without removing its breakpoints, " +
+      "such as a command that was killed or lost its connection, may have left it: Node keeps the " +
+      "breakpoints of such a session in worker threads, and that worker stays paused until the app restarts.\n",
   );
 }
 

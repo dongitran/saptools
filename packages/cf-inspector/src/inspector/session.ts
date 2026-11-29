@@ -431,6 +431,13 @@ class DynamicInspectorSessionGroup implements InspectorSessionGroup {
   private readonly attachingClients = new Set<CdpClient>();
   private readonly detachDiscoveryListeners: readonly (() => void)[];
   private readonly churn: WorkerChurnGuard;
+  /**
+   * Whether the workers of this process wait for a debugger as they start, as
+   * every worker of a process started with --inspect-brk or --inspect-wait
+   * does. Node does not say so when it reports a worker, so it is learned from
+   * the main isolate waiting at connect, or from a worker being set up.
+   */
+  private workersWaitForDebugger: boolean;
   private initializationError: Error | undefined;
   private initializing = true;
   private disposed = false;
@@ -455,6 +462,7 @@ class DynamicInspectorSessionGroup implements InspectorSessionGroup {
     this.targetCount = placement.targetCount;
     this.skipAllPauses = placement.skipAllPauses;
     this.churn = new WorkerChurnGuard(placement.onWorkerChurn);
+    this.workersWaitForDebugger = main.debuggerState.waitingForDebugger === true;
     this.workerDiscoverySupported = discovery.supported;
     this.sessions.set("main", main);
     this.detachDiscoveryListeners = [
@@ -562,7 +570,11 @@ class DynamicInspectorSessionGroup implements InspectorSessionGroup {
 
   /** `started` tells a worker that Node reported as it started from one running already. */
   private queueWorker(worker: InspectorWorkerTarget, started: boolean): void {
-    if (this.disposed || this.churn.tripped || this.sessions.has(worker.sessionId)) {
+    if (this.disposed || this.sessions.has(worker.sessionId)) {
+      return;
+    }
+    if (this.churn.tripped) {
+      this.releaseUnattachedWorker(worker);
       return;
     }
     this.attachingSessionIds.add(worker.sessionId);
@@ -585,9 +597,30 @@ class DynamicInspectorSessionGroup implements InspectorSessionGroup {
     this.pending.add(pending);
   }
 
+  /**
+   * A worker the group no longer sets up, after the churn guard tripped, is
+   * still let run in a process whose workers wait for a debugger: nothing else
+   * would release it. That one message is all it gets.
+   */
+  private releaseUnattachedWorker(worker: InspectorWorkerTarget): void {
+    if (!this.workersWaitForDebugger) {
+      return;
+    }
+    this.parent.send("NodeWorker.sendMessageToWorker", {
+      sessionId: worker.sessionId,
+      message: JSON.stringify({ id: 1, method: "Runtime.runIfWaitingForDebugger" }),
+    }).catch(() => {
+      // The worker may have ended already.
+    });
+  }
+
   private async attachWorker(worker: InspectorWorkerTarget): Promise<void> {
     const client = await createNodeWorkerClient(this.parent, worker.sessionId);
     this.attachingClients.add(client);
+    // Seen while the worker is set up, also when it ends before that is done.
+    const stopWatchingWait = client.on("NodeRuntime.waitingForDebugger", () => {
+      this.workersWaitForDebugger = true;
+    });
     try {
       const session = await initSession(client, workerToInspectorTarget(worker), {
         kind: "worker",
@@ -611,6 +644,8 @@ class DynamicInspectorSessionGroup implements InspectorSessionGroup {
       if (!this.disposed && !this.detachedSessionIds.delete(worker.sessionId)) {
         throw error;
       }
+    } finally {
+      stopWatchingWait();
     }
   }
 

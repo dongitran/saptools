@@ -2,6 +2,8 @@ import { spawn } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
 import { existsSync, readdirSync } from "node:fs";
 import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { connect, createServer } from "node:net";
+import type { AddressInfo, Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -134,6 +136,37 @@ test("a live debug session excludes every other debugger-enabling command", asyn
   }
 });
 
+test("the lock holds when the same inspector is reached through another port", async () => {
+  ensureCliBuilt();
+  const fixture = await spawnFixture({
+    fixturePath: WORKER_HOST_FIXTURE,
+    readyText: "thread-host ready",
+  });
+  // Another port to the same inspector, as a second tunnel or proxy gives.
+  const proxy = await forwardPort(fixture.port);
+  const stateRoot = await mkdtemp(join(tmpdir(), "cf-inspector-second-route-e2e-"));
+  const env = { CF_INSPECTOR_STATE_DIR: stateRoot };
+  const first = spawnCli([
+    "watch", "--port", fixture.port.toString(), "--bp", "fixtures/not-loaded.mjs:1",
+    "--duration", "6", "--timeout", "1",
+  ], env);
+  try {
+    // One lock for the route, one for the inspector target itself.
+    await expect.poll(() => countLockFiles(stateRoot), { timeout: 10_000 }).toBe(2);
+    const contender = await runCli(["eval", "--port", proxy.port.toString(), "--expr", "process.pid"], 10_000, env);
+    expect(contender.exitCode, contender.stderr).toBe(1);
+    expect(contender.stderr).toContain("Error [TARGET_ALREADY_DEBUGGED]");
+    const firstResult = await first.result;
+    expect(firstResult.exitCode, firstResult.stderr).toBe(0);
+    expect(countLockFiles(stateRoot)).toBe(0);
+  } finally {
+    await stop(first.child);
+    await proxy.close();
+    await fixture.close();
+    await rm(stateRoot, { recursive: true, force: true });
+  }
+});
+
 test("normal errors release the target lock", async () => {
   ensureCliBuilt();
   const fixture = await spawnFixture();
@@ -246,6 +279,45 @@ test("log writes its trailer only once it has released the target lock", async (
     await rm(stateRoot, { recursive: true, force: true });
   }
 });
+
+interface ForwardedPort {
+  readonly port: number;
+  readonly close: () => Promise<void>;
+}
+
+/** A local port whose connections are forwarded to `target`. */
+async function forwardPort(target: number): Promise<ForwardedPort> {
+  const sockets = new Set<Socket>();
+  const server = createServer((socket) => {
+    const upstream = connect(target, "127.0.0.1");
+    for (const end of [socket, upstream]) {
+      sockets.add(end);
+      end.on("close", () => sockets.delete(end));
+      end.on("error", () => {
+        socket.destroy();
+        upstream.destroy();
+      });
+    }
+    socket.pipe(upstream);
+    upstream.pipe(socket);
+  });
+  await new Promise<void>((resolveListen) => {
+    server.listen(0, "127.0.0.1", resolveListen);
+  });
+  return {
+    port: (server.address() as AddressInfo).port,
+    close: async (): Promise<void> => {
+      for (const socket of sockets) {
+        socket.destroy();
+      }
+      await new Promise<void>((resolveClose) => {
+        server.close(() => {
+          resolveClose();
+        });
+      });
+    },
+  };
+}
 
 function countLockFiles(stateRoot: string): number {
   const directory = join(stateRoot, "cf-inspector", "locks");

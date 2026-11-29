@@ -1,5 +1,44 @@
 # Changelog
 
+## 0.10.5
+
+### Fixed
+
+- A worker that the app terminates while it is paused no longer makes Node abort the whole app. Once an evaluation in a paused isolate has run into the termination, Node aborts the process if a debugger then reads objects there, as a capture with `--include-scopes` or of an object does: with workers terminated 3 ms after they paused, `watch --include-scopes` took the app down in 2 of 3 runs, with 0.10.3 as with 0.10.4. A capture now waits for the answers to the evaluations it sent to a paused isolate before it reads objects there, and reads nothing more there in that pause once one of them reports the termination.
+- On a process started with `--inspect-brk` or `--inspect-wait`, a worker that starts after the churn guard stepped in is let run, with that one message: every worker of such a process waits for a debugger, and these waited forever, so a pool stopped replacing its workers. In 10 s of `log`, a pool of 5 to 30 ms workers started 18 workers with 0.10.4 and 476 now. Once the command ends, a worker that starts waits for the next command, as before.
+- `watch` serves the isolate that paused first, unless it ended meanwhile. When several isolates paused while an earlier hit was captured, the one set up first always won: of two workers on one line, one hitting it every 3 ms and one every 60 ms, one got all 59 events and the other none. Now they get about half each.
+- A `--host` written as an IPv4-mapped IPv6 address, such as `[::ffff:127.0.0.1]`, shares the target lock with `127.0.0.1` instead of running beside a command there.
+- A `snapshot` that skipped hits of terminated workers names its whole `--timeout` when it times out, instead of what was left of it for its last wait ("after 99ms").
+- `eval` of a promise that can never settle, which Node 22 collects, fails with `EVALUATION_FAILED` and says why, instead of `CDP_REQUEST_FAILED` with "Promise was collected"; `--setup-eval` fails with `SETUP_EVAL_FAILED`.
+- `eval --no-json` shows a thrown or rejected value that is no Error, as in `Uncaught (in promise) "boom"`; it printed "Uncaught (in promise)" alone.
+- A literal `--remote-root` written as a percent-encoded file URL, such as `file:///srv/br%5Bx%5D`, matches the CommonJS scripts there as well: Node keeps `[`, `]`, `|`, and `~` in the URL of a CommonJS module.
+- A regex `--remote-root` with anchors at the edges of a group, such as `regex:^/(srv$|opt$)`, matches those directories instead of nothing.
+- A `--bp` path with doubled slashes or `.` and `..` segments, such as `dist//x.js` or `lib/../dist/x.js`, binds. `--bp x.js:8:3` is refused with `INVALID_BREAKPOINT` instead of looking for a file named `x.js:8`.
+- An invalid `--host`, such as one with a space or a port in it, fails at once with `INVALID_ARGUMENT` instead of after 5 s with `ERR_INVALID_URL`; an IPv6 address may go without brackets.
+- On a process whose workers wait for a debugger, a later command says once that it lets them run, instead of once per worker.
+- A command run with another `TZ` or `LC_TIME` than the command holding the target lock no longer takes that command for a dead one, deletes its lock, and runs beside it: the start time that tells a live owner from a reused PID is read in UTC. Locks written by earlier versions are still read.
+- The target lock covers the inspector target itself, by the id it lists. A command that reached the same inspector through another port, a tunnel next to a port, or another address of an inspector listening on every address ran beside the first, and both captured the same hits; it is now refused with `TARGET_ALREADY_DEBUGGED`.
+- A `--condition` or `log --expr` that reads a private class field, such as `this.#count`, is accepted. The syntax check compiled it outside any class and refused it with `INVALID_EXPRESSION`, while V8 evaluates it in the method where the breakpoint stops.
+- `log` writes an `error` event, "--condition threw: …", for a `--condition` that throws, as it does for an `--expr` that throws; such a condition counted as false and dropped every hit without a word.
+- On an isolate whose global object is frozen, sealed, or not extensible, `log` says that it cannot add its binding there, where it wrote nothing at all, and `--hit-count` says that it cannot count there, where its breakpoint never fired.
+- `--at`, `--expr`, and `--condition` given twice are refused with `INVALID_ARGUMENT` instead of keeping the last value; `--capture` and `--stack-captures` given twice add their expressions up.
+- `--stack-depth` above 1 gives a `stack` also when only one frame is there, as on the first line after an `await`, so its `--stack-captures` are no longer dropped.
+- `watch` and `exception` warn when an isolate is held paused by another debugger event, as `snapshot` does; the warning names a debugger that ended without removing its breakpoints as a possible cause.
+- A lock file that names no process no longer refuses every command for good, and neither does one whose process, alive under its PID, is no cf-inspector process or started after the lock was written. An unusable lock directory gives `INVALID_ARGUMENT` naming `CF_INSPECTOR_STATE_DIR` instead of a raw `EACCES` or `ENOTDIR`.
+- `list-scripts --filter '|'` filters nothing out, as an empty filter does; it matched nothing. The help says what the filter takes: text, `|`, and `.*` or `.+`, not regex.
+- Library: `runSetupEvals` runs nothing once its signal has aborted.
+
+### Documentation
+
+- Node numbers workers anew for every connection, so a `--worker-id` names the same worker from one command to the next only while no worker started or ended in between. The help, README, and skill called the ID stable.
+- The 0.10.4 notes said a Proxy is asked for its prototype once per value; it is asked twice, the second time when its properties are listed.
+- `--stack-depth` walks at most 64 frames. `--timeout` and `--duration` start once a command is armed and do not bound the connection: an inspector that accepts it and never answers costs 60 seconds. The lock directory and `CF_INSPECTOR_STATE_DIR` are described.
+
+### Known limitations
+
+- Node keeps the breakpoints a debugger set in worker threads after its connection is gone, also after a clean close. A `snapshot`, `watch`, or `exception` that ends without removing them, because it was killed with SIGKILL, ran out of memory, or lost its tunnel, leaves every worker that then hits one, or throws under its pause on exceptions, paused until the app restarts; the main isolate is not affected. A raw CDP client shows the same. `log` never pauses, and `--main-only` keeps the other commands out of the workers.
+- On Node 22, an app that handles `uncaughtException` aborts ("async hook stack has become corrupted") when a debugger reads anything while it is paused at an uncaught error thrown by code run with `vm.runInNewContext`; `exception --type uncaught` always reads the thrown value. Node 24 is not affected.
+
 ## 0.10.4
 
 ### Fixed

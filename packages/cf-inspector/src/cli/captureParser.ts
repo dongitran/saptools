@@ -1,5 +1,9 @@
-export function parseCaptureList(raw: string | undefined): readonly string[] {
-  if (raw === undefined || raw.trim().length === 0) {
+/** The expressions of `--capture`; a repeated `--capture` adds its expressions to the earlier ones. */
+export function parseCaptureList(raw: string | readonly string[] | undefined): readonly string[] {
+  if (typeof raw !== "string") {
+    return (raw ?? []).flatMap((one) => parseCaptureList(one));
+  }
+  if (raw.trim().length === 0) {
     return [];
   }
   return splitCaptureExpressions(raw);

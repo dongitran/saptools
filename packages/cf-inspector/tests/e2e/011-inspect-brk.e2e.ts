@@ -11,6 +11,7 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const FIXTURE = resolve(HERE, "fixtures", "011-inspect-brk.mjs");
 const HOST_FIXTURE = resolve(HERE, "fixtures", "011-inspect-brk-host.mjs");
 const WORKER_FIXTURE = resolve(HERE, "fixtures", "011-inspect-brk-worker.mjs");
+const POOL_FIXTURE = resolve(HERE, "fixtures", "011-inspect-brk-pool.mjs");
 
 function markedLine(file: string, marker: string): string {
   const line = readFileSync(file, "utf8").split("\n").findIndex((text) => text.includes(marker)) + 1;
@@ -19,6 +20,12 @@ function markedLine(file: string, marker: string): string {
 
 const STARTUP_AT = markedLine(FIXTURE, "cf-inspector-inspect-brk");
 const WORKER_AT = markedLine(WORKER_FIXTURE, "cf-inspector-inspect-brk-worker");
+const POOL_AT = markedLine(POOL_FIXTURE, "cf-inspector-inspect-brk-pool");
+
+/** The highest "started N" count the pool fixture wrote. */
+function startedWorkers(output: string): number {
+  return Math.max(0, ...[...output.matchAll(/started (\d+)/gu)].map((match) => Number(match[1])));
+}
 
 interface WaitingTarget {
   readonly fixture: SpawnedFixture;
@@ -135,6 +142,20 @@ test.describe("a target started with --inspect-brk", () => {
       await expect.poll(() => stdout(), { timeout: 10_000 }).toContain("worker 2 says running");
       expect(stdout()).toContain("worker 3 says running");
     }, HOST_FIXTURE, { SPAWN_EVERY_MS: "400" });
+  });
+
+  test("workers that start after the churn guard stepped in are still let run", async () => {
+    ensureCliBuilt();
+    await withWaitingTarget(async ({ fixture, stdout }) => {
+      const result = await runCli([
+        "log", "--port", fixture.port.toString(), "--at", POOL_AT, "--expr", "1", "--duration", "6",
+      ], 30_000);
+      expect(result.exitCode, result.stderr).toBe(0);
+      expect(result.stderr).toContain("workers ended right after being set up");
+      // Each of the 4 workers lives at most 30 ms. A worker left waiting for
+      // a debugger would never end, and the pool would stop starting new ones.
+      expect(startedWorkers(stdout())).toBeGreaterThan(150);
+    }, POOL_FIXTURE);
   });
 
   test("list-scripts leaves the target waiting and says why so few scripts are loaded", async () => {
