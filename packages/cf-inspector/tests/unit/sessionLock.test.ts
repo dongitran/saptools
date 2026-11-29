@@ -119,6 +119,14 @@ describe("debug session lock", () => {
     }));
   });
 
+  it("uses one identity for every spelling of a loopback address", () => {
+    // Each of these reaches the same inspector.
+    for (const host of ["127.1", "127.0.0.1", "0x7f.0.0.1", "LOCALHOST", "[::1]", "::1", "0:0:0:0:0:0:0:1"]) {
+      expect(debugTargetIdentity({ ...portTarget, host }), host).toBe(debugTargetIdentity(portTarget));
+    }
+    expect(debugTargetIdentity({ ...portTarget, host: "127.0.0.2" })).not.toBe(debugTargetIdentity(portTarget));
+  });
+
   it("keys CF locks by app identity even when one invocation supplies an API override", () => {
     const base: Target = {
       kind: "cf",

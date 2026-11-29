@@ -21,6 +21,8 @@ export interface CdpTransport {
 
 export interface CdpTransportFactoryOptions {
   readonly connectTimeoutMs?: number;
+  /** Aborting drops a connection that is still being opened; the factory rejects with `ABORTED`. */
+  readonly signal?: AbortSignal;
 }
 
 export type CdpTransportFactory = (
@@ -33,6 +35,8 @@ export interface CdpClientOptions {
   readonly transportFactory?: CdpTransportFactory;
   readonly requestTimeoutMs?: number;
   readonly connectTimeoutMs?: number;
+  /** Passed to the transport factory: aborting stops the connection while it is opened. */
+  readonly signal?: AbortSignal;
 }
 
 export interface CdpWaitOptions<T> {
@@ -153,6 +157,9 @@ export class CdpClient {
   private constructor(transport: CdpTransport, requestTimeoutMs: number) {
     this.transport = transport;
     this.requestTimeoutMs = requestTimeoutMs;
+    // Every worker session listens on its parent's client and stops when it
+    // ends, so more than ten of them on one pool is not a leak.
+    this.emitter.setMaxListeners(0);
     transport.on("message", this.handleMessage);
     transport.on("close", this.handleClose);
     transport.on("error", this.handleError);
@@ -164,8 +171,10 @@ export class CdpClient {
 
   public static async connect(options: CdpClientOptions): Promise<CdpClient> {
     const factory = options.transportFactory ?? (await loadDefaultFactory());
-    const factoryOptions: CdpTransportFactoryOptions =
-      options.connectTimeoutMs === undefined ? {} : { connectTimeoutMs: options.connectTimeoutMs };
+    const factoryOptions: CdpTransportFactoryOptions = {
+      ...(options.connectTimeoutMs === undefined ? {} : { connectTimeoutMs: options.connectTimeoutMs }),
+      ...(options.signal === undefined ? {} : { signal: options.signal }),
+    };
     const transport = await factory(options.url, factoryOptions);
     return new CdpClient(transport, options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS);
   }

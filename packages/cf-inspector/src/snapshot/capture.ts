@@ -32,6 +32,36 @@ export interface CaptureSnapshotOptions {
   readonly throwOnSideEffect?: boolean;
 }
 
+/** V8's answer to an evaluation in an isolate whose execution was terminated. */
+const TERMINATED_EXECUTION = "Execution was terminated";
+
+/**
+ * True when V8 refused captures because the isolate's execution was
+ * terminated while it was paused, as `worker.terminate()` does to a worker:
+ * the values are lost, and the isolate ends once it is resumed.
+ */
+export function wasTerminated(
+  result: Pick<SnapshotCaptureResult, "captures" | "stack" | "exception">,
+): boolean {
+  const refused = (capture: { readonly error?: string }): boolean =>
+    capture.error?.includes(TERMINATED_EXECUTION) === true;
+  return result.captures.some(refused) ||
+    (result.stack ?? []).some((frame) => (frame.captures ?? []).some(refused)) ||
+    (result.exception !== undefined && refused(result.exception));
+}
+
+/**
+ * True when a worker's captures were refused because the worker is being
+ * terminated. In the main isolate the same answer comes from a `vm` timeout,
+ * which ends nothing, so a hit there is kept.
+ */
+export function workerTerminated(
+  session: InspectorSession,
+  result: Pick<SnapshotCaptureResult, "captures" | "stack" | "exception">,
+): boolean {
+  return session.isolate?.kind === "worker" && wasTerminated(result);
+}
+
 export async function captureSnapshot(
   session: InspectorSession,
   pause: PauseEvent,

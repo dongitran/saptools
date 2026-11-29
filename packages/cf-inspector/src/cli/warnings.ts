@@ -1,7 +1,7 @@
 import { performance } from "node:perf_hooks";
 import process from "node:process";
 
-import type { InspectorSession } from "../inspector/types.js";
+import type { InspectorSession, InspectorSessionGroup } from "../inspector/types.js";
 import { parseRemoteRoot } from "../pathMapper.js";
 import { CfInspectorError } from "../types.js";
 import type {
@@ -80,12 +80,27 @@ export function warnOnMutationRisk(expression: string, context: string): void {
  * every isolate together: a file is often loaded by one isolate only, so a
  * location bound anywhere counts as bound.
  */
+export interface UnboundBreakpointContext {
+  /** Workers that ended while they were armed, as on a pool that recycles its workers. */
+  readonly endedIsolates?: number;
+  /** The command let a target that waited for a debugger run: it had loaded none of its files. */
+  readonly targetJustStarted?: boolean;
+  /** The session group stopped setting up new workers; see `warnOnWorkerChurn`. */
+  readonly workersLeftAlone?: boolean;
+}
+
 /**
  * Warns once per location that no isolate bound, and once per location that
  * every isolate bound on another line: V8 moves a breakpoint on a line it
- * cannot pause on to the next one it can, without saying so.
+ * cannot pause on to the next one it can, without saying so. Where the
+ * isolates that load the file may be gone or not set up, an unbound location
+ * is only noted; see `UnboundBreakpointContext`.
  */
-export function warnOnUnboundBreakpoints(handles: readonly BreakpointHandle[]): void {
+export function warnOnUnboundBreakpoints(
+  handles: readonly BreakpointHandle[],
+  context: UnboundBreakpointContext = {},
+): void {
+  const endedIsolates = context.endedIsolates ?? 0;
   const unbound = new Map<string, BreakpointHandle>();
   const bound = new Set<string>();
   const exact = new Set<string>();
@@ -114,6 +129,28 @@ export function warnOnUnboundBreakpoints(handles: readonly BreakpointHandle[]): 
     }
   }
   for (const [location, handle] of unbound) {
+    if (context.targetJustStarted === true) {
+      // It had loaded none of its files yet; noticeStartedWaitingTarget said so.
+      continue;
+    }
+    if (context.workersLeftAlone === true) {
+      process.stderr.write(
+        `[cf-inspector] note: breakpoint ${location} did not bind in the isolates attached; ` +
+          "workers are no longer set up (see the warning above), so a worker that loads it is not debugged. " +
+          "Otherwise check the path or pass --remote-root.\n",
+      );
+      continue;
+    }
+    if (endedIsolates > 0) {
+      const workers = endedIsolates === 1
+        ? "1 worker that ended before it was armed"
+        : `${endedIsolates.toString()} workers that ended before they were armed`;
+      process.stderr.write(
+        `[cf-inspector] note: breakpoint ${location} did not bind in the isolates still attached; ` +
+          `${workers} may have loaded it.\n`,
+      );
+      continue;
+    }
     const tsHint = handle.file.endsWith(".ts")
       ? " Hint: Source TS breakpoints may not bind. Try inspecting loaded scripts with list-scripts and target the compiled .js file instead."
       : "";
@@ -131,11 +168,17 @@ export function warnOnUnboundBreakpoints(handles: readonly BreakpointHandle[]): 
  * failed, or detached. Sessions attached later are not waited for.
  */
 export class InitialArmingWarnings {
+  /** `group` tells which workers ended or were left alone before they could be armed. */
+  public constructor(
+    private readonly group: Pick<InspectorSessionGroup, "workersLeftAlone" | "workersEndedWhileAttaching"> = {},
+  ) {}
+
   private readonly expected = new Set<InspectorSession>();
   private readonly settled = new Set<InspectorSession>();
   private readonly handles: BreakpointHandle[] = [];
   private registrationComplete = false;
   private reported = false;
+  private ended = 0;
 
   public expect(session: InspectorSession): void {
     if (!this.registrationComplete) {
@@ -154,6 +197,14 @@ export class InitialArmingWarnings {
     this.reportIfComplete();
   }
 
+  /** Settles a session whose worker ended before it was armed. */
+  public settleEnded(session: InspectorSession): void {
+    if (this.expected.has(session) && !this.settled.has(session)) {
+      this.ended += 1;
+    }
+    this.settle(session);
+  }
+
   public completeRegistration(): void {
     this.registrationComplete = true;
     this.reportIfComplete();
@@ -164,8 +215,73 @@ export class InitialArmingWarnings {
       return;
     }
     this.reported = true;
-    warnOnUnboundBreakpoints(this.handles);
+    warnOnUnboundBreakpoints(this.handles, {
+      endedIsolates: this.ended + (this.group.workersEndedWhileAttaching ?? 0),
+      targetJustStarted: startedWaitingTarget([...this.expected]),
+      workersLeftAlone: this.group.workersLeftAlone === true,
+    });
   }
+}
+
+/** True when this command let a target that waited for a debugger run. */
+export function startedWaitingTarget(sessions: readonly InspectorSession[]): boolean {
+  return sessions.some((session) => session.debuggerState.startedFromWait === true);
+}
+
+/** Says that the command let a target that waited for a debugger run. */
+export function noticeStartedWaitingTarget(): void {
+  process.stderr.write(
+    "[cf-inspector] notice: the target was waiting for a debugger (node --inspect-brk or --inspect-wait); " +
+      "it runs now that this command is armed, and its breakpoints bind as its files load. " +
+      "Its workers wait for a debugger as well: each one this command attaches to runs once it is armed, " +
+      "and one started while no command is attached waits for the next.\n",
+  );
+}
+
+/** Says that a worker of a process started to wait for a debugger runs now. */
+export function noticeStartedWaitingWorker(workerId: string): void {
+  process.stderr.write(
+    `[cf-inspector] notice: worker ${workerId} waited for a debugger, as the workers of this process do; ` +
+      "it runs now that this command is armed.\n",
+  );
+}
+
+/** Says that the target still waits for a debugger, so it has loaded few of its scripts. */
+export function warnOnWaitingTarget(sessions: readonly InspectorSession[]): void {
+  if (!sessions.some((session) => session.debuggerState.waitingForDebugger === true)) {
+    return;
+  }
+  process.stderr.write(
+    "[cf-inspector] notice: the target is waiting for a debugger (node --inspect-brk or --inspect-wait), " +
+      "so it has loaded only its first scripts; snapshot, watch, exception, and log let it run once they are armed.\n",
+  );
+}
+
+/** Says why an evaluation has not answered yet. */
+export function noticeSlowEvaluation(): void {
+  process.stderr.write(
+    "[cf-inspector] notice: still waiting for the answer: the expression may still be running, a promise it " +
+      "returned may not have settled, or another debugger may hold the target paused, which then answers once it " +
+      "resumes. Ctrl+C stops waiting.\n",
+  );
+}
+
+/** Says that a hit was skipped because its worker ended while it was captured. */
+export function warnOnEndedWorkerHit(session: InspectorSession): void {
+  const workerId = session.isolate?.kind === "worker" ? session.isolate.workerId : "?";
+  process.stderr.write(
+    `[cf-inspector] notice: worker ${workerId} ended while its hit was being captured; the hit was skipped.\n`,
+  );
+}
+
+/** Says that the session group stopped setting up new workers, and why. */
+export function warnOnWorkerChurn(endedWorkers: number, windowMs: number): void {
+  process.stderr.write(
+    `[cf-inspector] warning: ${endedWorkers.toString()} workers ended right after being set up, all within ` +
+      `${Math.round(windowMs / 1000).toString()} s, so workers that start from now on are not debugged: ` +
+      "Node can abort a process whose workers end that soon after a debugger sets them up. " +
+      "On such an app, use --main-only, or --worker-id for one long-lived worker.\n",
+  );
 }
 
 export function warnOnImplicitInspectorSelection(

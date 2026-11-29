@@ -185,7 +185,10 @@ function registerWatch(program: Command): void {
     .option("--remote-root <value>", "Path-mapping anchor: literal path or regex:<pattern> / /pattern/flags")
     .option("--duration <seconds>", "Stop streaming after N seconds (default: run until SIGINT)")
     .option("--max-events <n>", "Stop streaming after emitting N watch events")
-    .option("--timeout <seconds>", "How long to wait for the next hit before giving up (default: 30)")
+    .option(
+      "--timeout <seconds>",
+      "How long each wait for a hit lasts; the watch runs until --duration, --max-events, or a signal (default: 30)",
+    )
     .option("--max-value-length <chars>", "Maximum characters per captured value before truncation (default: 4096)")
     .option("--stack-depth <n>", "Walk this many call frames per hit (default: 1)")
     .option("--stack-captures <expr,…>", "Expressions to evaluate on each call frame")

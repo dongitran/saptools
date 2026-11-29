@@ -5,12 +5,18 @@ import {
 import { openCfTunnel } from "../cf/tunnel.js";
 import { connectInspector, connectInspectorGroup } from "../inspector/session.js";
 import type { InspectorSession, InspectorSessionGroup } from "../inspector/types.js";
+import { runIfWaitingForDebugger } from "../inspector/waitingTarget.js";
 import { CfInspectorError } from "../types.js";
 
 import { DEFAULT_CF_TIMEOUT_SEC } from "./commandTypes.js";
 import type { SharedTargetOptions, Target } from "./commandTypes.js";
 import { acquireDebugSessionLock } from "./sessionLock.js";
-import { warnOnImplicitInspectorSelection } from "./warnings.js";
+import {
+  noticeStartedWaitingTarget,
+  noticeStartedWaitingWorker,
+  warnOnImplicitInspectorSelection,
+  warnOnWorkerChurn,
+} from "./warnings.js";
 
 export type ProgressReporter = (message: string) => void;
 
@@ -41,6 +47,20 @@ export function parsePositiveInt(raw: string | undefined, label: string): number
     throw new CfInspectorError("INVALID_ARGUMENT", `Invalid ${label}: "${raw}" — expected a positive integer`);
   }
   return value;
+}
+
+// The longest delay a Node.js timer holds; a longer one fires at once.
+const MAX_TIMER_SECONDS = Math.floor(2_147_483_647 / 1000);
+
+export function parseSeconds(raw: string | undefined, label: string): number | undefined {
+  const seconds = parsePositiveInt(raw, label);
+  if (seconds !== undefined && seconds > MAX_TIMER_SECONDS) {
+    throw new CfInspectorError(
+      "INVALID_ARGUMENT",
+      `Invalid ${label}: "${String(raw)}" — expected at most ${MAX_TIMER_SECONDS.toString()} seconds`,
+    );
+  }
+  return seconds;
 }
 
 export interface TargetResolveOptions {
@@ -119,7 +139,7 @@ function parseTunnelTimeout(opts: SharedTargetOptions, options: TargetResolveOpt
   if (options.useTimeoutForTunnel === false) {
     return DEFAULT_CF_TIMEOUT_SEC;
   }
-  return parsePositiveInt(opts.timeout, "--timeout") ?? DEFAULT_CF_TIMEOUT_SEC;
+  return parseSeconds(opts.timeout, "--timeout") ?? DEFAULT_CF_TIMEOUT_SEC;
 }
 
 function parseTargetIndex(raw: string | undefined): number | undefined {
@@ -294,12 +314,20 @@ export async function withSessions<T>(
       reportProgress?.(
         `Connecting to the Node.js inspector at ${tunnel.host}:${tunnel.port.toString()}...`,
       );
-      const autoAttach = target.targetIndex === undefined && target.workerIndex === undefined &&
+      // --target only picks the raw target; its workers are still attached.
+      const autoAttach = target.workerIndex === undefined &&
         target.workerId === undefined && target.mainOnly !== true;
       const abort = signal === undefined ? {} : { signal };
       const pauses = connectOptions.skipAllPauses === true ? { skipAllPauses: true } : {};
       if (autoAttach) {
-        group = await connectInspectorGroup({ port: tunnel.port, host: tunnel.host, ...abort, ...pauses });
+        group = await connectInspectorGroup({
+          port: tunnel.port,
+          host: tunnel.host,
+          ...targetIndexOption(target.targetIndex),
+          ...abort,
+          ...pauses,
+          onWorkerChurn: warnOnWorkerChurn,
+        });
       } else {
         const session = await connectInspector({
           port: tunnel.port,
@@ -330,6 +358,29 @@ export async function withSessions<T>(
     }
   } finally {
     await lock.release();
+  }
+}
+
+/**
+ * Lets a target that waits for a debugger run once `session` is armed, and
+ * says so: the command changes the target's state.
+ */
+export async function startTargetIfWaiting(
+  session: InspectorSession,
+  group: Pick<InspectorSessionGroup, "list">,
+): Promise<void> {
+  if (!await runIfWaitingForDebugger(session)) {
+    return;
+  }
+  if (session.isolate?.kind !== "worker") {
+    noticeStartedWaitingTarget();
+    return;
+  }
+  // The notice about the main isolate covers the workers started with it.
+  const mainStartedHere = group.list()
+    .some((candidate) => candidate.isolate?.kind !== "worker" && candidate.debuggerState.startedFromWait === true);
+  if (!mainStartedHere) {
+    noticeStartedWaitingWorker(session.isolate.workerId);
   }
 }
 

@@ -10,7 +10,7 @@ import type { CheckBreakpointCommandOptions } from "../commandTypes.js";
 import { writeJson } from "../output.js";
 import { withTerminationSignal } from "../signals.js";
 import { resolveTargetWithCurrentCfTarget, withSessions } from "../target.js";
-import { parseRemoteRootOption } from "../warnings.js";
+import { parseRemoteRootOption, warnOnWaitingTarget } from "../warnings.js";
 
 interface ScriptBreakpointCheck {
   readonly isolate: InspectorIsolate;
@@ -41,6 +41,7 @@ export async function handleCheckBreakpoint(
   const result = await withTerminationSignal(async (signal) => await withSessions(
     target,
     async (group): Promise<BreakpointCheckResult> => {
+      warnOnWaitingTarget(group.list());
       const checks = (await Promise.all(group.list().map(async (session) =>
         await checkSession(session, matcher, location.line))))
         .flat();

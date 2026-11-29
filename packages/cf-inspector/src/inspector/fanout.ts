@@ -33,6 +33,8 @@ interface SessionRecord {
   readonly removals: Map<string, Promise<void>>;
   readonly cleared: Set<string>;
   setup: Promise<void>;
+  /** Set once the session's setup succeeded. */
+  armed: boolean;
 }
 
 export interface IsolatePause {
@@ -57,6 +59,12 @@ export class BreakpointFanout {
   private pendingSetupError: Error | undefined;
   private preserveReadinessErrors = false;
   private disarmed = false;
+  private endedWhileArmingCount = 0;
+
+  /** How many workers ended before their breakpoints were set, as on a pool that recycles its workers. */
+  public get endedWhileArming(): number {
+    return this.endedWhileArmingCount;
+  }
 
   public constructor(
     group: InspectorSessionGroup,
@@ -78,11 +86,13 @@ export class BreakpointFanout {
         removals: new Map(),
         cleared: new Set(),
         setup: Promise.resolve(),
+        armed: false,
       };
       this.records.set(session, record);
       record.setup = setupSession(session, (handle) => {
         this.trackHandle(session, handle);
       }).then((result) => {
+        record.armed = true;
         for (const handle of result.handles) {
           this.trackHandle(session, handle);
         }
@@ -99,6 +109,7 @@ export class BreakpointFanout {
           throw error;
         }
         // Node reports it detached right after; nothing waits for it meanwhile.
+        this.endedWhileArmingCount += 1;
         this.records.delete(session);
         this.activeRace?.remove(session);
       });
@@ -111,6 +122,10 @@ export class BreakpointFanout {
       this.activeRace?.add(record);
     });
     this.detachRemoved = group.onSessionRemoved((session) => {
+      const record = this.records.get(session);
+      if (record?.armed === false) {
+        this.endedWhileArmingCount += 1;
+      }
       this.records.delete(session);
       this.activeRace?.remove(session);
     });

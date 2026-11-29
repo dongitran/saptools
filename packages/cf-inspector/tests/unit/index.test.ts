@@ -9,6 +9,7 @@ import {
   LOGPOINT_HIT_COUNTERS,
   captureException,
   captureSnapshot,
+  CdpClient,
   CfInspectorError,
   clearHitCounters,
   connectInspector,
@@ -40,7 +41,7 @@ import {
   waitForPause,
   walkStack,
 } from "../../src/index.js";
-import type { CdpClient, CdpSendOptions } from "../../src/index.js";
+import type { CdpSendOptions } from "../../src/index.js";
 
 describe("public package API", () => {
   it("keeps the documented function exports available", () => {
@@ -90,6 +91,11 @@ describe("public package API", () => {
     const options: CdpSendOptions = { progressEvents: ["Debugger.scriptParsed"] };
     const send = (client: CdpClient): Promise<unknown> => client.send("Debugger.enable", {}, options);
     expect(send).toEqual(expect.any(Function));
+  });
+
+  it("exports the client class at runtime, as its bundled type declaration says", () => {
+    expect(CdpClient).toEqual(expect.any(Function));
+    expect(Object.getOwnPropertyNames(CdpClient)).toContain("connect");
   });
 
   it("keeps the package error type constructible", () => {

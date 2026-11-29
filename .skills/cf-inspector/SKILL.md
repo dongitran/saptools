@@ -42,7 +42,27 @@ the main isolate and all current or newly-spawned NodeWorkers. Do not iterate
 worker indexes. Read the `isolate` field in results to learn which worker ran
 the code. Use `--worker-id <id>` to pin one live worker, `--main-only` to ignore
 workers, or the legacy `--worker <index>` only when positional selection is
-specifically required.
+specifically required. `--target <index>` only picks the raw inspector target;
+its main isolate and workers are still all attached.
+
+A target started with `node --inspect-brk` or `--inspect-wait` waits for a
+debugger before it runs, and so does every worker it starts. `snapshot`,
+`watch`, `exception`, and `log` let each isolate run once it is armed and say
+so, also when an earlier command started the process; a worker started while no
+command is attached waits for the next one. `list-scripts`, `check-breakpoint`,
+and `eval` leave the target waiting and note that it has loaded only its first
+scripts.
+
+Node can abort a process whose worker threads end within moments of a debugger
+setting them up. When 10 workers that started while the command was attached end
+within 10 s, each while being set up or within 250 ms of it, cf-inspector stops
+setting up new ones and warns `workers that start from now on are not
+debugged`; workers that live longer, or that were running when it connected,
+never count.
+On such an app, prefer `--main-only` (or `--worker-id` for one long-lived
+worker), and do not run command after command against it: every connection
+sets its workers up again. A hit whose worker ends while it is captured,
+including one the app terminates while it is paused, is skipped with a notice.
 
 When an external request or job must run only after debugger setup, pass
 `--ready-event` to `snapshot`, `watch`, `exception`, or `log`. Scan stderr
@@ -73,7 +93,9 @@ cf-inspector snapshot --port 9229 \
   --timeout 30
 ```
 
-Use `watch` when every hit matters. It pauses briefly per hit, captures expressions, resumes, streams JSON Lines on stdout, and writes a summary trailer to stderr.
+Use `watch` when every hit matters. It pauses briefly per hit, captures expressions, resumes, streams JSON Lines on stdout, and writes a summary trailer to stderr. It runs until `--duration`, `--max-events`, or a signal; its `--timeout` does not end it.
+
+On a line hit hundreds of times a second, keep `watch --condition` with `--capture` to a few minutes: from about 3 minutes on, the app pauses at each full garbage collection, longer each time (about 1 s after 8 minutes, 5 s after 14), until the command detaches. This is V8 behavior with conditions compiled on every hit and side-effect-checked captures.
 
 ```bash
 cf-inspector watch --port 9229 \
@@ -84,7 +106,7 @@ cf-inspector watch --port 9229 \
   --max-events 50
 ```
 
-Use `log` for low-impact observation. It creates a non-pausing logpoint from a conditional breakpoint expression that reports each hit through a CDP binding (`Runtime.addBinding`), so nothing is written to the app's own stdout or log stream. It streams JSON Lines and never pauses the inspectee: while it is attached, V8 also skips `debugger` statements and exceptions. `--expr` and `--condition` see the frame's `this`, `arguments`, and locals, and each must be a single expression (no trailing `;`). Each event carries `value` (a string exactly as returned, or the JSON text of another value) and `type` (`typeof`); values longer than `--max-value-length` are cut inside the inspectee and marked `truncated` with their `originalLength`.
+Use `log` when the app must not pause. It is not free: V8 compiles the logpoint condition on every hit, which costs the app about 0.3 ms per hit, or 0.2 ms when `--condition` is false, so on a line hit thousands of times a second keep `--duration` short. It creates a non-pausing logpoint from a conditional breakpoint expression that reports each hit through a CDP binding (`Runtime.addBinding`), so nothing is written to the app's own stdout or log stream. It streams JSON Lines and never pauses the inspectee: while it is attached, V8 also skips `debugger` statements and exceptions. `--expr` and `--condition` see the frame's `this`, `arguments`, and locals, and each must be a single expression (no trailing `;`). Each event carries `value` (a string exactly as returned, or the JSON text of another value) and `type` (`typeof`); values longer than `--max-value-length` are cut inside the inspectee and marked `truncated` with their `originalLength`.
 
 ```bash
 cf-inspector log --port 9229 \
@@ -104,7 +126,7 @@ cf-inspector exception --port 9229 \
   --timeout 30
 ```
 
-Use `eval` for global runtime state, not paused-frame locals.
+Use `eval` for global runtime state, not paused-frame locals. A promise the expression returns is awaited and a rejection exits non-zero; a target that another debugger holds paused answers only once it resumes (after 5 s `eval` says why it waits).
 
 ```bash
 cf-inspector eval --port 9229 --expr 'process.uptime()'
@@ -215,7 +237,7 @@ Use `--remote-root` when local source paths need anchoring to remote V8 script U
 --remote-root '/^\/home\/vcap\/app$/'
 ```
 
-The path mapper folds TypeScript and JavaScript runtime extensions, so a local `dist/foo.js` can match inspector URLs ending in `.js`, `.mjs`, or other loaded runtime extensions.
+The path mapper folds extensions within their language, so a local `dist/foo.js` matches inspector URLs ending in `.js`, `.mjs`, or `.cjs`, and `src/foo.ts` matches `.ts`, `.mts`, or `.cts`. A `.ts` breakpoint never binds to the compiled `.js`, whose lines differ; target the compiled `.js` path and line instead.
 
 When a breakpoint does not bind:
 
@@ -255,7 +277,7 @@ Use `--stack-depth <n>` and `--stack-captures <expr,...>` for call stack questio
 
 Use `--condition <expr>` to gate `snapshot`, `watch`, or `log`. The expression runs in the paused frame or inspectee context. Invalid syntax should fail fast with `INVALID_EXPRESSION`.
 
-Use `--hit-count <n>` to skip early hits. It composes with `--condition` through logical AND. Counts start from zero on every run and are removed from the inspectee when the command ends. With `--hit-count`, `--condition` must be a single expression (no trailing `;`).
+Use `--hit-count <n>` to skip early hits. It composes with `--condition` through logical AND. Counts start from zero on every run and are removed from the inspectee when the command ends. Each isolate counts its own hits: across workers, `--hit-count 80` fires in the first isolate that runs the line 80 times, not after 80 hits in total. With `--hit-count`, `--condition` must be a single expression (no trailing `;`).
 
 ```bash
 cf-inspector snapshot --port 9229 \

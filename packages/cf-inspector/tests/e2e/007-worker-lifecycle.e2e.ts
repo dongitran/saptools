@@ -41,6 +41,7 @@ test("a worker that ends on its own does not end fan-out commands", async () => 
   ], 30_000));
   expect(waited.stderr).not.toContain("INSPECTOR_CONNECTION_FAILED");
   expect(waited.stderr).toContain("BREAKPOINT_NOT_HIT");
+  expect(waited.stderr).toContain("in any isolate after 6000ms");
 });
 
 test("watch ends with a trailer when the target exits while nothing is paused", async () => {

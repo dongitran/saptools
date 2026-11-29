@@ -73,7 +73,18 @@ export function parseRemoteRoot(value: string | undefined): RemoteRootSetting {
   if (slashRegex !== undefined) {
     return toRegex(slashRegex.pattern, slashRegex.flags);
   }
-  return { kind: "literal", value: stripTrailingSlash(trimmed) };
+  return { kind: "literal", value: stripTrailingSlash(literalRootPath(trimmed)) };
+}
+
+const FILE_URL_PREFIX = /^file:\/\//i;
+
+/**
+ * A literal root as the path in a script's file URL: `file:///home/vcap/app`
+ * names the same root as `/home/vcap/app`, and that path starts at `/`.
+ */
+function literalRootPath(value: string): string {
+  const path = value.replace(FILE_URL_PREFIX, "");
+  return path.startsWith("/") ? path : `/${path}`;
 }
 
 /**
@@ -188,13 +199,56 @@ function stripTrailingSlash(value: string): string {
   return value;
 }
 
+/**
+ * Readies a regex root to sit between `file://` and the file: each top-level
+ * alternative loses its anchors, which would stand mid-pattern there, and a
+ * trailing slash, written `/` or `\/`, since the separator follows anyway; a
+ * lone `/`, the root directory, is left empty.
+ */
 function normalizeRegexRootPattern(pattern: string): string {
-  const withoutStartAnchor = pattern.startsWith("^") ? pattern.slice(1) : pattern;
-  const withoutEndAnchor =
-    withoutStartAnchor.endsWith("$") && !isEscaped(withoutStartAnchor, withoutStartAnchor.length - 1)
-      ? withoutStartAnchor.slice(0, -1)
-      : withoutStartAnchor;
-  return stripTrailingSlash(withoutEndAnchor);
+  return splitAlternatives(pattern).map((alternative) => {
+    const withoutStartAnchor = alternative.startsWith("^") ? alternative.slice(1) : alternative;
+    const withoutEndAnchor =
+      withoutStartAnchor.endsWith("$") && !isEscaped(withoutStartAnchor, withoutStartAnchor.length - 1)
+        ? withoutStartAnchor.slice(0, -1)
+        : withoutStartAnchor;
+    return stripTrailingRegexSlash(withoutEndAnchor);
+  }).join("|");
+}
+
+/** The top-level alternatives of a regex: split at each `|` outside groups and classes. */
+function splitAlternatives(pattern: string): readonly string[] {
+  const alternatives: string[] = [];
+  let depth = 0;
+  let inClass = false;
+  let start = 0;
+  for (let i = 0; i < pattern.length; i++) {
+    const char = pattern[i];
+    if (char === "\\") {
+      i++;
+    } else if (inClass) {
+      inClass = char !== "]";
+    } else if (char === "[") {
+      inClass = true;
+    } else if (char === "(") {
+      depth++;
+    } else if (char === ")") {
+      depth--;
+    } else if (char === "|" && depth === 0) {
+      alternatives.push(pattern.slice(start, i));
+      start = i + 1;
+    }
+  }
+  alternatives.push(pattern.slice(start));
+  return alternatives;
+}
+
+/** Drops a trailing slash of a regex, written `/` or `\/`; stripping only the `/` of `\/` would leave a lone `\`. */
+function stripTrailingRegexSlash(value: string): string {
+  if (!value.endsWith("/")) {
+    return value;
+  }
+  return isEscaped(value, value.length - 1) ? value.slice(0, -2) : value.slice(0, -1);
 }
 
 function buildFileUrlRegex(embeddedRoot: string, tail: string, separator: "" | "/"): string {
@@ -210,6 +264,46 @@ function escapeRegExp(value: string): string {
 }
 
 /**
+ * Characters Node percent-encodes in the file URL of a script, besides
+ * controls and non-ASCII ones: `[`, `]`, `^`, `|`, and `~` in that of an ES
+ * module, and `^` in that of a CommonJS module on Node 24.
+ */
+const URL_ENCODED_CHARS: ReadonlySet<string> = new Set([
+  " ", "\"", "#", "%", "<", ">", "?", "`", "{", "}", "\\", "[", "]", "^", "|", "~",
+]);
+
+/**
+ * A pattern for a path as it appears in a script URL. Node percent-encodes
+ * spaces, non-ASCII letters, `#`, `%`, and a few other characters in the file
+ * URL of a script, while a script compiled from a plain path keeps them, so
+ * such a character matches either way.
+ */
+function urlPathPattern(path: string): string {
+  let pattern = "";
+  for (const char of path) {
+    const code = char.codePointAt(0) ?? 0;
+    const escaped = escapeRegExp(char);
+    const encoded = code < 0x20 || code > 0x7e || URL_ENCODED_CHARS.has(char) ? percentEncoded(char) : undefined;
+    pattern += encoded === undefined ? escaped : `(?:${escaped}|${encoded})`;
+  }
+  return pattern;
+}
+
+function percentEncoded(char: string): string | undefined {
+  const code = char.codePointAt(0) ?? 0;
+  if (code < 0x80) {
+    // encodeURIComponent keeps some of these, such as `~`.
+    return `%${code.toString(16).toUpperCase().padStart(2, "0")}`;
+  }
+  try {
+    return encodeURIComponent(char);
+  } catch {
+    // A lone surrogate has no UTF-8 form, so no URL holds it encoded.
+    return undefined;
+  }
+}
+
+/**
  * Drops a leading "./", "../", or slash, so the path matches as a suffix of
  * the script URL. A dot that starts a name, as in ".next/server", is kept.
  */
@@ -217,15 +311,25 @@ function normalizeRelative(file: string): string {
   return file.replaceAll("\\", "/").replace(/^(?:\.{1,2}\/|\/)+/, "");
 }
 
-function dropExtension(file: string): { stem: string; matchedExt: boolean } {
+/**
+ * Drops the extension and says which extensions the file stands for: the
+ * TypeScript ones for a `.ts`, `.mts`, or `.cts` file, the JavaScript ones for
+ * the others. A `.ts` file never stands for the `.js` compiled from it: V8 lists
+ * the compiled `.js` alone, with other line numbers, and reports a `.ts` URL
+ * only for TypeScript that Node runs itself, with the lines of the source
+ * under type stripping, though a transform or loader can shift them.
+ */
+function dropExtension(file: string): { stem: string; extensions: string } {
   const match = TS_JS_EXT_PATTERN.exec(file);
   if (!match) {
-    return { stem: file, matchedExt: false };
+    return { stem: file, extensions: OPTIONAL_EXT_GROUP };
   }
-  return { stem: file.slice(0, match.index), matchedExt: true };
+  const typeScript = /^\.[mc]?ts$/i.test(match[0]);
+  return { stem: file.slice(0, match.index), extensions: typeScript ? TS_EXT_GROUP : JS_EXT_GROUP };
 }
 
-const EXT_GROUP = String.raw`\.(?:ts|js|mts|mjs|cts|cjs)`;
+const TS_EXT_GROUP = String.raw`\.(?:ts|mts|cts)`;
+const JS_EXT_GROUP = String.raw`\.(?:js|mjs|cjs)`;
 const OPTIONAL_EXT_GROUP = String.raw`(?:\.(?:ts|js|mts|mjs|cts|cjs))?`;
 
 export interface BuildUrlRegexInput {
@@ -235,9 +339,8 @@ export interface BuildUrlRegexInput {
 
 export function buildBreakpointUrlRegex(input: BuildUrlRegexInput): string {
   const normalized = normalizeRelative(input.file);
-  const { stem, matchedExt } = dropExtension(normalized);
-  const escapedStem = escapeRegExp(stem);
-  const tail = matchedExt ? `${escapedStem}${EXT_GROUP}` : `${escapedStem}${OPTIONAL_EXT_GROUP}`;
+  const { stem, extensions } = dropExtension(normalized);
+  const tail = `${urlPathPattern(stem)}${extensions}`;
 
   switch (input.remoteRoot.kind) {
     case "none": {
@@ -245,7 +348,7 @@ export function buildBreakpointUrlRegex(input: BuildUrlRegexInput): string {
     }
     case "literal": {
       const root = input.remoteRoot.value;
-      return buildFileUrlRegex(escapeRegExp(root), tail, rootSeparator(root));
+      return buildFileUrlRegex(urlPathPattern(root), tail, rootSeparator(root));
     }
     case "regex": {
       const root = normalizeRegexRootPattern(input.remoteRoot.pattern);
@@ -253,7 +356,27 @@ export function buildBreakpointUrlRegex(input: BuildUrlRegexInput): string {
       // user's regex (e.g. `regex:a|b`) does not bind to the surrounding
       // `^file://` / tail. Without this, the engine would parse the result as
       // `(^file://a)|(b/.../src/...$)`.
-      return buildFileUrlRegex(`(?:${root})`, tail, rootSeparator(root));
+      return buildFileUrlRegex(`(?:${root})`, tail, "/");
     }
   }
+}
+
+/**
+ * Drops each location that names the same breakpoint as an earlier one. V8
+ * refuses a second breakpoint on the same URL pattern and line, so `./a.js:8`
+ * after `a.js:8` would fail the whole command.
+ */
+export function uniqueBreakpointLocations(
+  locations: readonly BreakpointLocation[],
+  remoteRoot: RemoteRootSetting,
+): readonly BreakpointLocation[] {
+  const seen = new Set<string>();
+  return locations.filter((location) => {
+    const key = `${location.line.toString()} ${buildBreakpointUrlRegex({ file: location.file, remoteRoot })}`;
+    if (seen.has(key)) {
+      return false;
+    }
+    seen.add(key);
+    return true;
+  });
 }

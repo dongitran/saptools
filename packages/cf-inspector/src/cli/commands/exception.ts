@@ -20,7 +20,13 @@ import { DEFAULT_EXCEPTION_TIMEOUT_SEC } from "../commandTypes.js";
 import type { ExceptionCommandOptions, Target } from "../commandTypes.js";
 import { writeArmedEvent, writeHumanSnapshot, writeJson } from "../output.js";
 import { withTerminationSignal } from "../signals.js";
-import { parsePositiveInt, resolveTargetWithCurrentCfTarget, withSessions } from "../target.js";
+import {
+  parsePositiveInt,
+  parseSeconds,
+  resolveTargetWithCurrentCfTarget,
+  startTargetIfWaiting,
+  withSessions,
+} from "../target.js";
 import {
   parseRemoteRootOption,
   pauseEndedAt,
@@ -67,7 +73,7 @@ function prepareExceptionCommand(opts: ExceptionCommandOptions, target: Target):
       `--type must be one of ${VALID_PAUSE_TYPES.join(", ")} (received "${stateRaw}")`,
     );
   }
-  const timeoutSec = parsePositiveInt(opts.timeout, "--timeout") ?? DEFAULT_EXCEPTION_TIMEOUT_SEC;
+  const timeoutSec = parseSeconds(opts.timeout, "--timeout") ?? DEFAULT_EXCEPTION_TIMEOUT_SEC;
   const maxValueLength = parsePositiveInt(opts.maxValueLength, "--max-value-length")
     ?? DEFAULT_MAX_VALUE_LENGTH;
   const stackDepth = parsePositiveInt(opts.stackDepth, "--stack-depth");
@@ -92,6 +98,7 @@ async function runExceptionCommand(
   return await withSessions(command.target, async (group): Promise<SnapshotResult> => {
     const fanout = new BreakpointFanout(group, async (session) => {
       await setPauseOnExceptions(session, command.state);
+      await startTargetIfWaiting(session, group);
       return { handles: [] };
     }, ["exception", "promiseRejection"]);
     const disarm = pauseOnExceptionsDisarmer(group);

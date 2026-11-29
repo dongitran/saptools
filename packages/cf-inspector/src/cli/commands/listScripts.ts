@@ -14,7 +14,7 @@ import type {
 import { writeJson } from "../output.js";
 import { isAbortedBy, withTerminationSignal } from "../signals.js";
 import { openTarget, resolveTargetWithCurrentCfTarget, withSessions } from "../target.js";
-import { warnOnImplicitInspectorSelection } from "../warnings.js";
+import { warnOnImplicitInspectorSelection, warnOnWaitingTarget } from "../warnings.js";
 
 type ScriptUrlFilter = (url: string) => boolean;
 type FilterToken = string | { readonly kind: "wildcard"; readonly minChars: 0 | 1 };
@@ -31,6 +31,7 @@ export async function handleListScripts(opts: ListScriptsCommandOptions): Promis
         ? {}
         : { workerTargets: sessions[0].workerTargets }),
     });
+    warnOnWaitingTarget(sessions);
     return Promise.resolve(collectListedScripts(sessions));
   }, undefined, signal)))
     .filter((script) => filter === undefined || filter(script.url));
@@ -49,19 +50,8 @@ export function warnOnListScriptsSelection(
   target: Target,
   selection: Pick<InspectorSession, "targetCount" | "targetIndex" | "workerTargets">,
 ): void {
-  const autoAttach = target.targetIndex === undefined &&
-    target.workerIndex === undefined &&
-    target.workerId === undefined &&
-    target.mainOnly !== true;
-  const isolateWasExplicit = autoAttach ||
-    target.workerIndex !== undefined ||
-    target.workerId !== undefined ||
-    target.mainOnly === true;
-  warnOnImplicitInspectorSelection(
-    selection,
-    target.targetIndex !== undefined,
-    isolateWasExplicit,
-  );
+  // Every isolate is listed unless one was selected, so no worker advice is due.
+  warnOnImplicitInspectorSelection(selection, target.targetIndex !== undefined, true);
 }
 
 /**

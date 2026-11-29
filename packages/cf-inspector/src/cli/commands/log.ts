@@ -9,11 +9,17 @@ import { streamLogpoint } from "../../logpoint/stream.js";
 import { parseBreakpointSpec } from "../../pathMapper.js";
 import { DEFAULT_STREAM_MAX_VALUE_LENGTH } from "../../snapshot/values.js";
 import { CfInspectorError } from "../../types.js";
-import type { RemoteRootSetting } from "../../types.js";
+import type { BreakpointHandle, RemoteRootSetting } from "../../types.js";
 import type { LogCommandOptions, Target } from "../commandTypes.js";
 import { writeArmedEvent, writeLogEvent } from "../output.js";
 import { isAbortedBy, stoppedByClosedOutput, withTerminationSignal } from "../signals.js";
-import { parsePositiveInt, resolveTargetWithCurrentCfTarget, withSessions } from "../target.js";
+import {
+  parsePositiveInt,
+  parseSeconds,
+  resolveTargetWithCurrentCfTarget,
+  startTargetIfWaiting,
+  withSessions,
+} from "../target.js";
 import {
   InitialArmingWarnings,
   parseRemoteRootOption,
@@ -37,7 +43,7 @@ type PreparedLog = Omit<LogGroupOptions, "signal">;
 function prepareLog(opts: LogCommandOptions): PreparedLog {
   const location = parseBreakpointSpec(opts.at);
   const remoteRoot = parseRemoteRootOption(opts.remoteRoot);
-  const durationSec = parsePositiveInt(opts.duration, "--duration");
+  const durationSec = parseSeconds(opts.duration, "--duration");
   const maxEvents = parsePositiveInt(opts.maxEvents, "--max-events");
   const hitCount = parsePositiveInt(opts.hitCount, "--hit-count");
   const maxValueLength = parsePositiveInt(opts.maxValueLength, "--max-value-length")
@@ -132,13 +138,18 @@ async function runLogGroup(
 ): Promise<LogGroupResult> {
   const controller = new AbortController();
   const tasks = new Set<Promise<LogpointStreamResult>>();
+  // Sessions are held only while their logpoint runs: on a pool that
+  // recycles its workers, ended workers would otherwise pile up.
+  const runningSessions = new Set<InspectorSession>();
   const removedSessions = new Set<InspectorSession>();
-  const results: LogpointStreamResult[] = [];
+  // One handle per location is enough for the warning about a bound location
+  // that was never hit; a bound one is kept over an unbound one.
+  const handles = new Map<string, BreakpointHandle>();
   const pendingArming = new Set<InspectorSession>();
   const resolvedLocations = new Map<InspectorSession, number>();
   // A file is often loaded by one isolate only, so a location counts as
   // unbound only if no isolate attached at start bound it.
-  const unboundWarnings = new InitialArmingWarnings();
+  const unboundWarnings = new InitialArmingWarnings(group);
   let fatalError: unknown;
   let emitted = 0;
   let reason: LogGroupResult["stoppedReason"] = "signal";
@@ -202,10 +213,16 @@ async function runLogGroup(
   const isGone = (session: InspectorSession): boolean =>
     removedSessions.has(session) || endedOnItsOwn(session, group);
   const forgetSession = (session: InspectorSession): void => {
-    unboundWarnings.settle(session);
+    unboundWarnings.settleEnded(session);
     pendingArming.delete(session);
     resolvedLocations.delete(session);
     emitReadyEventIfArmed();
+  };
+  const keepHandle = (handle: BreakpointHandle): void => {
+    const location = `${handle.file}:${handle.line.toString()}`;
+    if (!handles.has(location) || handle.resolvedLocations.length > 0) {
+      handles.set(location, handle);
+    }
   };
   const startSession = (session: InspectorSession): void => {
     if (controller.signal.aborted) {
@@ -215,6 +232,7 @@ async function runLogGroup(
     if (!readyEventEmitted) {
       pendingArming.add(session);
     }
+    runningSessions.add(session);
     const task = (async (): Promise<LogpointStreamResult> => {
       // Validate the text exactly as it is embedded in the logpoint condition:
       // it must be one expression, or every hit would fail silently.
@@ -246,6 +264,10 @@ async function runLogGroup(
           }
         },
         onBreakpointSet: (handle) => {
+          // Started first, so the unbound warning knows the target had not run yet.
+          startTargetIfWaiting(session, group).catch(() => {
+            // The connection closed; the stream ends on that.
+          });
           unboundWarnings.settle(session, handle);
           if (!readyEventEmitted) {
             resolvedLocations.set(session, handle.resolvedLocations.length);
@@ -258,7 +280,7 @@ async function runLogGroup(
     tasks.add(task);
     void task.then(
       (result) => {
-        results.push(result);
+        keepHandle(result.handle);
         if (result.stoppedReason === "transport-closed" && !isGone(session)) {
           finish("transport-closed");
         }
@@ -277,6 +299,8 @@ async function runLogGroup(
       },
     ).finally(() => {
       tasks.delete(task);
+      runningSessions.delete(session);
+      removedSessions.delete(session);
     });
   };
   const detach = group.onSession(startSession);
@@ -284,7 +308,9 @@ async function runLogGroup(
   unboundWarnings.completeRegistration();
   emitReadyEventIfArmed();
   const detachRemoved = group.onSessionRemoved((session) => {
-    removedSessions.add(session);
+    if (runningSessions.has(session)) {
+      removedSessions.add(session);
+    }
     forgetSession(session);
   });
   try {
@@ -300,7 +326,7 @@ async function runLogGroup(
     options.signal.removeEventListener("abort", onSignal);
   }
   if (emitted === 0 && isZeroHitStop(reason)) {
-    warnOnBoundBreakpointWithoutHit(results.map((result) => result.handle));
+    warnOnBoundBreakpointWithoutHit([...handles.values()]);
   }
   if (fatalError !== undefined) {
     throw fatalError instanceof Error ? fatalError : new Error("Unknown logpoint fan-out failure");

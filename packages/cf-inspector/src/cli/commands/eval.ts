@@ -7,7 +7,10 @@ import type { EvalCommandOptions } from "../commandTypes.js";
 import { writeJson } from "../output.js";
 import { withTerminationSignal } from "../signals.js";
 import { resolveTargetWithCurrentCfTarget, withSession } from "../target.js";
-import { warnOnMutationRisk } from "../warnings.js";
+import { noticeSlowEvaluation, warnOnMutationRisk, warnOnWaitingTarget } from "../warnings.js";
+
+/** How long an evaluation may take before the CLI says why it waits. */
+const SLOW_EVALUATION_NOTICE_MS = 5_000;
 
 export async function handleEval(opts: EvalCommandOptions): Promise<void> {
   warnOnMutationRisk(opts.expr, "eval --expr");
@@ -16,6 +19,7 @@ export async function handleEval(opts: EvalCommandOptions): Promise<void> {
   // skipping them avoids streaming every loaded script and the console
   // history, and keeps a `debugger` statement from pausing the target.
   const result = await withTerminationSignal(async (signal) => await withSession(target, async (session) => {
+    warnOnWaitingTarget([session]);
     return await evaluateUntilAborted(session, opts.expr, signal);
   }, { enableDomains: false, signal }));
   if (opts.json) {
@@ -49,9 +53,11 @@ async function evaluateUntilAborted(
     ));
   };
   signal.addEventListener("abort", onAbort, { once: true });
+  const slow = setTimeout(noticeSlowEvaluation, SLOW_EVALUATION_NOTICE_MS);
   try {
     return await evaluateGlobal(session, expression);
   } finally {
+    clearTimeout(slow);
     signal.removeEventListener("abort", onAbort);
   }
 }

@@ -1,5 +1,69 @@
 # Changelog
 
+## 0.10.4
+
+### Fixed
+
+- Commands that attach to every isolate no longer risk aborting the debugged app when its workers recycle within moments. Node can abort a process whose workers end right after a debugger set them up, all the more once a logpoint added its binding to them: against a pool of workers living 5 to 30 ms, `log` from 0.10.3 made Node 22 abort within seconds, and runs of `watch`, `snapshot`, and `exception` did too after a while. Once 10 workers that started while the command was attached have ended within 10 seconds, each while being set up or within 250 ms of it, workers that start later are no longer set up, and a warning says so; the isolates already set up stay attached. Workers a pool keeps for longer never count, even many ending at once, and neither do the workers already running when the command connects. In the same setup, 55 runs of `log` in a row, and then 46 runs alternating `log` and `watch`, left the app running, while a pool of 300 to 900 ms workers stays fully debugged.
+- A worker that the app terminates with `worker.terminate()` while it is paused at a breakpoint no longer yields an event or a snapshot whose captures failed with "Execution was terminated". `watch` skips the hit with a notice and resumes the worker so that it can end; `snapshot` waits for the next hit, or, pinned to that worker, fails with "The worker was terminated while its hit was being captured"; if it times out after skipping hits, its error says how many. In the main isolate, where a `vm` timeout gives the same answer, the hit is kept.
+- Memory of the debugged app grows far less with a breakpoint condition or logpoint on a busy line. 0.10.3 let V8 keep 10 MB of compiled condition scripts, but that limit counts their source only, so a short condition still kept about 120 MB per isolate; now none is kept. On a line hit 1,800 times a second, the app levelled off at about 90 MB instead of 168 MB.
+- Ctrl+C while the WebSocket handshake hangs stops every command at once instead of after up to 5 s. `list-targets` no longer then prints a listing with a false warning.
+- `--remote-root`:
+  - a regex ending in an escaped slash, such as `/^\/srv\/app\/$/` or `regex:^/srv/app\/$`, binds instead of making an invalid regex (a bug since 0.3.3);
+  - each top-level alternative of a regex loses its anchors, so `regex:^/srv/app$|^/opt/app$` binds;
+  - a path with spaces, non-ASCII letters, `#`, `%`, `[`, `]`, `^`, `|`, or `~`, in `--bp` or in a literal root, matches the percent-encoded file URL Node gives the script;
+  - a regex root with `/`, the root directory, among its alternatives, such as `regex:^/$|^/srv$`, matches files there.
+- On a pool that recycles its workers, the warning that a breakpoint "did not bind to any loaded script" while workers were still hitting it is now a note: the workers that had loaded the file can all have ended while they were armed.
+- A command on `--host 127.1`, `0x7f.0.0.1`, `[::1]`, or another spelling of the loopback address no longer runs beside one on `127.0.0.1`: the target lock is the same.
+- A reader of stdout that stops reading, as `| sleep 600` does, no longer makes `log` and `watch` keep events in memory without bound: once 64 MiB wait unread, they stop as for a closed output, and the process ends a second later. After a signal, the process ends a second later even when output is still unread; it used to wait for the reader.
+- Logpoint values:
+  - a BigInt object is written as a BigInt, as text such as `"1n"`, instead of `{}`;
+  - a Proxy is asked for its prototype once instead of five times;
+  - objects of another realm whose prototypes differ from one to the next no longer each cost thrown errors: 20,000 such objects took 6.7 times as long as ordinary ones;
+  - an object nested more than 500 deep is cut there with `"[Too deep]"` instead of failing with "Maximum call stack size exceeded".
+- Captures: a boxed value, such as `new Number(3)` or `new String("ab")`, shows the primitive it holds instead of `"Number"` or an object keyed by index; a Promise with an added property shows `Promise`; `-0` inside a value shows as `"-0"`.
+- `eval` and `--setup-eval` wait for a promise the expression returns: `eval --expr 'Promise.resolve(42)'` prints 42, and a rejected promise is reported as an exception, with exit code 1. They used to print `Promise` and exit 0, while the rejection went unhandled in the app and ended it. In an isolate that is paused or waits for a debugger, where no promise can settle, the result comes back at once, unawaited, and a promise gets a rejection handler. `eval` says why it waits once an answer takes 5 s, as from a target that another debugger holds paused, and Ctrl+C stops a setup evaluation whose promise does not settle.
+- A target started with `node --inspect-brk` or `--inspect-wait` runs: `snapshot`, `watch`, `exception`, and `log` let it start once they are armed, with a notice, and resume the pause `--inspect-brk` makes on its first statement. They used to wait for a hit that could not come while the target stayed blocked. Every worker of such a process waits as well and is let run once it is armed, also by a later command. `list-scripts`, `check-breakpoint`, and `eval` leave the target waiting and say so.
+- A breakpoint on a `.ts`, `.mts`, or `.cts` file no longer binds to the JavaScript compiled from it, at the JavaScript line of that number: `snapshot`, `watch`, and `log` reported values from another line without a warning. TypeScript locations match only TypeScript URLs, which V8 reports for TypeScript that Node runs itself, and JavaScript locations only JavaScript ones.
+- `log` no longer keeps the session of every worker that ended. On a pool ending about 0.6 workers a second, its heap grew from 11 to 21 MB in 4 minutes; it now stays at 11 MB.
+- `--target <index>` picks the raw inspector target without turning off worker fan-out. Even `--target 0`, the default, made a command attach to the main isolate alone and warn that a breakpoint in a worker did not bind.
+- With more than 10 workers, commands no longer print `MaxListenersExceededWarning` three times.
+- `--timeout` and `--duration` above 2,147,483 seconds are rejected with `INVALID_ARGUMENT`: Node cannot hold such a timer and fired it at once, so the command ended right away.
+- The same `--bp` twice, or two spellings of one location such as `a.js:8` and `./a.js:8`, sets one breakpoint instead of failing with `CDP_REQUEST_FAILED`.
+- A literal `--remote-root` written as a file URL, such as `file:///home/vcap/app`, or without its leading slash now matches.
+- Library:
+  - `CdpClient` is exported at runtime: the type declarations already declared it as a value, so `import { CdpClient }` type-checked and then failed to load;
+  - `setBreakpoint` rejects a line below 1 with `INVALID_BREAKPOINT`;
+  - a port outside 1 to 65535 is rejected with `INVALID_ARGUMENT` instead of being retried until the timeout and failing with `ERR_INVALID_URL`;
+  - the `failure` of `startInspectorKeepalive` no longer becomes an unhandled rejection when nothing awaits it.
+
+### Added
+
+- `InspectorConnectOptions.onWorkerChurn`, called when `connectInspectorGroup` stops setting up workers that end too fast, and `InspectorSessionGroup.workersLeftAlone`, true from then on.
+- `CdpClientOptions.signal` and `CdpTransportFactoryOptions.signal`, which stop a connection while it is opened.
+- `runIfWaitingForDebugger(session)`, which lets an isolate that waits for a debugger run, and `DebuggerState.waitingForDebugger` and `startedFromWait`.
+- `runSetupEvals(session, expressions, signal)` takes an optional signal.
+
+### Documentation
+
+- `watch --timeout` sets how long each wait for a hit lasts; it does not end the watch, as the help said.
+- `log` costs the app about 0.33 ms per hit, and 0.19 ms while `--condition` is false, because V8 compiles the logpoint condition on every hit; it was called the low-impact option.
+- `--hit-count` is counted per isolate.
+- `--keep-paused` keeps the target paused after the command exits only while another debugger is attached.
+
+### Known limitations
+
+- Running command after command against an app whose workers recycle within moments still sets its workers up again on every connection, and can still make Node abort it. Use `--main-only` or `--worker-id` there.
+- A regex `--remote-root` must match the start of the path, slash included: `/tmp$/` matches nothing.
+- `eval --worker <index> --expr 'process.exit(0)'` reports "Cannot find context with specified id" rather than that the worker exited.
+- On a line hit hundreds of times a second, `watch --condition` with `--capture` running for minutes makes the app pause at each full garbage collection, longer each time: about 1 s after 8 minutes. The pauses end when the command detaches, and 0.10.3 behaves the same. Keep such a watch to a few minutes, or use `log`.
+- A `debugger;` statement in the app pauses it while cf-inspector is attached, and nothing resumes it: `snapshot` and `exception` wait until their timeout, and `watch` until it ends, without a warning. `log` skips such statements.
+- `waitForPause` does not return a pause that is still in progress once an earlier wait took its event.
+- `streamLogpoint` does not check its expression and condition, and `setBreakpoint` does not check its condition: a syntax error gives no hits. The CLI checks them first.
+- With `--main-only`, `--worker-id`, or `--worker`, the isolates of a process started with `--inspect-brk` or `--inspect-wait` that the command does not attach to keep waiting, and a worker such a process starts while no command is attached waits for the next one.
+- Code that `eval` or `--setup-eval` runs before such a process has started runs before Node has finished starting up: timers and other Node APIs can fail there or break the start.
+- `eval` against a target that another debugger holds paused answers only once the target resumes.
+
 ## 0.10.3
 
 ### Fixed

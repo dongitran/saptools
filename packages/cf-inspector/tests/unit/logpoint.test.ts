@@ -356,6 +356,31 @@ describe("buildLogpointCondition", () => {
     expect(payloadsOf(buildLogpointCondition(sentinel, overridden))[0]).toMatchObject({ v: "{\"n\":42,\"s\":\"x\",\"b\":false}" });
   });
 
+  it("writes a BigInt object as a BigInt", () => {
+    expect(payloadsOf(buildLogpointCondition(sentinel, "({ a: Object(1n), b: [Object(-5n)] })"))[0])
+      .toMatchObject({ v: "{\"a\":\"1n\",\"b\":[\"-5n\"]}" });
+  });
+
+  it("asks a Proxy for its prototype as seldom as it can", () => {
+    const counted = [
+      "(() => {",
+      "globalThis.__protoCalls = 0;",
+      "return new Proxy({ a: 1 }, { getPrototypeOf(target) { globalThis.__protoCalls += 1; return Object.getPrototypeOf(target); } });",
+      "})()",
+    ].join(" ");
+    const evaluation = evaluateInFrame(`${buildLogpointCondition(sentinel, counted)} || globalThis.__protoCalls`);
+    expect(JSON.parse(evaluation.payloads[0] ?? "{}")).toMatchObject({ v: "{\"a\":1}" });
+    // Five before: four instanceof checks and one more look.
+    expect(evaluation.results[0]).toBeLessThanOrEqual(2);
+  });
+
+  it("stops at a depth no real value reaches instead of overflowing the stack", () => {
+    const deep = "(() => { let o = {}; for (let i = 0; i < 3000; i += 1) { o = { o }; } return o; })()";
+    const [event] = payloadsOf(buildLogpointCondition(sentinel, deep, { maxValueLength: 1_000_000 }));
+    expect(event).not.toHaveProperty("e");
+    expect(String(event?.["v"])).toContain("\"[Too deep]\"");
+  });
+
   it("writes objects of another realm about as fast as those of the frame's", () => {
     const condition = buildLogpointCondition(sentinel, "rows", { maxValueLength: 131_072 });
     const fastest = (globals: Record<string, unknown>, setup: string): number => {
@@ -373,6 +398,12 @@ describe("buildLogpointCondition", () => {
     // Telling them from Number, String, or Boolean objects took three thrown
     // errors per object of another realm: about 28 times as long.
     expect(foreign / own).toBeLessThan(5);
+    // Each with a prototype of its own, which the cache per prototype cannot help.
+    const ownShapes = fastest({}, "var rows = Array.from({ length: 20000 }, (_, id) => Object.assign(Object.create({ id }), { id }))");
+    const foreignShapes = fastest({
+      rows: Array.from({ length: 20_000 }, (_, id) => Object.assign(Object.create({ id }) as object, { id })),
+    }, "void 0");
+    expect(foreignShapes / ownShapes).toBeLessThan(5);
   });
 
   it("keeps reporting when the frame has a local named globalThis", () => {

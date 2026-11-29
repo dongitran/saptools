@@ -14,8 +14,8 @@ import {
 import type { SessionBreakpointOutcome } from "../../inspector/index.js";
 import type { InspectorSession, InspectorSessionGroup } from "../../inspector/types.js";
 import { endedOnItsOwn } from "../../inspector/workerEnd.js";
-import { parseBreakpointSpec } from "../../pathMapper.js";
-import { captureSnapshot } from "../../snapshot/capture.js";
+import { parseBreakpointSpec, uniqueBreakpointLocations } from "../../pathMapper.js";
+import { captureSnapshot, workerTerminated } from "../../snapshot/capture.js";
 import { DEFAULT_STREAM_MAX_VALUE_LENGTH } from "../../snapshot/values.js";
 import { CfInspectorError } from "../../types.js";
 import type { BreakpointHandle, BreakpointLocation, RemoteRootSetting, WatchEvent } from "../../types.js";
@@ -24,12 +24,20 @@ import { DEFAULT_BREAKPOINT_TIMEOUT_SEC } from "../commandTypes.js";
 import type { Target, WatchCommandOptions } from "../commandTypes.js";
 import { writeArmedEvent, writeJson, writeWatchEvent } from "../output.js";
 import { isAbortedBy, stoppedByClosedOutput, withTerminationSignal } from "../signals.js";
-import { parsePositiveInt, resolveTargetWithCurrentCfTarget, withSessions } from "../target.js";
+import {
+  parsePositiveInt,
+  parseSeconds,
+  resolveTargetWithCurrentCfTarget,
+  startTargetIfWaiting,
+  withSessions,
+} from "../target.js";
 import {
   enforceNativeConditionMutationPolicy,
   parseRemoteRootOption,
+  startedWaitingTarget,
   warnOnBoundBreakpointWithoutHit,
   warnOnCaptureMutationRisk,
+  warnOnEndedWorkerHit,
   warnOnMutationRisk,
   warnOnUnboundBreakpoints,
 } from "../warnings.js";
@@ -151,7 +159,7 @@ async function runWatchGroup(
 ): Promise<WatchLoopResult> {
   const fanout = new BreakpointFanout(group, async (session, trackHandle) => {
     if (command.setupEvals.length > 0) {
-      await runSetupEvals(session, command.setupEvals);
+      await runSetupEvals(session, command.setupEvals, signal);
     }
     if (command.condition !== undefined) {
       await validateExpression(session, breakpointConditionSource(command.condition, command.hitCount));
@@ -167,13 +175,18 @@ async function runWatchGroup(
         trackHandle(handle);
         return handle;
       })));
+    await startTargetIfWaiting(session, group);
     return { handles };
   });
   let emitted = 0;
   let stoppedReason: WatchStopReason = "signal";
   const deadline = computeDeadline(command.durationMs);
   const warnOnUnboundAcrossIsolates = (outcomes: readonly SessionBreakpointOutcome[]): void => {
-    warnOnUnboundBreakpoints(outcomes.flatMap((outcome) => outcome.setup.handles));
+    warnOnUnboundBreakpoints(outcomes.flatMap((outcome) => outcome.setup.handles), {
+      endedIsolates: fanout.endedWhileArming + (group.workersEndedWhileAttaching ?? 0),
+      targetJustStarted: startedWaitingTarget(outcomes.map((outcome) => outcome.session)),
+      workersLeftAlone: group.workersLeftAlone === true,
+    });
   };
   try {
     await fanout.ready(opts.readyEvent === true
@@ -232,6 +245,12 @@ async function runWatchGroup(
         throw error;
       }
       const event = await captureWatchEvent(hit.session, command, hit.pause, emitted + 1, opts);
+      if (workerTerminated(hit.session, event)) {
+        // It ends once resumed; its captures were refused.
+        warnOnEndedWorkerHit(hit.session);
+        await resumeOrConfirmRunning(hit.session);
+        continue;
+      }
       if (endedOnItsOwn(hit.session, group)) {
         // Its captures failed part way, and there is nothing left to resume.
         warnOnEndedWorkerHit(hit.session);
@@ -278,8 +297,8 @@ function prepareWatchCommand(opts: WatchCommandOptions, target: Target): Prepare
       "At least one --bp <file:line> is required.",
     );
   }
-  const perHitTimeoutSec = parsePositiveInt(opts.timeout, "--timeout") ?? DEFAULT_BREAKPOINT_TIMEOUT_SEC;
-  const durationSec = parsePositiveInt(opts.duration, "--duration");
+  const perHitTimeoutSec = parseSeconds(opts.timeout, "--timeout") ?? DEFAULT_BREAKPOINT_TIMEOUT_SEC;
+  const durationSec = parseSeconds(opts.duration, "--duration");
   const maxEvents = parsePositiveInt(opts.maxEvents, "--max-events");
   const maxValueLength = parsePositiveInt(opts.maxValueLength, "--max-value-length")
     ?? DEFAULT_STREAM_MAX_VALUE_LENGTH;
@@ -289,6 +308,7 @@ function prepareWatchCommand(opts: WatchCommandOptions, target: Target): Prepare
     ? opts.condition.trim()
     : undefined;
   const setupEvals = parseSetupEvals(opts.setupEval);
+  const remoteRoot = parseRemoteRootOption(opts.remoteRoot);
   enforceNativeConditionMutationPolicy(
     condition ?? "",
     opts.allowMutation === true,
@@ -297,9 +317,9 @@ function prepareWatchCommand(opts: WatchCommandOptions, target: Target): Prepare
   return {
     target,
     setupEvals,
-    breakpoints: opts.bp.map((spec) => parseBreakpointSpec(spec)),
+    breakpoints: uniqueBreakpointLocations(opts.bp.map((spec) => parseBreakpointSpec(spec)), remoteRoot),
     captures: parseCaptureList(opts.capture),
-    remoteRoot: parseRemoteRootOption(opts.remoteRoot),
+    remoteRoot,
     perHitTimeoutMs: perHitTimeoutSec * 1000,
     ...(durationSec === undefined ? {} : { durationMs: durationSec * 1000 }),
     ...(maxEvents === undefined ? {} : { maxEvents }),
@@ -397,6 +417,12 @@ async function runWatchLoop(
         continue;
       }
       const event = await captureWatchEvent(session, command, pause, emitted + 1, opts);
+      if (workerTerminated(session, event)) {
+        // The pinned worker ends once resumed, which ends the watch.
+        warnOnEndedWorkerHit(session);
+        await resumeOrConfirmRunning(session);
+        continue;
+      }
       emitted += 1;
       writeWatchEvent(event, opts.json);
       if (!await resumeOrConfirmRunning(session)) {
@@ -576,13 +602,6 @@ function isConnectionGone(error: unknown, group: InspectorSessionGroup): boolean
   return error instanceof CfInspectorError &&
     error.code === "INSPECTOR_CONNECTION_FAILED" &&
     group.list().every((session) => session.client.isClosed);
-}
-
-function warnOnEndedWorkerHit(session: InspectorSession): void {
-  const workerId = session.isolate?.kind === "worker" ? session.isolate.workerId : "?";
-  process.stderr.write(
-    `[cf-inspector] notice: worker ${workerId} ended while its hit was being captured; the hit was skipped.\n`,
-  );
 }
 
 /**

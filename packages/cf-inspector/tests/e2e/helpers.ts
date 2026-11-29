@@ -31,6 +31,8 @@ export interface SpawnFixtureOptions {
   readonly fixturePath?: string;
   readonly readyText?: string;
   readonly pipeStdin?: boolean;
+  /** How the inspector is enabled; `--inspect-brk` makes the process wait for a debugger. */
+  readonly inspectFlag?: "--inspect" | "--inspect-brk";
 }
 
 interface InspectorList {
@@ -128,7 +130,7 @@ function waitForFixtureOutput(
 
 export async function spawnFixture(options: SpawnFixtureOptions = {}): Promise<SpawnedFixture> {
   const fixture = options.fixturePath ?? FIXTURE_PATH;
-  const child = spawn(process.execPath, ["--inspect=0", fixture], {
+  const child = spawn(process.execPath, [`${options.inspectFlag ?? "--inspect"}=0`, fixture], {
     stdio: [options.pipeStdin === true ? "pipe" : "ignore", "pipe", "pipe"],
     env: { ...process.env, SAPTOOLS_AUTO_UPDATE: "off", ...options.env },
   });

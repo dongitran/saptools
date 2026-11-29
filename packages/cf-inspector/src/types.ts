@@ -312,6 +312,15 @@ export interface InspectorConnectOptions {
    * client can still pause it.
    */
   readonly skipAllPauses?: boolean;
+  /**
+   * `connectInspectorGroup` only: called once, with how many workers ended
+   * and in how many milliseconds, when workers end faster than the group sets
+   * them up safely. The group then sets up no new worker for the rest of its
+   * life, while the isolates already set up stay attached: Node can abort a
+   * process whose workers end within moments of a debugger setting them up,
+   * all the more once a binding is added to them, as logpoints do.
+   */
+  readonly onWorkerChurn?: (endedWorkers: number, windowMs: number) => void;
 }
 
 export type CdpMessage =

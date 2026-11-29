@@ -4,6 +4,7 @@ import {
   buildBreakpointUrlRegex,
   parseBreakpointSpec,
   parseRemoteRoot,
+  uniqueBreakpointLocations,
 } from "../../src/pathMapper.js";
 import { CfInspectorError } from "../../src/types.js";
 
@@ -56,6 +57,17 @@ describe("parseRemoteRoot", () => {
       kind: "literal",
       value: "/home/vcap/app",
     });
+  });
+
+  it("reads a literal root given as a file URL or without its leading slash as the same path", () => {
+    for (const value of ["file:///home/vcap/app/", "FILE:///home/vcap/app", "home/vcap/app"]) {
+      expect(parseRemoteRoot(value)).toEqual({ kind: "literal", value: "/home/vcap/app" });
+    }
+    const regex = new RegExp(buildBreakpointUrlRegex({
+      file: "dist/x.js",
+      remoteRoot: parseRemoteRoot("file:///home/vcap/app"),
+    }));
+    expect(regex.test("file:///home/vcap/app/dist/x.js")).toBe(true);
   });
 
   it("parses regex: prefix", () => {
@@ -172,9 +184,9 @@ describe("buildBreakpointUrlRegex relative paths", () => {
   });
 
   it("still drops ./, ../, and a leading slash", () => {
-    expect(tailOf("./src/handler.ts").test("file:///app/src/handler.js")).toBe(true);
+    expect(tailOf("./src/handler.ts").test("file:///app/src/handler.ts")).toBe(true);
     expect(tailOf("../lib/util.js").test("file:///app/lib/util.js")).toBe(true);
-    expect(tailOf("/srv/app/src/x.ts").test("file:///srv/app/src/x.js")).toBe(true);
+    expect(tailOf("/srv/app/src/x.ts").test("file:///srv/app/src/x.ts")).toBe(true);
   });
 });
 
@@ -186,7 +198,7 @@ describe("buildBreakpointUrlRegex", () => {
     });
     const r = new RegExp(regex);
     expect(r.test("file:///home/vcap/app/src/handler.ts")).toBe(true);
-    expect(r.test("file:///home/vcap/app/src/handler.js")).toBe(true);
+    expect(r.test("file:///home/vcap/app/src/handler.js")).toBe(false);
     expect(r.test("file:///home/vcap/app/other/src/handler.ts")).toBe(true);
     expect(r.test("file:///home/vcap/app/src/other.ts")).toBe(false);
   });
@@ -198,7 +210,7 @@ describe("buildBreakpointUrlRegex", () => {
     });
     const r = new RegExp(regex);
     expect(r.test("file:///home/vcap/app/src/handler.ts")).toBe(true);
-    expect(r.test("file:///home/vcap/app/src/handler.js")).toBe(true);
+    expect(r.test("file:///home/vcap/app/src/handler.js")).toBe(false);
     expect(r.test("file:///example-root-foo/src/handler.ts")).toBe(false);
   });
 
@@ -210,7 +222,7 @@ describe("buildBreakpointUrlRegex", () => {
     });
     const r = new RegExp(regex);
     expect(r.test("file:///example-root-alpha/src/handler.ts")).toBe(true);
-    expect(r.test("file:///example-root-beta/src/handler.js")).toBe(true);
+    expect(r.test("file:///example-root-beta/src/handler.mts")).toBe(true);
     expect(r.test("file:///other/src/handler.ts")).toBe(false);
   });
 
@@ -221,9 +233,9 @@ describe("buildBreakpointUrlRegex", () => {
       remoteRoot: setting,
     });
     const r = new RegExp(regex);
-    expect(regex).toBe("^file://(?:/(home/vcap/app|example-root-.*))/src/handler\\.(?:ts|js|mts|mjs|cts|cjs)$");
+    expect(regex).toBe("^file://(?:/(home/vcap/app|example-root-.*))/src/handler\\.(?:ts|mts|cts)$");
     expect(r.test("file:///home/vcap/app/src/handler.ts")).toBe(true);
-    expect(r.test("file:///example-root-alpha/src/handler.js")).toBe(true);
+    expect(r.test("file:///example-root-alpha/src/handler.ts")).toBe(true);
     expect(r.test("file:///other/src/handler.ts")).toBe(false);
   });
 
@@ -261,7 +273,7 @@ describe("buildBreakpointUrlRegex", () => {
       remoteRoot: { kind: "literal", value: "/" },
     });
     const r = new RegExp(regex);
-    expect(regex).toBe("^file:///src/handler\\.(?:ts|js|mts|mjs|cts|cjs)$");
+    expect(regex).toBe("^file:///src/handler\\.(?:ts|mts|cts)$");
     expect(r.test("file:///src/handler.ts")).toBe(true);
     expect(r.test("file:////src/handler.ts")).toBe(false);
   });
@@ -284,5 +296,95 @@ describe("buildBreakpointUrlRegex", () => {
     const r = new RegExp(regex);
     expect(r.test("file:///app/src/[id].ts")).toBe(true);
     expect(r.test("file:///app/src/Aid.ts")).toBe(false);
+  });
+});
+
+describe("buildBreakpointUrlRegex across TypeScript and JavaScript", () => {
+  it("binds a .ts location only to TypeScript, since compiled JavaScript has other line numbers", () => {
+    const ts = new RegExp(buildBreakpointUrlRegex({ file: "srv/handler.ts", remoteRoot: { kind: "none" } }));
+    expect(ts.test("file:///app/srv/handler.ts")).toBe(true);
+    expect(ts.test("file:///app/srv/handler.mts")).toBe(true);
+    expect(ts.test("file:///app/gen/srv/handler.js")).toBe(false);
+    const js = new RegExp(buildBreakpointUrlRegex({ file: "gen/srv/handler.js", remoteRoot: { kind: "none" } }));
+    expect(js.test("file:///app/gen/srv/handler.js")).toBe(true);
+    expect(js.test("file:///app/gen/srv/handler.cjs")).toBe(true);
+    expect(js.test("file:///app/gen/srv/handler.ts")).toBe(false);
+  });
+});
+
+describe("buildBreakpointUrlRegex with paths Node encodes and with edge-case roots", () => {
+  function matcher(file: string, remoteRoot: string | undefined): RegExp {
+    return new RegExp(buildBreakpointUrlRegex({ file, remoteRoot: parseRemoteRoot(remoteRoot) }));
+  }
+
+  it("matches a path with spaces or other letters both as Node encodes it in a file URL and as it is", () => {
+    // Node percent-encodes such characters in the file URL of a script.
+    for (const [file, url] of [
+      ["my app/x.js", "file:///srv/my%20app/x.js"],
+      ["café/x.js", "file:///srv/caf%C3%A9/x.js"],
+      ["a#b/50%/x.js", "file:///srv/a%23b/50%25/x.js"],
+    ] as const) {
+      expect(matcher(file, undefined).test(url), file).toBe(true);
+      expect(matcher(file, undefined).test(`/srv/${file}`), file).toBe(true);
+      expect(matcher(file, "/srv").test(url), file).toBe(true);
+    }
+    expect(matcher("x.js", "/srv/my app").test("file:///srv/my%20app/x.js")).toBe(true);
+    expect(matcher("my app/x.js", undefined).test("file:///srv/myXapp/x.js")).toBe(false);
+  });
+
+  it("matches the characters Node also encodes in the URL of an ES module", () => {
+    for (const [file, url] of [
+      ["dist/[id].mjs", "file:///srv/dist/%5Bid%5D.mjs"],
+      ["a~b.mjs", "file:///srv/a%7Eb.mjs"],
+      ["a^b.js", "file:///srv/a%5Eb.js"],
+      ["a|b.mjs", "file:///srv/a%7Cb.mjs"],
+    ] as const) {
+      expect(matcher(file, undefined).test(url), file).toBe(true);
+      expect(matcher(file, undefined).test(`file:///srv/${file}`), file).toBe(true);
+    }
+  });
+
+  it("matches each alternative of a regex root, the root directory among them", () => {
+    const r = matcher("dist/x.js", "regex:^/$|^/srv$");
+    expect(r.test("file:///dist/x.js")).toBe(true);
+    expect(r.test("file:///srv/dist/x.js")).toBe(true);
+    expect(r.test("file:///opt/dist/x.js")).toBe(false);
+  });
+
+  it("compiles a regex root that ends with an escaped slash", () => {
+    for (const root of ["/^\\/srv\\/app\\/$/", "/^\\/srv\\/app\\//", "regex:^/srv/app\\/$"]) {
+      const r = matcher("x.js", root);
+      expect(r.test("file:///srv/app/x.js"), root).toBe(true);
+      expect(r.test("file:///srv/other/x.js"), root).toBe(false);
+    }
+  });
+
+  it("strips the anchors of each alternative of a regex root", () => {
+    const r = matcher("x.js", "regex:^/srv/app$|^/opt/app$");
+    expect(r.test("file:///srv/app/x.js")).toBe(true);
+    expect(r.test("file:///opt/app/x.js")).toBe(true);
+    expect(r.test("file:///var/app/x.js")).toBe(false);
+  });
+});
+
+describe("uniqueBreakpointLocations", () => {
+  it("keeps one of the locations that V8 would see as the same breakpoint", () => {
+    const locations = [
+      { file: "dist/a.js", line: 8 },
+      { file: "./dist/a.js", line: 8 },
+      { file: "dist/a.mjs", line: 8 },
+      { file: "dist/a.js", line: 9 },
+      { file: "dist/a.ts", line: 8 },
+    ];
+    expect(uniqueBreakpointLocations(locations, { kind: "none" })).toEqual([
+      { file: "dist/a.js", line: 8 },
+      { file: "dist/a.js", line: 9 },
+      { file: "dist/a.ts", line: 8 },
+    ]);
+  });
+
+  it("keeps locations that differ only by what a remote root anchors", () => {
+    const locations = [{ file: "a.js", line: 1 }, { file: "b/a.js", line: 1 }];
+    expect(uniqueBreakpointLocations(locations, { kind: "literal", value: "/home/vcap/app" })).toEqual(locations);
   });
 });

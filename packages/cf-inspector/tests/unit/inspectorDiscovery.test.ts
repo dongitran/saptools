@@ -227,6 +227,36 @@ describe("startInspectorKeepalive", () => {
     });
     keepalive.cancel();
   });
+
+  it("raises no unhandled rejection when nobody awaits its failure", async () => {
+    const unhandled = vi.fn();
+    process.on("unhandledRejection", unhandled);
+    try {
+      const probe = vi.fn(async (): Promise<void> => {
+        throw new Error("half-open");
+      });
+      startInspectorKeepalive("127.0.0.1", 9229, { intervalMs: 1, failureThreshold: 1, probe });
+      await vi.waitFor(() => {
+        expect(probe).toHaveBeenCalledOnce();
+      });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(unhandled).not.toHaveBeenCalled();
+    } finally {
+      process.off("unhandledRejection", unhandled);
+    }
+  });
+});
+
+describe("inspector port validation", () => {
+  it.each([0, 70_000, 1.5])("rejects port %s with a coded error instead of retrying", async (port) => {
+    await expect(discoverInspectorTargets("127.0.0.1", port, 1_000)).rejects.toMatchObject({
+      code: "INVALID_ARGUMENT",
+      message: expect.stringContaining("65535"),
+    });
+    await expect(fetchInspectorVersion("127.0.0.1", port, 1_000)).rejects.toMatchObject({
+      code: "INVALID_ARGUMENT",
+    });
+  });
 });
 
 describe("fetchInspectorVersion", () => {

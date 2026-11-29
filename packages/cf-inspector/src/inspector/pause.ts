@@ -5,6 +5,7 @@ import type { PauseEvent } from "../types.js";
 
 import { pauseDetail, toPauseEvent } from "./conversions.js";
 import type { CdpPauseParams, InspectorSession, WaitForPauseOptions } from "./types.js";
+import { isOwnStartPause } from "./waitingTarget.js";
 
 function pauseMatches(
   pause: PauseEvent,
@@ -143,7 +144,12 @@ async function waitForLivePause(
     params = await session.client.waitFor<CdpPauseParams>("Debugger.paused", {
       timeoutMs: remainingMs,
       ...(options.signal === undefined ? {} : { signal: options.signal }),
-      predicate: (): boolean => {
+      // The pause that starts a process this session let run is resumed by
+      // the session itself.
+      predicate: (params): boolean => {
+        if (isOwnStartPause(params.reason, session.debuggerState)) {
+          return false;
+        }
         receivedAtMs = performance.now();
         return true;
       },

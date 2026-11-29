@@ -11,8 +11,8 @@ import {
   waitForPause,
 } from "../../inspector/index.js";
 import type { InspectorSession } from "../../inspector/types.js";
-import { parseBreakpointSpec } from "../../pathMapper.js";
-import { captureSnapshot } from "../../snapshot/capture.js";
+import { parseBreakpointSpec, uniqueBreakpointLocations } from "../../pathMapper.js";
+import { captureSnapshot, workerTerminated } from "../../snapshot/capture.js";
 import { DEFAULT_MAX_VALUE_LENGTH } from "../../snapshot/values.js";
 import { CfInspectorError } from "../../types.js";
 import type { BreakpointLocation, RemoteRootSetting, SnapshotResult } from "../../types.js";
@@ -21,20 +21,29 @@ import { DEFAULT_BREAKPOINT_TIMEOUT_SEC } from "../commandTypes.js";
 import type { SnapshotCommandOptions, Target } from "../commandTypes.js";
 import { writeArmedEvent, writeHumanSnapshot, writeJson, writeProgress } from "../output.js";
 import { withTerminationSignal } from "../signals.js";
-import { parsePositiveInt, resolveTargetWithCurrentCfTarget, withSessions } from "../target.js";
+import {
+  parsePositiveInt,
+  parseSeconds,
+  resolveTargetWithCurrentCfTarget,
+  startTargetIfWaiting,
+  withSessions,
+} from "../target.js";
 import type { ProgressReporter } from "../target.js";
 import {
   enforceNativeConditionMutationPolicy,
   parseRemoteRootOption,
   pauseEndedAt,
   roundDurationMs,
+  startedWaitingTarget,
   warnOnCaptureMutationRisk,
   warnOnBoundBreakpointWithoutHit,
+  warnOnEndedWorkerHit,
   warnOnMutationRisk,
   warnOnUnboundBreakpoints,
   warnOnUnmatchedPause,
   withPausedDuration,
 } from "../warnings.js";
+import type { UnboundBreakpointContext } from "../warnings.js";
 
 interface PreparedSnapshotCommand {
   readonly target: Target;
@@ -79,7 +88,7 @@ function prepareSnapshotCommand(opts: SnapshotCommandOptions, target: Target): P
       "At least one --bp <file:line> is required.",
     );
   }
-  const timeoutSec = parsePositiveInt(opts.timeout, "--timeout") ?? DEFAULT_BREAKPOINT_TIMEOUT_SEC;
+  const timeoutSec = parseSeconds(opts.timeout, "--timeout") ?? DEFAULT_BREAKPOINT_TIMEOUT_SEC;
   const maxValueLength = parsePositiveInt(opts.maxValueLength, "--max-value-length")
     ?? DEFAULT_MAX_VALUE_LENGTH;
   const condition = opts.condition !== undefined && opts.condition.trim().length > 0
@@ -88,6 +97,7 @@ function prepareSnapshotCommand(opts: SnapshotCommandOptions, target: Target): P
   const hitCount = parsePositiveInt(opts.hitCount, "--hit-count");
   const stackDepth = parsePositiveInt(opts.stackDepth, "--stack-depth");
   const setupEvals = parseSetupEvals(opts.setupEval);
+  const remoteRoot = parseRemoteRootOption(opts.remoteRoot);
   enforceNativeConditionMutationPolicy(
     condition ?? "",
     opts.allowMutation === true,
@@ -96,9 +106,9 @@ function prepareSnapshotCommand(opts: SnapshotCommandOptions, target: Target): P
   return {
     target,
     setupEvals,
-    breakpoints: opts.bp.map((spec) => parseBreakpointSpec(spec)),
+    breakpoints: uniqueBreakpointLocations(opts.bp.map((spec) => parseBreakpointSpec(spec)), remoteRoot),
     captures: parseCaptureList(opts.capture),
-    remoteRoot: parseRemoteRootOption(opts.remoteRoot),
+    remoteRoot,
     timeoutMs: timeoutSec * 1000,
     ...(condition === undefined ? {} : { condition }),
     maxValueLength,
@@ -130,11 +140,14 @@ async function runSnapshotCommand(
       `Setting ${breakpointCount.toString()} ${breakpointCount === 1 ? "breakpoint" : "breakpoints"}...`,
     );
     const fanout = new BreakpointFanout(group, async (session, trackHandle) => {
-      await prepareSnapshotSession(session, command);
-      return { handles: await setCommandBreakpoints(session, command, trackHandle) };
+      await prepareSnapshotSession(session, command, signal);
+      const handles = await setCommandBreakpoints(session, command, trackHandle);
+      await startTargetIfWaiting(session, group);
+      return { handles };
     });
     let winner: InspectorSession | undefined;
     let preserveWinner = false;
+    let skippedHits = 0;
     try {
       const reportArmedSetup = (
         outcomes: Parameters<typeof reportBreakpointOutcomes>[0],
@@ -148,7 +161,10 @@ async function runSnapshotCommand(
         if (command.condition !== undefined) {
           reportProgress?.("Breakpoint condition is valid.");
         }
-        const setup = reportBreakpointOutcomes(outcomes, reportProgress);
+        const setup = reportBreakpointOutcomes(outcomes, {
+          endedIsolates: fanout.endedWhileArming + (group.workersEndedWhileAttaching ?? 0),
+          workersLeftAlone: group.workersLeftAlone === true,
+        }, reportProgress);
         reportProgress?.(
           `Waiting up to ${(command.timeoutMs / 1000).toString()}s for a breakpoint hit...`,
         );
@@ -170,24 +186,49 @@ async function runSnapshotCommand(
         await fanout.ready();
         reportArmedSetup(fanout.availableOutcomes());
       }
-      const hit = await fanout.waitForFirst(command.timeoutMs, {
-        unmatchedPausePolicy: opts.failOnUnmatchedPause === true ? "fail" : "wait-for-resume",
-        ...(opts.failOnUnmatchedPause === true ? {} : { onUnmatchedPause: warnOnUnmatchedPause }),
-      }, signal);
-      winner = hit.session;
-      const captureCount = command.captures.length;
-      reportProgress?.(
-        `Breakpoint hit; capturing ${captureCount.toString()} ${captureCount === 1 ? "expression" : "expressions"}...`,
-      );
-      const result = await captureSnapshotResult(hit.session, hit.pause, command, opts, reportProgress, () => {
-        void fanout.disarm();
-      });
-      preserveWinner = opts.keepPaused === true;
-      return { ...result, isolate: hit.session.isolate ?? { kind: "main" } };
+      const deadline = performance.now() + command.timeoutMs;
+      for (;;) {
+        // Whole milliseconds, as the timeout error reports them.
+        const remainingMs = Math.ceil(deadline - performance.now());
+        if (remainingMs <= 0) {
+          throw new CfInspectorError(
+            "BREAKPOINT_NOT_HIT",
+            `Timed out waiting for a matching pause in any isolate after ${command.timeoutMs.toString()}ms`,
+          );
+        }
+        const hit = await fanout.waitForFirst(remainingMs, {
+          unmatchedPausePolicy: opts.failOnUnmatchedPause === true ? "fail" : "wait-for-resume",
+          ...(opts.failOnUnmatchedPause === true ? {} : { onUnmatchedPause: warnOnUnmatchedPause }),
+        }, signal);
+        winner = hit.session;
+        const captureCount = command.captures.length;
+        reportProgress?.(
+          `Breakpoint hit; capturing ${captureCount.toString()} ${captureCount === 1 ? "expression" : "expressions"}...`,
+        );
+        const result = await captureSnapshotResult(hit.session, hit.pause, command, opts, reportProgress, () => {
+          void fanout.disarm();
+        });
+        if (result !== undefined) {
+          preserveWinner = opts.keepPaused === true;
+          return { ...result, isolate: hit.session.isolate ?? { kind: "main" } };
+        }
+        winner = undefined;
+        skippedHits += 1;
+        if (!group.list().some((session) => session !== hit.session && !session.client.isClosed)) {
+          // A pinned worker: nothing is left to wait for.
+          throw new CfInspectorError(
+            "INSPECTOR_CONNECTION_FAILED",
+            "The worker was terminated while its hit was being captured; its values are lost",
+          );
+        }
+      }
     } catch (error: unknown) {
       if (error instanceof CfInspectorError && (
         error.code === "BREAKPOINT_NOT_HIT" || error.code === "UNRELATED_PAUSE_TIMEOUT"
       )) {
+        if (skippedHits > 0) {
+          throw new CfInspectorError(error.code, `${error.message}; ${skippedHitsNote(skippedHits)}`, error.detail);
+        }
         const outcomes = fanout.availableOutcomes();
         warnOnBoundBreakpointWithoutHit(outcomes.flatMap((outcome) => outcome.setup.handles));
       }
@@ -201,12 +242,19 @@ async function runSnapshotCommand(
   }, reportProgress, signal);
 }
 
+function skippedHitsNote(skippedHits: number): string {
+  return skippedHits === 1
+    ? "1 hit was skipped, as its worker was terminated while it was captured"
+    : `${skippedHits.toString()} hits were skipped, as their workers were terminated while they were captured`;
+}
+
 async function prepareSnapshotSession(
   session: InspectorSession,
   command: PreparedSnapshotCommand,
+  signal?: AbortSignal,
 ): Promise<void> {
   if (command.setupEvals.length > 0) {
-    await runSetupEvals(session, command.setupEvals);
+    await runSetupEvals(session, command.setupEvals, signal);
   }
   if (command.condition !== undefined) {
     await validateExpression(session, breakpointConditionSource(command.condition, command.hitCount));
@@ -218,9 +266,13 @@ function reportBreakpointOutcomes(
     readonly session: InspectorSession;
     readonly setup: { readonly handles: readonly Awaited<ReturnType<typeof setBreakpoint>>[] };
   }[],
+  context: Omit<UnboundBreakpointContext, "targetJustStarted">,
   reportProgress?: ProgressReporter,
 ): BreakpointSetupSummary {
-  warnOnUnboundBreakpoints(outcomes.flatMap((outcome) => outcome.setup.handles));
+  warnOnUnboundBreakpoints(outcomes.flatMap((outcome) => outcome.setup.handles), {
+    ...context,
+    targetJustStarted: startedWaitingTarget(outcomes.map((outcome) => outcome.session)),
+  });
   const boundSessions = outcomes.filter((outcome) =>
     outcome.setup.handles.some((handle) => handle.resolvedLocations.length > 0)).length;
   const locations = outcomes.reduce((total, outcome) => total + outcome.setup.handles.reduce(
@@ -251,7 +303,7 @@ async function captureSnapshotResult(
   opts: SnapshotCommandOptions,
   reportProgress: ProgressReporter | undefined,
   disarmBeforeResume: () => void,
-): Promise<SnapshotResult> {
+): Promise<SnapshotResult | undefined> {
   const pausedStartedAt = pause.receivedAtMs ?? performance.now();
   const snapshot = await captureSnapshot(session, pause, {
     captures: command.captures,
@@ -261,6 +313,13 @@ async function captureSnapshotResult(
     stackCaptures: command.stackCaptures,
     throwOnSideEffect: command.throwOnSideEffect,
   });
+  if (workerTerminated(session, snapshot)) {
+    // A pool's worker terminated while it was paused; it ends once resumed,
+    // and the next hit is waited for instead.
+    warnOnEndedWorkerHit(session);
+    await resumeIfAlive(session);
+    return undefined;
+  }
   if (opts.keepPaused === true) {
     return withPausedDuration(snapshot, null);
   }
@@ -385,6 +444,15 @@ async function waitForCommandPause(
       warnOnBoundBreakpointWithoutHit(handles);
     }
     throw error;
+  }
+}
+
+/** Resumes a worker that is ending anyway; a resume that fails changes nothing. */
+async function resumeIfAlive(session: InspectorSession): Promise<void> {
+  try {
+    await resume(session);
+  } catch {
+    // Its connection closed already: the worker is gone.
   }
 }
 

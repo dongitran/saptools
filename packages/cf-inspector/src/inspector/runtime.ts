@@ -85,29 +85,88 @@ export function isSideEffectRefusal(result: CdpEvalResult): boolean {
   );
 }
 
+/**
+ * Evaluates `expression` in the global scope. A promise it returns is awaited:
+ * its value is the result, and a rejection is reported as `exceptionDetails`.
+ * Awaiting in the same request also handles the rejection, which would
+ * otherwise reach the app as an unhandled rejection and end its process before
+ * a second request could handle it.
+ *
+ * Node answers an awaiting request only at its next microtask checkpoint,
+ * which never comes while the isolate is paused or waits for a debugger. There
+ * the result is returned as it is, and a promise is given a rejection handler
+ * at once: nothing else runs in such an isolate meanwhile.
+ */
 export async function evaluateGlobal(
   session: InspectorSession,
   expression: string,
 ): Promise<CdpEvalResult> {
-  return await session.client.send<CdpEvalResult>("Runtime.evaluate", {
-    expression,
-    returnByValue: false,
-    generatePreview: true,
-    silent: true,
-  });
+  const params = { expression, returnByValue: false, generatePreview: true, silent: true };
+  if (canRunMicrotasks(session)) {
+    return await session.client.send<CdpEvalResult>("Runtime.evaluate", { ...params, awaitPromise: true });
+  }
+  const result = await session.client.send<CdpEvalResult>("Runtime.evaluate", params);
+  const promiseId = result.exceptionDetails === undefined && result.result?.subtype === "promise"
+    ? result.result.objectId
+    : undefined;
+  if (promiseId !== undefined) {
+    await session.client.send("Runtime.callFunctionOn", {
+      objectId: promiseId,
+      functionDeclaration: HANDLE_REJECTION,
+      silent: true,
+    });
+  }
+  return result;
 }
 
+/** Gives a promise a rejection handler, through the intrinsic `then`. */
+const HANDLE_REJECTION = "function () { Promise.prototype.then.call(this, undefined, function () {}); }";
+
+function canRunMicrotasks(session: InspectorSession): boolean {
+  const state = session.debuggerState;
+  return state.paused !== true && state.waitingForDebugger !== true;
+}
+
+/**
+ * Runs each setup expression in turn. Aborting `signal` stops the wait for an
+ * expression whose promise does not settle; it cannot stop the expression.
+ */
 export async function runSetupEvals(
   session: InspectorSession,
   expressions: readonly string[],
+  signal?: AbortSignal,
 ): Promise<void> {
   for (const expression of expressions) {
-    const result = await evaluateGlobal(session, expression);
+    const result = await untilAborted(evaluateGlobal(session, expression), signal);
     if (result.exceptionDetails !== undefined) {
       throw new CfInspectorError(
         "SETUP_EVAL_FAILED",
         exceptionDetailsMessage(result, "setup evaluation failed"),
       );
+    }
+  }
+}
+
+async function untilAborted<T>(work: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+  if (signal === undefined) {
+    return await work;
+  }
+  let onAbort: (() => void) | undefined;
+  const aborted = new Promise<never>((_resolve, reject) => {
+    onAbort = (): void => {
+      reject(new CfInspectorError("ABORTED", "Interrupted while a setup evaluation was running"));
+    };
+    if (signal.aborted) {
+      onAbort();
+      return;
+    }
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+  try {
+    return await Promise.race([work, aborted]);
+  } finally {
+    if (onAbort !== undefined) {
+      signal.removeEventListener("abort", onAbort);
     }
   }
 }
@@ -166,6 +225,25 @@ export async function getProperties(
     return [];
   }
   return result.result as readonly CdpProperty[];
+}
+
+/**
+ * The primitive a boxed value holds, such as 3 for `new Number(3)`, from V8's
+ * internal `[[PrimitiveValue]]`. Indexed properties are left out, so a long
+ * String object is not listed character by character.
+ */
+export async function getPrimitiveValue(
+  session: InspectorSession,
+  objectId: string,
+): Promise<NonNullable<CdpProperty["value"]> | undefined> {
+  const result = await session.client.send<{ internalProperties?: unknown }>("Runtime.getProperties", {
+    objectId,
+    ownProperties: true,
+    generatePreview: false,
+    nonIndexedPropertiesOnly: true,
+  });
+  const internal: readonly CdpProperty[] = Array.isArray(result.internalProperties) ? result.internalProperties : [];
+  return internal.find((property) => property.name === "[[PrimitiveValue]]")?.value;
 }
 
 export async function getScriptSource(

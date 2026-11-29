@@ -457,6 +457,24 @@ describe("CdpClient", () => {
     second.dispose();
     parent.dispose();
   });
+
+  it("carries more than ten worker clients on one parent without a listener-leak warning", async () => {
+    const warnings = vi.spyOn(process, "emitWarning").mockImplementation(() => undefined);
+    try {
+      const { client: parent } = await connect();
+      const workers = await Promise.all(
+        Array.from({ length: 12 }, async (_, index) =>
+          await createNodeWorkerClient(parent, `worker-session-${index.toString()}`)),
+      );
+      expect(warnings).not.toHaveBeenCalled();
+      for (const worker of workers) {
+        worker.dispose();
+      }
+      parent.dispose();
+    } finally {
+      warnings.mockRestore();
+    }
+  });
 });
 
 describe("CdpClient progress events", () => {
@@ -640,8 +658,10 @@ describe("CdpClient progress events", () => {
     };
     const setup = sessionInternals.initSession(client, target, { kind: "main" });
     const sent = transport.sent.map((raw) => JSON.parse(raw) as { id: number; method: string; params: Record<string, unknown> });
-    // Every breakpoint condition run is a new script; V8 keeps them all without a cap.
-    expect(sent.find((message) => message.method === "Debugger.enable")?.params["maxScriptsCacheSize"]).toBeGreaterThan(0);
+    // Every breakpoint condition run is a new script; V8 keeps them all without
+    // a cap, and its cap counts only their source bytes, far fewer than they
+    // take, so none is kept.
+    expect(sent.find((message) => message.method === "Debugger.enable")?.params).toEqual({ maxScriptsCacheSize: 0 });
     for (const message of sent) {
       transport.receive({ id: message.id, result: {} });
     }
@@ -719,10 +739,11 @@ describe("CdpClient progress events", () => {
     const sent = transport.sent.map((raw) => JSON.parse(raw) as { id: number; method: string; params: unknown });
     expect(sent.map((message) => message.method)).toEqual([
       "Runtime.enable",
+      "NodeRuntime.enable",
       "Debugger.setSkipAllPauses",
       "Debugger.enable",
     ]);
-    expect(sent[1]?.params).toEqual({ skip: true });
+    expect(sent[2]?.params).toEqual({ skip: true });
     for (const message of sent) {
       transport.receive({ id: message.id, result: {} });
     }

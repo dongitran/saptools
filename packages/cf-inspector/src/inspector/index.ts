@@ -40,6 +40,7 @@ export type {
   StepIntoOptions,
 } from "./runtime.js";
 export { connectInspector, connectInspectorGroup } from "./session.js";
+export { runIfWaitingForDebugger } from "./waitingTarget.js";
 export type {
   CdpEvalResult,
   CdpProperty,

@@ -58,6 +58,7 @@ export {
   releaseObject,
   releaseObjectGroup,
   resume,
+  runIfWaitingForDebugger,
   runSetupEvals,
   setAsyncCallStackDepth,
   setBreakpoint,
@@ -107,5 +108,7 @@ export type {
 export { openCfTunnel, openOwnedCfTunnel } from "./cf/tunnel.js";
 export type { OpenedTunnel, TunnelTarget } from "./cf/tunnel.js";
 
-// The client every session carries as `session.client`.
-export type { CdpClient, CdpSendOptions } from "./cdp/client.js";
+// The client every session carries as `session.client`. The class is exported
+// as a value because the bundled type declarations declare it as one.
+export { CdpClient } from "./cdp/client.js";
+export type { CdpSendOptions } from "./cdp/client.js";
