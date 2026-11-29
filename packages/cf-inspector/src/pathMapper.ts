@@ -135,19 +135,19 @@ function parseSlashDelimited(value: string): { pattern: string; flags: string } 
   }
   const flags = value.slice(closing + 1);
   const pattern = value.slice(1, closing);
-  // Disambiguate with literal paths: a path like "/home/vcap/app/" would parse
-  // as `/<pattern>/` with empty flags, so the slash-delimited form needs
-  // flags; flagless regexes use the explicit "regex:" prefix. A path such as
-  // "/home/vcap/app/node_modules/ms" ends in what looks like flags, but its
-  // pattern part holds bare slashes, which no regex literal can. A path of
-  // two segments, such as "/opt/ms", has no bare slash either, but its first
-  // segment uses no regex syntax: the flags are ignored anyway, so such a
-  // value can only mean that directory.
+  // Disambiguate with literal paths. A path such as "/home/vcap/app/" or
+  // "/home/vcap/app/node_modules/ms" parses as `/<pattern>/<flags>`, but its
+  // pattern part holds bare slashes, which no regex literal can. A path of two
+  // segments, such as "/opt/ms", has no bare slash either, but uses no regex
+  // syntax: the flags are ignored anyway, so such a value can only mean that
+  // directory. Without flags, a one-segment path with a trailing slash, such
+  // as "/c++/" or "/app(1)/", may use regex characters too, so only an anchor
+  // or an escape, as in "/^\/srv\/app$/", makes it a regex.
+  const syntax = flags.length === 0 ? UNMISTAKABLE_REGEX_SYNTAX : REGEX_SYNTAX;
   if (
-    flags.length === 0 ||
     !REGEX_FLAGS_PATTERN.test(flags) ||
     hasBareSlash(pattern) ||
-    !REGEX_SYNTAX.test(pattern)
+    !syntax.test(pattern)
   ) {
     return undefined;
   }
@@ -156,6 +156,9 @@ function parseSlashDelimited(value: string): { pattern: string; flags: string } 
 
 /** Characters that only a regex needs; `.` and `-` are common in directory names. */
 const REGEX_SYNTAX = /[\\^$*+?()[\]{}|]/u;
+
+/** What no directory name holds: a leading `^`, a trailing `$`, or an escape. */
+const UNMISTAKABLE_REGEX_SYNTAX = /^\^|\$$|\\/u;
 
 function findLastUnescapedSlash(value: string): number {
   for (let i = value.length - 1; i > 0; i--) {
